@@ -31,6 +31,15 @@
 !/debian
 !/scripts
 !/reg-tests
+# UniCORE standard-format layer (CC BY 4.0 additions on the unicore branch)
+!/README.md
+!/README.upstream.md
+!/LICENSE.md
+!/LICENSE.upstream
+!/STATUS.md
+!/STARTING-POINT.md
+!/AI-AUTHORSHIP.md
+!/UPSTREAM-MERGE-DISCIPLINE.md
 # Reject some generic files
 *.o
 *.a
