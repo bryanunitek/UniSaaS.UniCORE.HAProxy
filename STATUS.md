@@ -6,9 +6,9 @@
 
 ## Branch model
 
-Per [`UPSTREAM-MERGE-DISCIPLINE.md`](UPSTREAM-MERGE-DISCIPLINE.md):
+Per [`UPSTREAM-MERGE-DISCIPLINE.md`](https://git.unitek-systems.com/UniCORE/UniSaaS.UniCORE.HAProxy/src/branch/main/UPSTREAM-MERGE-DISCIPLINE.md) (mirror: [GitHub](https://github.com/bryanunitek/UniSaaS.UniCORE.HAProxy/blob/main/UPSTREAM-MERGE-DISCIPLINE.md)):
 
-- **`main`** — upstream mirror, anchored at the fork-anchor reference recorded in [`STARTING-POINT.md`](STARTING-POINT.md) (HAProxy `v3.4.0`). Tracks upstream forward from the anchor plus minimum-necessary merge-conflict resolutions. Nothing UniCORE-authored lands here directly.
+- **`main`** — upstream mirror, anchored at the fork-anchor reference recorded in [`STARTING-POINT.md`](https://git.unitek-systems.com/UniCORE/UniSaaS.UniCORE.HAProxy/src/branch/main/STARTING-POINT.md) (mirror: [GitHub](https://github.com/bryanunitek/UniSaaS.UniCORE.HAProxy/blob/main/STARTING-POINT.md)) (HAProxy `v3.4.0`). Tracks upstream forward from the anchor plus minimum-necessary merge-conflict resolutions. Nothing UniCORE-authored lands here directly.
 - **`unicore`** — carries ALL UniCORE-authored CC BY 4.0 additions, including this standard documentation layer. This is the working branch.
 
 ---

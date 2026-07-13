@@ -27,7 +27,7 @@ This repository contains an **upstream open-source codebase** licensed under **G
 - **UniCORE-authored files** carry a `Copyright (c) Bryan Fred, Unitek Systems Limited` header and are governed by THIS file.
 - **Composite works** that combine both must respect both licences. UniCORE additions are kept in clearly-separated sibling files/directories so the boundary between GPL-2.0/LGPL-2.1 upstream and CC BY 4.0 UniCORE content stays clean.
 
-For the operational discipline that maintains this boundary across upstream merges, see [`UPSTREAM-MERGE-DISCIPLINE.md`](UPSTREAM-MERGE-DISCIPLINE.md).
+For the operational discipline that maintains this boundary across upstream merges, see [`UPSTREAM-MERGE-DISCIPLINE.md`](https://git.unitek-systems.com/UniCORE/UniSaaS.UniCORE.HAProxy/src/branch/main/UPSTREAM-MERGE-DISCIPLINE.md) (mirror: [GitHub](https://github.com/bryanunitek/UniSaaS.UniCORE.HAProxy/blob/main/UPSTREAM-MERGE-DISCIPLINE.md)).
 
 ---
 
