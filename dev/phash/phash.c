@@ -17,9 +17,9 @@
 //const int codes[CODES] = { 200,400,401,403,404,405,407,408,410,413,421,422,425,429,500,501,502,503,504};
 
 #define CODES 32
-const int codes[CODES] = { 200,400,401,403,404,405,407,408,410,413,414,421,422,425,429,431,500,501,502,503,504,
+const int codes[CODES] = { 200,400,401,403,404,405,407,408,410,411,413,414,421,422,425,429,431,500,501,502,503,504,
 	/* padding entries below, which will fall back to the default code */
-	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
 
 unsigned mul, xor;
 unsigned bmul = 0, bxor = 0;
@@ -110,4 +110,19 @@ int main(int argc, char **argv)
 	mul = bmul; xor = bxor;
 	for (i = 0; i < CODES && codes[i] >= 0; i++)
 		printf("hash(%4u) = %2u   //   [%2u] = %4u\n", codes[i], hash(codes[i]), hash(codes[i]), codes[i]);
+
+	printf("// table:\n\t");
+	for (h = 0; h < CODES; h++) {
+		for (i = 0; i < CODES && codes[i] >= 0; i++) {
+			if (hash(codes[i]) == h) {
+				printf("HTTP_ERR_%03u, ", codes[i]);
+					break;
+			}
+		}
+		if (codes[i] < 0) // nothing here
+			printf("HTTP_ERR_500, ", h);
+		if ((h & 3) == 3)
+			printf("\n\t");
+	}
+	putchar('\n');
 }

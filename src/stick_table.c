@@ -42,7 +42,6 @@
 #include <haproxy/task.h>
 #include <haproxy/tcp_rules.h>
 #include <haproxy/ticks.h>
-#include <haproxy/tools.h>
 #include <haproxy/xxhash.h>
 
 #if defined(USE_PROMEX)
@@ -90,6 +89,14 @@ struct stktable *stktable_find_by_name(const char *name)
  */
 void __stksess_free(struct stktable *t, struct stksess *ts)
 {
+	void *data;
+
+	data = stktable_data_ptr(t, ts, STKTABLE_DT_SERVER_KEY);
+	if (data) {
+		dict_entry_unref(&server_key_dict, stktable_data_cast(data, std_t_dict));
+		stktable_data_cast(data, std_t_dict) = NULL;
+	}
+
 	HA_ATOMIC_DEC(&t->current);
 	pool_free(t->pool, (void *)ts - round_ptr_size(t->data_size));
 }
@@ -101,14 +108,6 @@ void __stksess_free(struct stktable *t, struct stksess *ts)
  */
 void stksess_free(struct stktable *t, struct stksess *ts)
 {
-	void *data;
-
-	data = stktable_data_ptr(t, ts, STKTABLE_DT_SERVER_KEY);
-	if (data) {
-		dict_entry_unref(&server_key_dict, stktable_data_cast(data, std_t_dict));
-		stktable_data_cast(data, std_t_dict) = NULL;
-	}
-
 	__stksess_free(t, ts);
 }
 
@@ -191,8 +190,19 @@ void stksess_setkey(struct stktable *t, struct stksess *ts, struct stktable_key 
 	if (t->type != SMP_T_STR)
 		memcpy(ts->key.key, key->key, t->key_size);
 	else {
-		memcpy(ts->key.key, key->key, MIN(t->key_size - 1, key->key_len));
-		ts->key.key[MIN(t->key_size - 1, key->key_len)] = 0;
+		int key_len = key->key_len;
+
+		if (key_len > t->key_size - 1)
+			key_len = t->key_size - 1;
+
+		if (key_len + t->proto_size > global.tune.bufsize)
+			key_len = global.tune.bufsize - t->proto_size;
+
+		if (key_len < 0)
+			key_len = 0;
+
+		memcpy(ts->key.key, key->key, key_len);
+		ts->key.key[key_len] = 0;
 	}
 }
 
@@ -239,8 +249,13 @@ static void stksess_setkey_shard(struct stktable *t, struct stksess *ts,
 {
 	size_t keylen;
 
-	if (t->type == SMP_T_STR)
-		keylen = key->key_len;
+	if (t->type == SMP_T_STR) {
+		/* must match the stored key, which is truncated and stops at
+		 * the first NUL, since it's what peers will use.
+		 */
+		keylen = key->key_len + 1 < t->key_size ? key->key_len : t->key_size - 1;
+		keylen = strnlen2(key->key, keylen);
+	}
 	else
 		keylen = t->key_size;
 
@@ -505,8 +520,15 @@ struct stksess *stktable_lookup_key(struct stktable *t, struct stktable_key *key
 	uint bucket;
 	size_t len;
 
-	if (t->type == SMP_T_STR)
+	if (t->type == SMP_T_STR) {
 		len = key->key_len + 1 < t->key_size ? key->key_len : t->key_size - 1;
+		/* the stored key is NUL-terminated, so all the other bucket
+		 * computations stop at the first NUL. Do the same here or an
+		 * embedded NUL would yield two different buckets for a same
+		 * entry.
+		 */
+		len = strnlen2(key->key, len);
+	}
 	else
 		len = t->key_size;
 
@@ -780,8 +802,11 @@ struct stksess *stktable_get_entry(struct stktable *table, struct stktable_key *
 	if (!key)
 		return NULL;
 
-	if (table->type == SMP_T_STR)
+	if (table->type == SMP_T_STR) {
 		len = key->key_len + 1 < table->key_size ? key->key_len : table->key_size - 1;
+		/* see stktable_lookup_key() about the NUL truncation */
+		len = strnlen2(key->key, len);
+	}
 	else
 		len = table->key_size;
 
@@ -1120,6 +1145,9 @@ struct task *process_tables_expire(struct task *task, void *context, unsigned in
 
 		if (!tick_isset(task_exp) || (tick_isset(next_exp_table) && tick_is_lt(next_exp_table, task_exp)))
 			task_exp = next_exp_table;
+
+		/* under the lock so that later insertions see it */
+		HA_ATOMIC_STORE(&t->buckets[bucket].next_exp, next_exp_table);
 		HA_RWLOCK_WRUNLOCK(STK_TABLE_LOCK, &t->buckets[bucket].sh_lock);
 
 		while (!LIST_ISEMPTY(&tofree_list)) {
@@ -1131,15 +1159,6 @@ struct task *process_tables_expire(struct task *task, void *context, unsigned in
 		tmpnode = eb32_next(table_eb);
 
 		if (table_eb->key != next_exp_table) {
-			int old_exp;
-			/*
-			 * We have to move the entry in the tree
-			 */
-			old_exp = HA_ATOMIC_LOAD(&t->buckets[bucket].next_exp);
-			if (old_exp >= table_eb->key) {
-				HA_ATOMIC_CAS(&t->buckets[bucket].next_exp, &old_exp, next_exp_table);
-			}
-
 			/*
 			 * Move the table to its next expiration date, if any.
 			 */
@@ -1245,9 +1264,9 @@ int stktable_init(struct stktable *t, char **err_msg)
 	return 0;
 }
 
-/* Performs stick table cleanup: it's meant to be called after the table
- * has been initialized ith stktable_init(), else it will lead to undefined
- * behavior.
+/* Performs stick table cleanup. It may be called on a table that was never
+ * initialized with stktable_init(), e.g. the table of a disabled proxy, which
+ * is skipped at init time: its buckets were never set up and are left alone.
  *
  * However it does not free the table pointer itself
  */
@@ -1257,7 +1276,8 @@ void stktable_deinit(struct stktable *t)
 
 	if (!t)
 		return;
-	for (i = 0; i < CONFIG_HAP_TBL_BUCKETS; i++) {
+	/* t->pool is only set once stktable_init() has set up the buckets */
+	for (i = 0; t->pool && i < CONFIG_HAP_TBL_BUCKETS; i++) {
 		HA_SPIN_LOCK(OTHER_LOCK, &per_bucket[i].lock);
 		eb32_delete(&t->buckets[i].in_bucket);
 		MT_LIST_DELETE(&t->buckets[i].in_bucket_toadd);
@@ -1375,6 +1395,7 @@ int stktable_alloc_data_type(struct stktable *t, int type, const char *sa, const
 	}
 
 	t->data_size      += t->data_nbelem[type] * stktable_type_size(stktable_data_types[type].std_type);
+	t->proto_size     += t->data_nbelem[type] * stktable_type_proto_size(stktable_data_types[type].std_type);
 	t->data_ofs[type]  = -t->data_size;
 	return PE_NONE;
 }
@@ -1669,6 +1690,22 @@ int parse_stick_table(const char *file, int linenum, char **args,
 		goto out;
 	}
 
+	/* the key is sent as-is for most types (string is trimmed and has its
+	 * length encoded), after a header, update id and expiration date.
+	 */
+	t->proto_size += PEER_MSG_HEADER_LEN + PEER_MSG_ENC_LENGTH_MAXLEN + 2 * sizeof(uint32_t);
+	if (t->type != SMP_T_STR)
+		t->proto_size += t->key_size;
+	else
+		t->proto_size += PEER_MSG_ENC_LENGTH_MAXLEN;
+
+	if (t->proto_size > global.tune.bufsize) {
+		ha_alert("parsing [%s:%d] : %s: too large key+data (%d bytes on wire) for bufsize (%u). Reduce key len, reduce stored data, or increase tune.bufsize.\n",
+			 file, linenum, args[0], t->proto_size, global.tune.bufsize);
+		err_code |= ERR_ALERT | ERR_FATAL;
+		goto out;
+	}
+
  out:
 	return err_code;
 }
@@ -1931,6 +1968,25 @@ int stktable_get_data_type(char *name)
 	return -1;
 }
 
+/* Parses the gpc/gpt array index at the beginning of <str>. It must start
+ * with a digit and be lower than STKTABLE_MAX_DT_ARRAY_SIZE. On success, the
+ * index is stored into <idx> and 1 is returned. Otherwise 0 is returned. In
+ * both cases <end> is set to the first character after the parsed digits.
+ */
+static int stktable_parse_array_idx(const char *str, char **end, unsigned int *idx)
+{
+	unsigned long val;
+
+	*end = (char *)str;
+	if (!isdigit((unsigned char)*str))
+		return 0; // also rejects the sign and spaces strtoul() accepts
+	val = strtoul(str, end, 10);
+	if (val >= STKTABLE_MAX_DT_ARRAY_SIZE)
+		return 0;
+	*idx = val;
+	return 1;
+}
+
 /*
  * Same as stktable_get_data_type() but also expects optional index after the
  * name in the form "name[idx]", but only for array types
@@ -1960,8 +2016,7 @@ int stktable_get_data_type_idx(char *name, unsigned int *idx)
 
 		/* we've got a match */
 		name += stop + 1;
-		*idx = strtoul(name, &ret, 10);
-		if (ret == name || *ret != ']')
+		if (!stktable_parse_array_idx(name, &ret, idx) || *ret != ']')
 			return -1; // bad value
 		if (ret[1])
 			return -1; // unexpected data
@@ -2674,7 +2729,7 @@ static int sample_conv_table_trackers(const struct arg *arg_p, struct sample *sm
 	if (!ts)
 		return 1;
 
-	smp->data.u.sint = HA_ATOMIC_LOAD(&ts->ref_cnt);
+	smp->data.u.sint = HA_ATOMIC_LOAD(&ts->ref_cnt) - 1; // don't count ourselves
 
 	stktable_release(t, ts);
 	return 1;
@@ -2865,9 +2920,9 @@ static enum act_parse_ret parse_inc_gpc(const char **args, int *arg, struct prox
 	cmd_name += strlen("sc-inc-gpc");
 	if (*cmd_name == '(') {
 		cmd_name++; /* skip the '(' */
-		rule->arg.gpc.idx = strtoul(cmd_name, &error, 10); /* Convert stick table id. */
-		if (*error != ',') {
-			memprintf(err, "Missing gpc ID '%s'. Expects sc-inc-gpc(<GPC ID>,<Track ID>)", args[*arg-1]);
+		if (!stktable_parse_array_idx(cmd_name, &error, &rule->arg.gpc.idx) || *error != ',') {
+			memprintf(err, "Missing or invalid gpc ID '%s'. Expects sc-inc-gpc(<GPC ID>,<Track ID>) with <GPC ID> between 0 and %d",
+			          args[*arg-1], STKTABLE_MAX_DT_ARRAY_SIZE - 1);
 			return ACT_RET_PRS_ERR;
 		}
 		else {
@@ -2878,7 +2933,7 @@ static enum act_parse_ret parse_inc_gpc(const char **args, int *arg, struct prox
 				return ACT_RET_PRS_ERR;
 			}
 
-			if (rule->arg.gpc.sc >= global.tune.nb_stk_ctr) {
+			if (rule->arg.gpc.sc < 0 || rule->arg.gpc.sc >= global.tune.nb_stk_ctr) {
 				memprintf(err, "invalid stick table track ID '%s'. The max allowed ID is %d (tune.stick-counters)",
 				          args[*arg-1], global.tune.nb_stk_ctr-1);
 				return ACT_RET_PRS_ERR;
@@ -2906,7 +2961,7 @@ static enum act_parse_ret parse_inc_gpc(const char **args, int *arg, struct prox
 				return ACT_RET_PRS_ERR;
 			}
 
-			if (rule->arg.gpc.sc >= global.tune.nb_stk_ctr) {
+			if (rule->arg.gpc.sc < 0 || rule->arg.gpc.sc >= global.tune.nb_stk_ctr) {
 				memprintf(err, "invalid stick table track ID. The max allowed ID is %d (tune.stick-counters)",
 				          global.tune.nb_stk_ctr-1);
 				return ACT_RET_PRS_ERR;
@@ -3095,9 +3150,9 @@ static enum act_parse_ret parse_set_gpt(const char **args, int *arg, struct prox
 	cmd_name += strlen("sc-set-gpt");
 	if (*cmd_name == '(') {
 		cmd_name++; /* skip the '(' */
-		rule->arg.gpt.idx = strtoul(cmd_name, &error, 10); /* Convert stick table id. */
-		if (*error != ',') {
-			memprintf(err, "Missing gpt ID '%s'. Expects sc-set-gpt(<GPT ID>,<Track ID>)", args[*arg-1]);
+		if (!stktable_parse_array_idx(cmd_name, &error, &rule->arg.gpt.idx) || *error != ',') {
+			memprintf(err, "Missing or invalid gpt ID '%s'. Expects sc-set-gpt(<GPT ID>,<Track ID>) with <GPT ID> between 0 and %d",
+			          args[*arg-1], STKTABLE_MAX_DT_ARRAY_SIZE - 1);
 			return ACT_RET_PRS_ERR;
 		}
 		else {
@@ -3108,7 +3163,7 @@ static enum act_parse_ret parse_set_gpt(const char **args, int *arg, struct prox
 				return ACT_RET_PRS_ERR;
 			}
 
-			if (rule->arg.gpt.sc >= global.tune.nb_stk_ctr) {
+			if (rule->arg.gpt.sc < 0 || rule->arg.gpt.sc >= global.tune.nb_stk_ctr) {
 				memprintf(err, "invalid stick table track ID '%s'. The max allowed ID is %d",
 				          args[*arg-1], global.tune.nb_stk_ctr-1);
 				return ACT_RET_PRS_ERR;
@@ -3134,7 +3189,7 @@ static enum act_parse_ret parse_set_gpt(const char **args, int *arg, struct prox
 				return ACT_RET_PRS_ERR;
 			}
 
-			if (rule->arg.gpt.sc >= global.tune.nb_stk_ctr) {
+			if (rule->arg.gpt.sc < 0 || rule->arg.gpt.sc >= global.tune.nb_stk_ctr) {
 				memprintf(err, "invalid stick table track ID '%s'. The max allowed ID is %d",
 				          args[*arg-1], global.tune.nb_stk_ctr-1);
 				return ACT_RET_PRS_ERR;
@@ -3288,9 +3343,9 @@ static enum act_parse_ret parse_add_gpc(const char **args, int *arg, struct prox
 		return ACT_RET_PRS_ERR;
 	}
 	cmd_name++; /* skip the '(' */
-	rule->arg.gpc.idx = strtoul(cmd_name, &error, 10); /* Convert stick table id. */
-	if (*error != ',') {
-		memprintf(err, "Missing gpc ID. Expects %s(<GPC ID>,<Track ID>)", args[*arg-1]);
+	if (!stktable_parse_array_idx(cmd_name, &error, &rule->arg.gpc.idx) || *error != ',') {
+		memprintf(err, "Missing or invalid gpc ID. Expects %s(<GPC ID>,<Track ID>) with <GPC ID> between 0 and %d",
+		          args[*arg-1], STKTABLE_MAX_DT_ARRAY_SIZE - 1);
 		return ACT_RET_PRS_ERR;
 	}
 	else {
@@ -3301,7 +3356,7 @@ static enum act_parse_ret parse_add_gpc(const char **args, int *arg, struct prox
 			return ACT_RET_PRS_ERR;
 		}
 
-		if (rule->arg.gpc.sc >= global.tune.nb_stk_ctr) {
+		if (rule->arg.gpc.sc < 0 || rule->arg.gpc.sc >= global.tune.nb_stk_ctr) {
 			memprintf(err, "invalid stick table track ID '%s'. The max allowed ID is %d (tune.stick-counters)",
 				  args[*arg-1], global.tune.nb_stk_ctr - 1);
 			return ACT_RET_PRS_ERR;
@@ -5684,6 +5739,10 @@ static int table_prepare_data_request(struct appctx *appctx, char **args)
 		if (!((struct stktable *)ctx->target)->data_ofs[ctx->data_type[i]])
 			return cli_dynerr(appctx, memprintf(&err, "Filter entry #%i: Data type not stored in this table\n", i + 1));
 
+		if (stktable_data_types[ctx->data_type[i]].is_array &&
+		    ctx->data_idx[i] >= ((struct stktable *)ctx->target)->data_nbelem[ctx->data_type[i]])
+			return cli_dynerr(appctx, memprintf(&err, "Filter entry #%i: index out of range in this data array\n", i + 1));
+
 		ctx->data_op[i] = get_std_op(args[4+3*i]);
 		if (ctx->data_op[i] < 0)
 			return cli_dynerr(appctx, memprintf(&err, "Filter entry #%i: Require and operator among \"eq\", \"ne\", \"le\", \"ge\", \"lt\", \"gt\"\n", i + 1));
@@ -5734,8 +5793,8 @@ static int cli_parse_table_req(char **args, char *payload, struct appctx *appctx
 		return table_process_entry_per_ptr(appctx, args);
 	else if (strncmp(args[3], "data.", 5) == 0)
 		return table_prepare_data_request(appctx, args);
-	else if (*args[3])
-		goto err_args;
+	else if (*args[3] || ctx->action == STK_CLI_ACT_SET)
+		goto err_args; /* "set" requires a key or a ptr */
 
 	return 0;
 
@@ -6108,26 +6167,50 @@ static struct action_kw_list http_after_res_kws = { { }, {
 
 INITCALL1(STG_REGISTER, http_after_res_keywords_register, &http_after_res_kws);
 
+/* Checks that the first argument of a sample fetch taking a gpc or gpt array
+ * index is a valid index, i.e. between 0 and STKTABLE_MAX_DT_ARRAY_SIZE-1.
+ * Returns 1 if OK, otherwise 0 with an error message in <err>.
+ */
+static int smp_check_gpc_gpt_idx(struct arg *args, char **err)
+{
+	if (args[0].type != ARGT_SINT)
+		return 1;
+
+	if (args[0].data.sint < 0 || args[0].data.sint >= STKTABLE_MAX_DT_ARRAY_SIZE) {
+		memprintf(err, "invalid array index %lld, must be between 0 and %d",
+		          (long long)args[0].data.sint, STKTABLE_MAX_DT_ARRAY_SIZE - 1);
+		return 0;
+	}
+	return 1;
+}
+
+/* Same as smp_check_gpc_gpt_idx() for converters */
+static int sample_conv_check_gpc_gpt_idx(struct arg *args, struct sample_conv *conv,
+                                         const char *file, int line, char **err)
+{
+	return smp_check_gpc_gpt_idx(args, err);
+}
+
 /* Note: must not be declared <const> as its list will be overwritten.
  * Please take care of keeping this list alphabetically sorted.
  */
 static struct sample_fetch_kw_list smp_fetch_keywords = {ILH, {
 	{ "sc_bytes_in_rate",   smp_fetch_sc_bytes_in_rate,  ARG2(1,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_INTRN, },
 	{ "sc_bytes_out_rate",  smp_fetch_sc_bytes_out_rate, ARG2(1,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_INTRN, },
-	{ "sc_clr_gpc",         smp_fetch_sc_clr_gpc,        ARG3(2,SINT,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_INTRN, },
+	{ "sc_clr_gpc",         smp_fetch_sc_clr_gpc,        ARG3(2,SINT,SINT,TAB), smp_check_gpc_gpt_idx, SMP_T_SINT, SMP_USE_INTRN, },
 	{ "sc_clr_gpc0",        smp_fetch_sc_clr_gpc0,       ARG2(1,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_INTRN, },
 	{ "sc_clr_gpc1",        smp_fetch_sc_clr_gpc1,       ARG2(1,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_INTRN },
 	{ "sc_conn_cnt",        smp_fetch_sc_conn_cnt,       ARG2(1,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_INTRN, },
 	{ "sc_conn_cur",        smp_fetch_sc_conn_cur,       ARG2(1,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_INTRN, },
 	{ "sc_conn_rate",       smp_fetch_sc_conn_rate,      ARG2(1,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_INTRN, },
-	{ "sc_get_gpt",         smp_fetch_sc_get_gpt,        ARG3(2,SINT,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_INTRN, },
+	{ "sc_get_gpt",         smp_fetch_sc_get_gpt,        ARG3(2,SINT,SINT,TAB), smp_check_gpc_gpt_idx, SMP_T_SINT, SMP_USE_INTRN, },
 	{ "sc_get_gpt0",        smp_fetch_sc_get_gpt0,       ARG2(1,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_INTRN, },
-	{ "sc_get_gpc",         smp_fetch_sc_get_gpc,        ARG3(2,SINT,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_INTRN, },
+	{ "sc_get_gpc",         smp_fetch_sc_get_gpc,        ARG3(2,SINT,SINT,TAB), smp_check_gpc_gpt_idx, SMP_T_SINT, SMP_USE_INTRN, },
 	{ "sc_get_gpc0",        smp_fetch_sc_get_gpc0,       ARG2(1,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_INTRN, },
 	{ "sc_get_gpc1",        smp_fetch_sc_get_gpc1,       ARG2(1,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_INTRN },
 	{ "sc_glitch_cnt",      smp_fetch_sc_glitch_cnt,     ARG2(1,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_INTRN, },
 	{ "sc_glitch_rate",     smp_fetch_sc_glitch_rate,    ARG2(1,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_INTRN, },
-	{ "sc_gpc_rate",        smp_fetch_sc_gpc_rate,       ARG3(2,SINT,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_INTRN, },
+	{ "sc_gpc_rate",        smp_fetch_sc_gpc_rate,       ARG3(2,SINT,SINT,TAB), smp_check_gpc_gpt_idx, SMP_T_SINT, SMP_USE_INTRN, },
 	{ "sc_gpc0_rate",       smp_fetch_sc_gpc0_rate,      ARG2(1,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_INTRN, },
 	{ "sc_gpc1_rate",       smp_fetch_sc_gpc1_rate,      ARG2(1,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_INTRN, },
 	{ "sc_http_err_cnt",    smp_fetch_sc_http_err_cnt,   ARG2(1,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_INTRN, },
@@ -6136,7 +6219,7 @@ static struct sample_fetch_kw_list smp_fetch_keywords = {ILH, {
 	{ "sc_http_fail_rate",  smp_fetch_sc_http_fail_rate, ARG2(1,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_INTRN, },
 	{ "sc_http_req_cnt",    smp_fetch_sc_http_req_cnt,   ARG2(1,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_INTRN, },
 	{ "sc_http_req_rate",   smp_fetch_sc_http_req_rate,  ARG2(1,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_INTRN, },
-	{ "sc_inc_gpc",         smp_fetch_sc_inc_gpc,        ARG3(2,SINT,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_INTRN, },
+	{ "sc_inc_gpc",         smp_fetch_sc_inc_gpc,        ARG3(2,SINT,SINT,TAB), smp_check_gpc_gpt_idx, SMP_T_SINT, SMP_USE_INTRN, },
 	{ "sc_inc_gpc0",        smp_fetch_sc_inc_gpc0,       ARG2(1,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_INTRN, },
 	{ "sc_inc_gpc1",        smp_fetch_sc_inc_gpc1,       ARG2(1,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_INTRN, },
 	{ "sc_kbytes_in",       smp_fetch_sc_kbytes_in,      ARG2(1,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_L4CLI, },
@@ -6177,7 +6260,7 @@ static struct sample_fetch_kw_list smp_fetch_keywords = {ILH, {
 	{ "sc0_trackers",       smp_fetch_sc_trackers,       ARG1(0,TAB),      NULL, SMP_T_SINT, SMP_USE_INTRN, },
 	{ "sc1_bytes_in_rate",  smp_fetch_sc_bytes_in_rate,  ARG1(0,TAB),      NULL, SMP_T_SINT, SMP_USE_INTRN, },
 	{ "sc1_bytes_out_rate", smp_fetch_sc_bytes_out_rate, ARG1(0,TAB),      NULL, SMP_T_SINT, SMP_USE_INTRN, },
-	{ "sc1_clr_gpc",        smp_fetch_sc_clr_gpc,        ARG2(1,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_INTRN, },
+	{ "sc1_clr_gpc",        smp_fetch_sc_clr_gpc,        ARG2(1,SINT,TAB), smp_check_gpc_gpt_idx, SMP_T_SINT, SMP_USE_INTRN, },
 	{ "sc1_clr_gpc0",       smp_fetch_sc_clr_gpc0,       ARG1(0,TAB),      NULL, SMP_T_SINT, SMP_USE_INTRN, },
 	{ "sc1_clr_gpc1",       smp_fetch_sc_clr_gpc1,       ARG1(0,TAB),      NULL, SMP_T_SINT, SMP_USE_INTRN, },
 	{ "sc1_conn_cnt",       smp_fetch_sc_conn_cnt,       ARG1(0,TAB),      NULL, SMP_T_SINT, SMP_USE_INTRN, },
@@ -6236,20 +6319,20 @@ static struct sample_fetch_kw_list smp_fetch_keywords = {ILH, {
 	{ "sc2_trackers",       smp_fetch_sc_trackers,       ARG1(0,TAB),      NULL, SMP_T_SINT, SMP_USE_INTRN, },
 	{ "src_bytes_in_rate",  smp_fetch_sc_bytes_in_rate,  ARG1(1,TAB),      NULL, SMP_T_SINT, SMP_USE_L4CLI, },
 	{ "src_bytes_out_rate", smp_fetch_sc_bytes_out_rate, ARG1(1,TAB),      NULL, SMP_T_SINT, SMP_USE_L4CLI, },
-	{ "src_clr_gpc",        smp_fetch_sc_clr_gpc,        ARG2(2,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_L4CLI, },
+	{ "src_clr_gpc",        smp_fetch_sc_clr_gpc,        ARG2(2,SINT,TAB), smp_check_gpc_gpt_idx, SMP_T_SINT, SMP_USE_L4CLI, },
 	{ "src_clr_gpc0",       smp_fetch_sc_clr_gpc0,       ARG1(1,TAB),      NULL, SMP_T_SINT, SMP_USE_L4CLI, },
 	{ "src_clr_gpc1",       smp_fetch_sc_clr_gpc1,       ARG1(1,TAB),      NULL, SMP_T_SINT, SMP_USE_L4CLI, },
 	{ "src_conn_cnt",       smp_fetch_sc_conn_cnt,       ARG1(1,TAB),      NULL, SMP_T_SINT, SMP_USE_L4CLI, },
 	{ "src_conn_cur",       smp_fetch_sc_conn_cur,       ARG1(1,TAB),      NULL, SMP_T_SINT, SMP_USE_L4CLI, },
 	{ "src_conn_rate",      smp_fetch_sc_conn_rate,      ARG1(1,TAB),      NULL, SMP_T_SINT, SMP_USE_L4CLI, },
-	{ "src_get_gpt" ,       smp_fetch_sc_get_gpt,        ARG2(2,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_L4CLI, },
+	{ "src_get_gpt" ,       smp_fetch_sc_get_gpt,        ARG2(2,SINT,TAB), smp_check_gpc_gpt_idx, SMP_T_SINT, SMP_USE_L4CLI, },
 	{ "src_get_gpt0",       smp_fetch_sc_get_gpt0,       ARG1(1,TAB),      NULL, SMP_T_SINT, SMP_USE_L4CLI, },
-	{ "src_get_gpc",        smp_fetch_sc_get_gpc,        ARG2(2,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_L4CLI, },
+	{ "src_get_gpc",        smp_fetch_sc_get_gpc,        ARG2(2,SINT,TAB), smp_check_gpc_gpt_idx, SMP_T_SINT, SMP_USE_L4CLI, },
 	{ "src_get_gpc0",       smp_fetch_sc_get_gpc0,       ARG1(1,TAB),      NULL, SMP_T_SINT, SMP_USE_L4CLI, },
 	{ "src_get_gpc1",       smp_fetch_sc_get_gpc1,       ARG1(1,TAB),      NULL, SMP_T_SINT, SMP_USE_L4CLI, },
 	{ "src_glitch_cnt",     smp_fetch_sc_glitch_cnt,     ARG1(1,TAB),      NULL, SMP_T_SINT, SMP_USE_L4CLI, },
 	{ "src_glitch_rate",    smp_fetch_sc_glitch_rate,    ARG1(1,TAB),      NULL, SMP_T_SINT, SMP_USE_L4CLI, },
-	{ "src_gpc_rate",       smp_fetch_sc_gpc_rate,       ARG2(2,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_L4CLI, },
+	{ "src_gpc_rate",       smp_fetch_sc_gpc_rate,       ARG2(2,SINT,TAB), smp_check_gpc_gpt_idx, SMP_T_SINT, SMP_USE_L4CLI, },
 	{ "src_gpc0_rate",      smp_fetch_sc_gpc0_rate,      ARG1(1,TAB),      NULL, SMP_T_SINT, SMP_USE_L4CLI, },
 	{ "src_gpc1_rate",      smp_fetch_sc_gpc1_rate,      ARG1(1,TAB),      NULL, SMP_T_SINT, SMP_USE_L4CLI, },
 	{ "src_http_err_cnt",   smp_fetch_sc_http_err_cnt,   ARG1(1,TAB),      NULL, SMP_T_SINT, SMP_USE_L4CLI, },
@@ -6258,7 +6341,7 @@ static struct sample_fetch_kw_list smp_fetch_keywords = {ILH, {
 	{ "src_http_fail_rate", smp_fetch_sc_http_fail_rate, ARG1(1,TAB),      NULL, SMP_T_SINT, SMP_USE_L4CLI, },
 	{ "src_http_req_cnt",   smp_fetch_sc_http_req_cnt,   ARG1(1,TAB),      NULL, SMP_T_SINT, SMP_USE_L4CLI, },
 	{ "src_http_req_rate",  smp_fetch_sc_http_req_rate,  ARG1(1,TAB),      NULL, SMP_T_SINT, SMP_USE_L4CLI, },
-	{ "src_inc_gpc",        smp_fetch_sc_inc_gpc,        ARG2(2,SINT,TAB), NULL, SMP_T_SINT, SMP_USE_L4CLI, },
+	{ "src_inc_gpc",        smp_fetch_sc_inc_gpc,        ARG2(2,SINT,TAB), smp_check_gpc_gpt_idx, SMP_T_SINT, SMP_USE_L4CLI, },
 	{ "src_inc_gpc0",       smp_fetch_sc_inc_gpc0,       ARG1(1,TAB),      NULL, SMP_T_SINT, SMP_USE_L4CLI, },
 	{ "src_inc_gpc1",       smp_fetch_sc_inc_gpc1,       ARG1(1,TAB),      NULL, SMP_T_SINT, SMP_USE_L4CLI, },
 	{ "src_kbytes_in",      smp_fetch_sc_kbytes_in,      ARG1(1,TAB),      NULL, SMP_T_SINT, SMP_USE_L4CLI, },
@@ -6278,19 +6361,19 @@ static struct sample_conv_kw_list sample_conv_kws = {ILH, {
 	{ "in_table",             sample_conv_in_table,             ARG1(1,TAB),  NULL, SMP_T_ANY,  SMP_T_BOOL  },
 	{ "table_bytes_in_rate",  sample_conv_table_bytes_in_rate,  ARG1(1,TAB),  NULL, SMP_T_ANY,  SMP_T_SINT  },
 	{ "table_bytes_out_rate", sample_conv_table_bytes_out_rate, ARG1(1,TAB),  NULL, SMP_T_ANY,  SMP_T_SINT  },
-	{ "table_clr_gpc",        sample_conv_table_clr_gpc,        ARG2(2,SINT,TAB),  NULL, SMP_T_ANY,  SMP_T_SINT  },
+	{ "table_clr_gpc",        sample_conv_table_clr_gpc,        ARG2(2,SINT,TAB),  sample_conv_check_gpc_gpt_idx, SMP_T_ANY,  SMP_T_SINT  },
 	{ "table_clr_gpc0",       sample_conv_table_clr_gpc0,       ARG1(1,TAB),  NULL, SMP_T_ANY,  SMP_T_SINT  },
 	{ "table_clr_gpc1",       sample_conv_table_clr_gpc1,       ARG1(1,TAB),  NULL, SMP_T_ANY,  SMP_T_SINT  },
 	{ "table_conn_cnt",       sample_conv_table_conn_cnt,       ARG1(1,TAB),  NULL, SMP_T_ANY,  SMP_T_SINT  },
 	{ "table_conn_cur",       sample_conv_table_conn_cur,       ARG1(1,TAB),  NULL, SMP_T_ANY,  SMP_T_SINT  },
 	{ "table_conn_rate",      sample_conv_table_conn_rate,      ARG1(1,TAB),  NULL, SMP_T_ANY,  SMP_T_SINT  },
 	{ "table_expire",         sample_conv_table_expire,         ARG2(1,TAB,SINT),  NULL, SMP_T_ANY,  SMP_T_SINT  },
-	{ "table_gpt",            sample_conv_table_gpt,            ARG2(2,SINT,TAB),  NULL, SMP_T_ANY,  SMP_T_SINT  },
+	{ "table_gpt",            sample_conv_table_gpt,            ARG2(2,SINT,TAB),  sample_conv_check_gpc_gpt_idx, SMP_T_ANY,  SMP_T_SINT  },
 	{ "table_gpt0",           sample_conv_table_gpt0,           ARG1(1,TAB),  NULL, SMP_T_ANY,  SMP_T_SINT  },
-	{ "table_gpc",            sample_conv_table_gpc,            ARG2(2,SINT,TAB),  NULL, SMP_T_ANY,  SMP_T_SINT  },
+	{ "table_gpc",            sample_conv_table_gpc,            ARG2(2,SINT,TAB),  sample_conv_check_gpc_gpt_idx, SMP_T_ANY,  SMP_T_SINT  },
 	{ "table_gpc0",           sample_conv_table_gpc0,           ARG1(1,TAB),  NULL, SMP_T_ANY,  SMP_T_SINT  },
 	{ "table_gpc1",           sample_conv_table_gpc1,           ARG1(1,TAB),  NULL, SMP_T_ANY,  SMP_T_SINT  },
-	{ "table_gpc_rate",       sample_conv_table_gpc_rate,       ARG2(2,SINT,TAB),  NULL, SMP_T_ANY,  SMP_T_SINT  },
+	{ "table_gpc_rate",       sample_conv_table_gpc_rate,       ARG2(2,SINT,TAB),  sample_conv_check_gpc_gpt_idx, SMP_T_ANY,  SMP_T_SINT  },
 	{ "table_gpc0_rate",      sample_conv_table_gpc0_rate,      ARG1(1,TAB),  NULL, SMP_T_ANY,  SMP_T_SINT  },
 	{ "table_gpc1_rate",      sample_conv_table_gpc1_rate,      ARG1(1,TAB),  NULL, SMP_T_ANY,  SMP_T_SINT  },
 	{ "table_glitch_cnt",     sample_conv_table_glitch_cnt,     ARG1(1,TAB),  NULL, SMP_T_ANY,  SMP_T_SINT  },
@@ -6302,7 +6385,7 @@ static struct sample_conv_kw_list sample_conv_kws = {ILH, {
 	{ "table_http_req_cnt",   sample_conv_table_http_req_cnt,   ARG1(1,TAB),  NULL, SMP_T_ANY,  SMP_T_SINT  },
 	{ "table_http_req_rate",  sample_conv_table_http_req_rate,  ARG1(1,TAB),  NULL, SMP_T_ANY,  SMP_T_SINT  },
 	{ "table_idle",           sample_conv_table_idle,           ARG2(1,TAB,SINT),  NULL, SMP_T_ANY,  SMP_T_SINT  },
-	{ "table_inc_gpc",        sample_conv_table_inc_gpc,        ARG2(2,SINT,TAB),  NULL, SMP_T_ANY,  SMP_T_SINT  },
+	{ "table_inc_gpc",        sample_conv_table_inc_gpc,        ARG2(2,SINT,TAB),  sample_conv_check_gpc_gpt_idx, SMP_T_ANY,  SMP_T_SINT  },
 	{ "table_inc_gpc0",       sample_conv_table_inc_gpc0,       ARG1(1,TAB),  NULL, SMP_T_ANY,  SMP_T_SINT  },
 	{ "table_inc_gpc1",       sample_conv_table_inc_gpc1,       ARG1(1,TAB),  NULL, SMP_T_ANY,  SMP_T_SINT  },
 	{ "table_kbytes_in",      sample_conv_table_kbytes_in,      ARG1(1,TAB),  NULL, SMP_T_ANY,  SMP_T_SINT  },

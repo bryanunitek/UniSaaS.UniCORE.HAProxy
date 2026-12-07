@@ -33,6 +33,7 @@
 extern struct htx htx_empty;
 
 struct htx_blk *htx_defrag(struct htx *htx, struct htx_blk *blk, uint32_t info);
+struct htx_blk *__htx_add_blk(struct htx *htx, enum htx_blk_type type, uint32_t blksz);
 struct htx_blk *htx_add_blk(struct htx *htx, enum htx_blk_type type, uint32_t blksz);
 struct htx_blk *htx_remove_blk(struct htx *htx, struct htx_blk *blk);
 struct htx_ret htx_find_offset(struct htx *htx, uint32_t offset);
@@ -42,9 +43,6 @@ struct htx_ret htx_drain(struct htx *htx, uint32_t max);
 
 struct htx_blk *htx_replace_blk_value(struct htx *htx, struct htx_blk *blk,
 				      const struct ist old, const struct ist new);
-struct htx_ret htx_xfer_blks(struct htx *dst, struct htx *src, uint32_t count,
-			     enum htx_blk_type mark);
-
 struct htx_sl *htx_replace_stline(struct htx *htx, struct htx_blk *blk, const struct ist p1,
 				  const struct ist p2, const struct ist p3);
 
@@ -52,10 +50,12 @@ struct htx_blk *htx_replace_header(struct htx *htx, struct htx_blk *blk,
 				   const struct ist name, const struct ist value);
 
 struct htx_ret htx_reserve_max_data(struct htx *htx);
+struct htx_blk *htx_add_data_type_atonce(struct htx *htx, struct ist data, enum htx_blk_type type);
 struct htx_blk *htx_add_data_atonce(struct htx *htx, struct ist data);
+size_t htx_add_data_type(struct htx *htx, const struct ist data, enum htx_blk_type type);
 size_t htx_add_data(struct htx *htx, const struct ist data);
+size_t htx_add_raw_data(struct htx *htx, const struct ist data);
 struct htx_blk *htx_add_last_data(struct htx *htx, struct ist data);
-void htx_move_blk_before(struct htx *htx, struct htx_blk **blk, struct htx_blk **ref);
 int htx_append_msg(struct htx *dst, const struct htx *src);
 struct buffer *htx_move_to_small_buffer(struct buffer *dst, struct buffer *src);
 struct buffer *htx_move_to_large_buffer(struct buffer *dst, struct buffer *src);
@@ -193,6 +193,14 @@ static inline enum htx_blk_type __htx_blkinfo_size(uint32_t info)
 	}
 }
 
+/* Returns 1 if <type> is a payload type, i.e. a block carrying data that may be
+ * partially consumed (HTTP data or tunneled data). Otherwise 0 is returned.
+ */
+static inline int htx_is_data_type(enum htx_blk_type type)
+{
+	return (type == HTX_BLK_DATA || type == HTX_BLK_RAW_DATA);
+}
+
 /* Returns the size of the block <blk>, depending of its type */
 static inline uint32_t htx_get_blksz(const struct htx_blk *blk)
 {
@@ -265,33 +273,33 @@ static inline enum htx_blk_type htx_get_tail_type(const struct htx *htx)
 	return (blk ? htx_get_blk_type(blk) : HTX_BLK_UNUSED);
 }
 
-/* Returns the position of the first block in the HTX message <htx>. -1 means
- * the first block is unset or the HTS is empty.
+/* Returns true if the end of the message was reached. Otherwise, false is
+ * returned.
+ *
+ * Note the block carrying the HTX_BLK_FL_EOM flag is not necessarily still in
+ * the HTX message. It may have already been consumed. In this case, the tail
+ * block is a RAW_DATA block, because tunneled data may only be found after the
+ * end of the message. Producers and consumers must remember it by themselves,
+ * an HTX message being a partial and stateless representation of an HTTP
+ * message.
  */
-static inline int32_t htx_get_first(const struct htx *htx)
+static inline int htx_msg_ended(const struct htx *htx)
 {
-	return htx->first;
-}
+	struct htx_blk *blk = htx_get_tail_blk(htx);
 
-/* Returns the first HTX block in the HTX message <htx>. If unset or if <htx> is
- * empty, NULL returned.
- */
-static inline struct htx_blk *htx_get_first_blk(const struct htx *htx)
-{
-	int32_t pos;
+	/* htx_remove_blk() must take care to never leave unused blocks on head and tail of the message */
+	BUG_ON_HOT(blk && (blk->flags & HTX_BLK_FL_EOM) && htx_get_blk_type(blk) == HTX_BLK_UNUSED);
+	if (!blk)
+		return 0;
 
-	pos = htx_get_first(htx);
-	return ((pos == -1) ? NULL : htx_get_blk(htx, pos));
-}
-
-/* Returns the type of the first block in the HTX message <htx>. If unset or if
- * <htx> is empty, HTX_BLK_UNUSED is returned.
- */
-static inline enum htx_blk_type htx_get_first_type(const struct htx *htx)
-{
-	struct htx_blk *blk = htx_get_first_blk(htx);
-
-	return (blk ? htx_get_blk_type(blk) : HTX_BLK_UNUSED);
+	/* Tunneled data may only be found after the end of the message. So, if
+	 * the tail block is a RAW_DATA block, the end of the message was
+	 * necessarily seen. Either the block carrying the EOM flag is still in
+	 * the HTX message, or it was already consumed. In this last case, it is
+	 * the consumer responsibility to remember it.
+	 */
+	return (!!(blk->flags & HTX_BLK_FL_EOM) ||
+		htx_get_blk_type(blk) == HTX_BLK_RAW_DATA);
 }
 
 /* Returns the position of block immediately before the one pointed by <pos>. If
@@ -304,16 +312,22 @@ static inline int32_t htx_get_prev(const struct htx *htx, uint32_t pos)
 	return (pos - 1);
 }
 
-/* Returns the HTX block before <blk> in the HTX message <htx>. If <blk> is the
- * head, NULL returned.
+/* Returns the HTX block before <blk> in the HTX message <htx>, skipping all
+ * UNUSED blocks. If <blk> is the head, NULL returned.
  */
 static inline struct htx_blk *htx_get_prev_blk(const struct htx *htx,
 					       const struct htx_blk *blk)
 {
-	int32_t pos;
+	struct htx_blk *pblk = NULL;
+	int32_t pos = htx_get_blk_pos(htx, blk);
 
-	pos = htx_get_prev(htx, htx_get_blk_pos(htx, blk));
-	return ((pos == -1) ? NULL : htx_get_blk(htx, pos));
+	for (pos = htx_get_prev(htx, pos); pos != -1; pos = htx_get_prev(htx, pos)) {
+		pblk = htx_get_blk(htx, pos);
+		if (htx_get_blk_type(pblk) != HTX_BLK_UNUSED)
+			break;
+		pblk = NULL;
+	}
+	return pblk;
 }
 
 /* Returns the position of block immediately after the one pointed by <pos>. If
@@ -327,31 +341,66 @@ static inline int32_t htx_get_next(const struct htx *htx, uint32_t pos)
 
 }
 
-/* Returns the HTX block after <blk> in the HTX message <htx>. If <blk> is the
- * tail, NULL returned.
+/* Returns the HTX block after <blk> in the HTX message <htx>, skipping UNUSED
+ * blocks. If <blk> is the tail, NULL returned.
  */
 static inline struct htx_blk *htx_get_next_blk(const struct htx *htx,
 					       const struct htx_blk *blk)
 {
-	int32_t pos;
+	struct htx_blk *nblk = NULL;
+	int32_t pos = htx_get_blk_pos(htx, blk);
 
-	pos = htx_get_next(htx, htx_get_blk_pos(htx, blk));
-	return ((pos == -1) ? NULL : htx_get_blk(htx, pos));
+	for (pos = htx_get_next(htx, pos); pos != -1; pos = htx_get_next(htx, pos)) {
+		nblk = htx_get_blk(htx, pos);
+		if (htx_get_blk_type(nblk) != HTX_BLK_UNUSED)
+			break;
+		nblk = NULL;
+	}
+	return nblk;
 }
 
-/* Returns 1 if <blk> is the block is the only one inside the HTX message <htx>,
- * excluding all unused blocks. Otherwise, it returns 0. If 1 is returned, this
- * means that there is only <blk> and eventually some unused ones in <htx>.
+/* Returns the position of the first block in the HTX message <htx>. -1 means
+ * the first block is unset or the HTS is empty.
  */
-static inline int htx_is_unique_blk(const struct htx *htx,
-				    const struct htx_blk *blk)
+static inline int32_t htx_get_first(const struct htx *htx)
 {
-	return (htx_get_blksz(blk) == htx->data);
+	return htx->first;
+}
+
+/* Returns the first HTX block in the HTX message <htx>, skipping UNUSED
+ * blocks. If unset or if <htx> is empty, NULL returned.
+ */
+static inline struct htx_blk *htx_get_first_blk(const struct htx *htx)
+{
+	struct htx_blk *fblk = NULL;
+	int32_t pos;
+
+	for (pos = htx_get_first(htx); pos != -1; pos = htx_get_next(htx, pos)) {
+		fblk = htx_get_blk(htx, pos);
+		if (htx_get_blk_type(fblk) != HTX_BLK_UNUSED)
+			break;
+		fblk = NULL;
+	}
+	return fblk;
+}
+
+/* Returns the type of the first block in the HTX message <htx>. If unset or if
+ * <htx> is empty, HTX_BLK_UNUSED is returned.
+ */
+static inline enum htx_blk_type htx_get_first_type(const struct htx *htx)
+{
+	struct htx_blk *blk = htx_get_first_blk(htx);
+
+	return (blk ? htx_get_blk_type(blk) : HTX_BLK_UNUSED);
 }
 
 /* Changes the size of the value. It is the caller responsibility to change the
  * value itself, make sure there is enough space and update allocated
  * value. This function updates the HTX message accordingly.
+ *
+ * It must never be used to empty a block. Only headers/trailers can have a
+ * value of size 0. Otherwise, Such block must be removed with htx_remove_blk()
+ * instead.
  */
 static inline void htx_change_blk_value_len(struct htx *htx, struct htx_blk *blk, uint32_t newlen)
 {
@@ -359,10 +408,13 @@ static inline void htx_change_blk_value_len(struct htx *htx, struct htx_blk *blk
 	uint32_t oldlen, sz;
 	int32_t delta;
 
+	BUG_ON(!newlen && (type != HTX_BLK_HDR && type != HTX_BLK_TLR));
+
 	sz = htx_get_blksz(blk);
 	switch (type) {
 		case HTX_BLK_HDR:
 		case HTX_BLK_TLR:
+			BUG_ON(newlen > HTX_HDR_VALUE_MAX_LEN);
 			oldlen = (blk->info >> 8) & 0xfffff;
 			blk->info = (type << 28) + (newlen << 8) + (blk->info & 0xff);
 			break;
@@ -374,6 +426,8 @@ static inline void htx_change_blk_value_len(struct htx *htx, struct htx_blk *blk
 
 	/* Update HTTP message */
 	delta = (newlen - oldlen);
+	if (type < HTX_BLK_EOH)
+		htx->hdrs_data += delta;
 	htx->data += delta;
 	if (blk->addr+sz == htx->tail_addr)
 		htx->tail_addr += delta;
@@ -385,19 +439,27 @@ static inline void htx_change_blk_value_len(struct htx *htx, struct htx_blk *blk
  * value itself, make sure there is enough space and update allocated
  * value. Unlike the function htx_change_blk_value_len(), this one does not
  * update the HTX message. So it should be used with caution.
+ *
+ * It must never be used to empty a block. Only headers/trailers can have a
+ * value of size 0. Otherwise, Such block must be removed with htx_remove_blk()
+ * instead.
  */
 static inline void htx_set_blk_value_len(struct htx_blk *blk, uint32_t vlen)
 {
 	enum htx_blk_type type = htx_get_blk_type(blk);
 
+	BUG_ON(!vlen && (type != HTX_BLK_HDR && type != HTX_BLK_TLR));
+
 	switch (type) {
 		case HTX_BLK_HDR:
 		case HTX_BLK_TLR:
+			BUG_ON(vlen > HTX_HDR_VALUE_MAX_LEN);
 			blk->info = (type << 28) + (vlen << 8) + (blk->info & 0xff);
 			break;
 		case HTX_BLK_REQ_SL:
 		case HTX_BLK_RES_SL:
 		case HTX_BLK_DATA:
+		case HTX_BLK_RAW_DATA:
 			blk->info = (type << 28) + vlen;
 			break;
 		default:
@@ -452,6 +514,7 @@ static inline struct ist htx_get_blk_value(const struct htx *htx, const struct h
 		case HTX_BLK_REQ_SL:
 		case HTX_BLK_RES_SL:
 		case HTX_BLK_DATA:
+		case HTX_BLK_RAW_DATA:
 			ret = ist2(htx_get_blk_ptr(htx, blk),
 				   blk->info & 0xfffffff);
 			break;
@@ -498,54 +561,94 @@ static inline struct htx_sl *htx_add_stline(struct htx *htx, enum htx_blk_type t
 
 /* Adds an HTX block of type HDR in <htx>. It returns the new block on
  * success. Otherwise, it returns NULL. The header name is always lower cased.
+ *
+ * A header may be added in a message already ended. This function is
+ * responsible to move the header before any EOH block. So before any block that
+ * can carry the EOM flag. The unsafe version can be used to add the block here.
  */
 static inline struct htx_blk *htx_add_header(struct htx *htx, const struct ist name,
 					     const struct ist value)
 {
-	struct htx_blk *blk, *tailblk;
+	struct htx_blk *blk, *prevblk;
+	int eom;
 
-	if (name.len > 255 || value.len > 1048575)
+	if (name.len > HTX_HDR_NAME_MAX_LEN || value.len > HTX_HDR_VALUE_MAX_LEN)
 		return NULL;
 
-	tailblk = htx_get_tail_blk(htx);
-	blk = htx_add_blk(htx, HTX_BLK_HDR, name.len + value.len);
+	eom = htx_msg_ended(htx);
+	blk = __htx_add_blk(htx, HTX_BLK_HDR, name.len + value.len);
 	if (!blk)
 		return NULL;
 
 	blk->info += (value.len << 8) + name.len;
 	ist2bin_lc(htx_get_blk_ptr(htx, blk), name);
 	memcpy(htx_get_blk_ptr(htx, blk)  + name.len, value.ptr, value.len);
-	if (tailblk && htx_get_blk_type(tailblk) >= HTX_BLK_EOH)
-		htx->flags |= HTX_FL_UNORDERED;
+
+	for (prevblk = htx_get_prev_blk(htx, blk);
+	     prevblk && htx_get_blk_type(prevblk) > HTX_BLK_HDR;
+	     prevblk = htx_get_prev_blk(htx, blk)) {
+
+		/* Swap .flags, .addr and .info fields */
+		blk->flags ^= prevblk->flags; prevblk->flags ^= blk->flags; blk->flags ^= prevblk->flags;
+		blk->addr ^= prevblk->addr; prevblk->addr ^= blk->addr; blk->addr ^= prevblk->addr;
+		blk->info ^= prevblk->info; prevblk->info ^= blk->info; blk->info ^= prevblk->info;
+		blk = prevblk;
+	}
+
+	/* The new block was moved before any block of a greater type, and the
+	 * EOM flag can only be carried by such a block. So a message already
+	 * ended must still be ended.
+	 */
+	BUG_ON_HOT(eom && !htx_msg_ended(htx));
 	return blk;
 }
 
 /* Adds an HTX block of type TLR in <htx>. It returns the new block on
  * success. Otherwise, it returns NULL. The trailer name is always lower cased.
+ *
+ * A trailer may be added in a message already ended. This function is
+ * responsible to move the trailer before any EOT block. The EOM, if set must be
+ * carried by a EOT block. The unsafe version can be used to add the block here.
  */
 static inline struct htx_blk *htx_add_trailer(struct htx *htx, const struct ist name,
 					      const struct ist value)
 {
-	struct htx_blk *blk, *tailblk;
+	struct htx_blk *blk, *prevblk;
+	int eom;
 
-	if (name.len > 255 || value.len > 1048575)
+	if (name.len > HTX_HDR_NAME_MAX_LEN || value.len > HTX_HDR_VALUE_MAX_LEN)
 		return NULL;
 
-	tailblk = htx_get_tail_blk(htx);
-	blk = htx_add_blk(htx, HTX_BLK_TLR, name.len + value.len);
+	eom = htx_msg_ended(htx);
+	blk = __htx_add_blk(htx, HTX_BLK_TLR, name.len + value.len);
 	if (!blk)
 		return NULL;
 
 	blk->info += (value.len << 8) + name.len;
 	ist2bin_lc(htx_get_blk_ptr(htx, blk), name);
 	memcpy(htx_get_blk_ptr(htx, blk)  + name.len, value.ptr, value.len);
-	if (tailblk && htx_get_blk_type(tailblk) >= HTX_BLK_EOT)
-		htx->flags |= HTX_FL_UNORDERED;
+
+	for (prevblk = htx_get_prev_blk(htx, blk);
+	     prevblk && htx_get_blk_type(prevblk) > HTX_BLK_TLR;
+	     prevblk = htx_get_prev_blk(htx, blk)) {
+
+		/* Swap .flags, .addr and .info fields */
+		blk->flags ^= prevblk->flags; prevblk->flags ^= blk->flags; blk->flags ^= prevblk->flags;
+		blk->addr ^= prevblk->addr; prevblk->addr ^= blk->addr; blk->addr ^= prevblk->addr;
+		blk->info ^= prevblk->info; prevblk->info ^= blk->info; blk->info ^= prevblk->info;
+		blk = prevblk;
+	}
+
+	/* The new block was moved before any block of a greater type, and the
+	 * EOM flag can only be carried by such a block. So a message already
+	 * ended must still be ended.
+	 */
+	BUG_ON_HOT(eom && !htx_msg_ended(htx));
 	return blk;
 }
 
-/* Adds an HTX block of type EOH or EOT in <htx>. It returns the new block on
- * success. Otherwise, it returns NULL.
+/* Adds an HTX block of type EOH, EOT or NOOP in <htx>. It returns the new
+ * block on success. Otherwise, it returns NULL.
  */
 static inline struct htx_blk *htx_add_endof(struct htx *htx, enum htx_blk_type type)
 {
@@ -558,6 +661,19 @@ static inline struct htx_blk *htx_add_endof(struct htx *htx, enum htx_blk_type t
 	blk->info += 1;
 	return blk;
 }
+
+/* Adds a NOOP block in <htx>. It carries no data and nothing is emitted when
+ * it is encountered by the consumers. But, like the EOH and EOT blocks, its
+ * size is 1 to be able to wake the endpoint up when it is emitted alone. It
+ * may carry the EOM flag and it is allowed anywhere in the message.
+ *
+ * It returns the new block on success. Otherwise, it returns NULL.
+ */
+static inline struct htx_blk *htx_add_noop(struct htx *htx)
+{
+	return htx_add_endof(htx, HTX_BLK_NOOP);
+}
+
 
 /* Add all headers from the list <hdrs> into the HTX message <htx>, followed by
  * the EOH. On success, it returns the last block inserted (the EOH), otherwise
@@ -606,10 +722,14 @@ static inline struct htx_blk *htx_add_all_trailers(struct htx *htx, const struct
  * updated. This is used to mark that part of some data were transferred
  * from a DATA block without removing this DATA block. No sanity check is
  * performed, the caller is responsible for doing this exclusively on DATA
- * blocks, and never removing more than the block's size.
+ * blocks, and never removing more than the block's size. <n> must also never
+ * be equal to the block's size, a fully consumed block must be removed with
+ * htx_remove_blk() instead.
  */
 static inline void htx_cut_data_blk(struct htx *htx, struct htx_blk *blk, uint32_t n)
 {
+	BUG_ON(n >= htx_get_blksz(blk));
+
 	if (blk->addr == htx->end_addr)
 		htx->end_addr += n;
 	blk->addr += n;
@@ -687,7 +807,7 @@ static inline int htx_almost_full(const struct htx *htx)
 static inline void htx_reset(struct htx *htx)
 {
 	htx->tail = htx->head  = htx->first = -1;
-	htx->data = 0;
+	htx->data = htx->hdrs_data = 0;
 	htx->tail_addr = htx->head_addr = htx->end_addr = 0;
 	htx->flags = HTX_FL_NONE;
 }
@@ -776,31 +896,48 @@ static inline int htx_is_not_empty(const struct htx *htx)
 	return (htx->head != -1);
 }
 
-/* Returns 1 if no more data are expected for the message <htx>. Otherwise it
+/* Return 1 if the message is empty and there is no parsing/internal error flag
+ * set. Otherwise it return 0.
+ */
+static inline int htx_is_empty_noerr(const struct htx *htx)
+{
+	return (htx_is_empty(htx) && !(htx->flags & (HTX_FL_PARSING_ERROR|HTX_FL_PROCESSING_ERROR)));
+}
+
+/* Returns 1 if more data are expected for the message <htx>. Otherwise it
  * returns 0. Note that it is illegal to call this with htx == NULL. This
- * function relies on the HTX_FL_EOM flags. It means tunneled data are not
+ * function relies on htx_msg_ended(). It means tunneled data are not
  * considered here.
  */
 static inline int htx_expect_more(const struct htx *htx)
 {
-	return !(htx->flags & HTX_FL_EOM);
+	return !htx_msg_ended(htx);
 }
 
-/* Set EOM flag in <htx>. This function is useful if the HTX message is empty.
- * In this case, an EOT block is appended first to ensure the EOM will be
- * forwarded as expected. This is a workaround as it is not possibly currently
- * to push an empty HTX DATA block.
+/* Set EOM flag in <htx>. This function must always be called to report the end
+ * of the message. Corresponding flags must never be added by hand, except from
+ * the HTX API itself. It must also be called after the last block of the
+ * message was added. Finally, this function takes care to add a NOOP block if
+ * the HTX message is empty, so the EOM flag is not carried by an EOT block.
  *
  * Returns 1 on success else 0.
  */
 static inline int htx_set_eom(struct htx *htx)
 {
+	struct htx_blk *blk;
+
 	if (htx_is_empty(htx)) {
-		if (!htx_add_endof(htx, HTX_BLK_EOT))
+		if (!htx_add_noop(htx))
 			return 0;
 	}
 
-	htx->flags |= HTX_FL_EOM;
+	blk = ASSUME_NONNULL(htx_get_tail_blk(htx));
+
+	BUG_ON(htx_get_blk_type(blk) != HTX_BLK_EOH &&
+	       htx_get_blk_type(blk) != HTX_BLK_EOT &&
+	       htx_get_blk_type(blk) != HTX_BLK_NOOP &&
+	       htx_get_blk_type(blk) != HTX_BLK_DATA);
+	blk->flags |= HTX_BLK_FL_EOM;
 	return 1;
 }
 
@@ -810,28 +947,41 @@ static inline int htx_set_eom(struct htx *htx)
  */
 static inline int htx_copy_msg(struct htx *htx, const struct buffer *msg)
 {
-	/* The destination HTX message is allocated and empty, we can do a raw copy */
-	if (htx_is_empty(htx) && htx_free_space(htx)) {
+	struct htx *htx_msg = htxbuf(msg);
+
+	/* The destination HTX message is empty and the message to append has
+	 * has the same size, we can do a raw copy.
+	 */
+	if (htx_is_empty(htx) && htx->size == htx_msg->size) {
 		memcpy(htx, msg->area, msg->size);
 		return 1;
 	}
 
-	/* Otherwise, we need to append the HTX message */
-	return htx_append_msg(htx, htxbuf(msg));
+	/* Otherwise, we need to append the HTX message, block per block */
+	return htx_append_msg(htx, htx_msg);
 }
 
-/* Remove all blocks except headers. Trailers will also be removed too. */
+/* Remove all blocks except headers. Trailers will also be removed too. The
+ * EOM flag, if set on the payload part, it is then reinserted. It means a
+ * NOOP block could be added if the message only contains payload.
+ */
 static inline void htx_skip_msg_payload(struct htx *htx)
 {
 	struct htx_blk *blk = htx_get_first_blk(htx);
+	int eom = 0;
 
 	while (blk) {
 		enum htx_blk_type type = htx_get_blk_type(blk);
 
-		blk = ((type > HTX_BLK_EOH)
-		       ? htx_remove_blk(htx, blk)
-		       : htx_get_next_blk(htx, blk));
+		if (type > HTX_BLK_EOH) {
+			eom |= !!(blk->flags & HTX_BLK_FL_EOM);
+			blk = htx_remove_blk(htx, blk);
+		}
+		else
+			blk = htx_get_next_blk(htx, blk);
 	}
+	if (eom)
+		htx_set_eom(htx);
 }
 
 /* Returns the number of used blocks in the HTX message <htx>. Note that it is
@@ -851,8 +1001,10 @@ static inline const char *htx_blk_type_str(enum htx_blk_type type)
 		case HTX_BLK_HDR:    return "HTX_BLK_HDR";
 		case HTX_BLK_EOH:    return "HTX_BLK_EOH";
 		case HTX_BLK_DATA:   return "HTX_BLK_DATA";
+		case HTX_BLK_RAW_DATA: return "HTX_BLK_RAW_DATA";
 		case HTX_BLK_TLR:    return "HTX_BLK_TLR";
 		case HTX_BLK_EOT:    return "HTX_BLK_EOT";
+		case HTX_BLK_NOOP:   return "HTX_BLK_NOOP";
 		case HTX_BLK_UNUSED: return "HTX_BLK_UNUSED";
 		default:             return "HTX_BLK_???";
 	};
@@ -863,9 +1015,9 @@ static inline void htx_dump(struct buffer *chunk, const struct htx *htx, int ful
 {
 	int32_t pos;
 
-	chunk_appendf(chunk, " htx=%p(size=%u,data=%u,used=%u,wrap=%s,flags=0x%08x,"
+	chunk_appendf(chunk, " htx=%p(size=%u,data=%u,hdrs=%u,used=%u,wrap=%s,flags=0x%08x,"
 		      "first=%d,head=%d,tail=%d,tail_addr=%d,head_addr=%d,end_addr=%d)",
-		      htx, htx->size, htx->data, htx_nbblks(htx), (!htx->head_addr) ? "NO" : "YES",
+		      htx, htx->size, htx->data, htx->hdrs_data, htx_nbblks(htx), (!htx->head_addr) ? "NO" : "YES",
 		      htx->flags, htx->first, htx->head, htx->tail,
 		      htx->tail_addr, htx->head_addr, htx->end_addr);
 
@@ -885,20 +1037,20 @@ static inline void htx_dump(struct buffer *chunk, const struct htx *htx, int ful
 
 		if (type == HTX_BLK_REQ_SL || type == HTX_BLK_RES_SL) {
 			sl = htx_get_blk_ptr(htx, blk);
-			chunk_appendf(chunk, "\t\t[%u] type=%-17s - size=%-6u - addr=%-6u\t%.*s %.*s %.*s\n",
-				      pos, htx_blk_type_str(type), sz, blk->addr,
+			chunk_appendf(chunk, "\t\t[%u] type=%-17s - flags=0x%02x - size=%-6u - addr=%-6u\t%.*s %.*s %.*s\n",
+				      pos, htx_blk_type_str(type), blk->flags, sz, blk->addr,
 				      HTX_SL_P1_LEN(sl), HTX_SL_P1_PTR(sl),
 				      HTX_SL_P2_LEN(sl), HTX_SL_P2_PTR(sl),
 				      HTX_SL_P3_LEN(sl), HTX_SL_P3_PTR(sl));
 		}
 		else if (type == HTX_BLK_HDR || type == HTX_BLK_TLR)
-			chunk_appendf(chunk, "\t\t[%u] type=%-17s - size=%-6u - addr=%-6u\t%.*s: %.*s\n",
-				      pos, htx_blk_type_str(type), sz, blk->addr,
+			chunk_appendf(chunk, "\t\t[%u] type=%-17s - flags=0x%02x - size=%-6u - addr=%-6u\t%.*s: %.*s\n",
+				      pos, htx_blk_type_str(type), blk->flags, sz, blk->addr,
 				      (int)MIN(n.len, 32), n.ptr,
 				      (int)MIN(v.len, 64), v.ptr);
 		else
-			chunk_appendf(chunk, "\t\t[%u] type=%-17s - size=%-6u - addr=%-6u%s\n",
-				      pos, htx_blk_type_str(type), sz, blk->addr,
+			chunk_appendf(chunk, "\t\t[%u] type=%-17s - flags=0x%02x - size=%-6u - addr=%-6u%s\n",
+				      pos, htx_blk_type_str(type), blk->flags, sz, blk->addr,
 				      (!v.len ? "\t<empty>" : ""));
 	}
 }

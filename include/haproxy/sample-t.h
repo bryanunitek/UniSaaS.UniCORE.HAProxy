@@ -142,6 +142,16 @@ enum {
 	/* This composite one is useful to detect if an http_txn needs to be allocated */
 	SMP_USE_HTTP_ANY = SMP_USE_HRQHV | SMP_USE_HRQHP | SMP_USE_HRQBO |
 	                   SMP_USE_HRSHV | SMP_USE_HRSHP | SMP_USE_HRSBO,
+
+	/* The values below are not sources but properties of the fetched
+	 * contents. Their names start with "SMP_USE__" to distinguish them from
+	 * the sources. They are not mapped to any SMP_SRC_* value and are thus
+	 * ignored when computing the validity domain. They are allocated from
+	 * the topmost bit downwards, and the sources must never reach them. They
+	 * are or'ed into the ACLs' and conditions' ->use like sources, which
+	 * allows to quickly check whether a condition depends on such contents.
+	 */
+	SMP_USE__MAY_ALIAS = 1U << 31,  /* contents may be aliased: multiple equivalent forms (eg: %-encoding, case, "/./") */
 };
 
 /* Sample validity is computed from the fetch sources above when keywords
@@ -238,6 +248,7 @@ union smp_ctx {
  */
 struct sample {
 	unsigned int flags;       /* SMP_F_* */
+	unsigned int opt; /* fetch options (SMP_OPT_*) */
 	struct sample_data data;
 	union smp_ctx ctx;
 
@@ -249,7 +260,6 @@ struct sample {
 	struct proxy *px;
 	struct session *sess;
 	struct stream *strm; /* WARNING! MAY BE NULL! (eg: tcp-request connection) */
-	unsigned int opt; /* fetch options (SMP_OPT_*) */
 };
 
 /* Descriptor for a sample conversion */
@@ -267,6 +277,16 @@ struct sample_conv {
 	unsigned int out_type;                    /* output sample type */
 	void *private;                            /* private values. only used by maps and Lua */
 	struct thread_exec_ctx exec_ctx;          /* execution context */
+};
+
+/* context used to walk over the characters of a set definition using the
+ * syntax of the "tr" converter (see tr_set_init()).
+ */
+struct tr_set_ctx {
+	const char *ptr;     /* next char to parse */
+	const char *end;     /* end of the set definition */
+	int (*cls)(int c);   /* non-NULL when walking over a character class */
+	int cur, last;       /* next and last chars of the current range/class */
 };
 
 /* sample conversion expression */

@@ -28,7 +28,6 @@
 #include <haproxy/log.h>
 #include <haproxy/regex.h>
 #include <haproxy/sample.h>
-#include <haproxy/tools.h>
 
 
 struct buffer http_err_chunks[HTTP_ERR_SIZE];
@@ -285,41 +284,12 @@ int http_match_header(const struct htx *htx, const struct my_regex *re, struct h
  */
 int http_add_header(struct htx *htx, const struct ist n, const struct ist v, int update_authority)
 {
-	struct htx_blk *blk;
-	struct htx_sl *sl;
-	enum htx_blk_type type = htx_get_tail_type(htx);
-	int32_t prev;
-
-	blk = htx_add_header(htx, n, v);
-	if (!blk)
+	if (!htx_add_header(htx, n, v))
 		goto fail;
 
-	if (unlikely(type < HTX_BLK_EOH))
-		goto end;
-
-	/* <blk> is the head, swap it iteratively with its predecessor to place
-	 * it just before the end-of-header block. So blocks remains ordered. */
-	for (prev = htx_get_prev(htx, htx->tail); prev != htx->first; prev = htx_get_prev(htx, prev)) {
-		struct htx_blk   *pblk = htx_get_blk(htx, prev);
-		enum htx_blk_type ptype = htx_get_blk_type(pblk);
-
-		/* Swap .addr and .info fields */
-		blk->addr ^= pblk->addr; pblk->addr ^= blk->addr; blk->addr ^= pblk->addr;
-		blk->info ^= pblk->info; pblk->info ^= blk->info; blk->info ^= pblk->info;
-
-		if (blk->addr == pblk->addr)
-			blk->addr += htx_get_blksz(pblk);
-
-		/* Stop when end-of-header is reached */
-		if (ptype == HTX_BLK_EOH)
-			break;
-
-		blk = pblk;
-	}
-
-  end:
 	if (update_authority) {
-		sl = http_get_stline(htx);
+		struct htx_sl *sl = http_get_stline(htx);
+
 		if (sl && (sl->flags & HTX_SL_F_HAS_AUTHORITY) && isteqi(n, ist("host"))) {
 			if (!http_update_authority(htx, sl, v))
 				goto fail;
@@ -791,8 +761,11 @@ int http_remove_header(struct htx *htx, struct http_hdr_ctx *ctx)
 		start--;
 		len++;
 	}
-	/* Update the block content and its len */
-	memmove(start, start+len, v.len-len);
+	/* Update the block content and its len. Only the bytes located after the
+	 * removed part must be moved, so the offset of <start> inside the value
+	 * must be taken into account.
+	 */
+	memmove(start, start+len, istend(v) - (start+len));
 	htx_change_blk_value_len(htx, blk, v.len-len);
 
 	/* Finally update the ctx */
@@ -810,9 +783,10 @@ int http_remove_header(struct htx *htx, struct http_hdr_ctx *ctx)
  */
 int http_update_authority(struct htx *htx, struct htx_sl *sl, const struct ist host)
 {
-	struct buffer *temp = get_trash_chunk();
+	struct buffer *temp;
 	struct ist meth, vsn, uri, authority;
 	struct http_uri_parser parser;
+	int ret;
 
 	uri = htx_sl_req_uri(sl);
 	parser = http_uri_parser_init(uri);
@@ -823,6 +797,16 @@ int http_update_authority(struct htx *htx, struct htx_sl *sl, const struct ist h
 	/* Don't update the uri if there is no change */
 	if (isteq(host, authority))
 		return 1;
+
+	/* <host> may itself be stored in a trash chunk (e.g. the result of a
+	 * replace-header rule), and the replacement of the header value may
+	 * already have rotated the trash chunks for a defrag. A rotating
+	 * trash chunk could then be the one holding <host>, so a dedicated one
+	 * is used here.
+	 */
+	temp = alloc_trash_chunk();
+	if (!temp)
+		return 0;
 
 	/* Start by copying old method and version */
 	chunk_memcat(temp, HTX_SL_REQ_MPTR(sl), HTX_SL_REQ_MLEN(sl)); /* meth */
@@ -836,8 +820,9 @@ int http_update_authority(struct htx *htx, struct htx_sl *sl, const struct ist h
 	chunk_memcat(temp, istend(authority), istend(uri) - istend(authority));
 	uri = ist2(temp->area + meth.len + vsn.len, host.len + uri.len - authority.len); /* uri */
 
-	return http_replace_stline(htx, meth, uri, vsn);
-
+	ret = http_replace_stline(htx, meth, uri, vsn);
+	free_trash_chunk(temp);
+	return ret;
 }
 
 /* Update the header host by extracting the authority of the uri <uri>. flags of
@@ -1115,8 +1100,7 @@ int http_str_to_htx(struct buffer *buf, struct ist raw, char **errmsg)
 		}
 		ret += sent;
 	}
-
-	htx->flags |= HTX_FL_EOM;
+	htx_set_eom(htx);
 
 	return 1;
 
@@ -1477,6 +1461,34 @@ int http_check_http_reply(struct http_reply *reply, struct proxy *px, char **err
 	return ret;
 }
 
+/* list of supported keywords for the "return" action below */
+enum {
+	HTTP_RET_KW_STATUS,
+	HTTP_RET_KW_CONT_TYPE,
+	HTTP_RET_KW_ERRORFILES,
+	HTTP_RET_KW_DEF_ERRFILES,
+	HTTP_RET_KW_ERRORFILE,
+	HTTP_RET_KW_FILE,
+	HTTP_RET_KW_STRING,
+	HTTP_RET_KW_LF_FILE,
+	HTTP_RET_KW_LF_STRING,
+	HTTP_RET_KW_HDR,
+	HTTP_RET_KW // must be last
+};
+
+const char *http_return_kwlist[] = {
+	[HTTP_RET_KW_STATUS]       = "status",
+	[HTTP_RET_KW_CONT_TYPE]    = "content-type",
+	[HTTP_RET_KW_ERRORFILES]   = "errorfiles",
+	[HTTP_RET_KW_DEF_ERRFILES] = "default-errorfiles",
+	[HTTP_RET_KW_ERRORFILE]    = "errorfile",
+	[HTTP_RET_KW_FILE]         = "file",
+	[HTTP_RET_KW_STRING]       = "string",
+	[HTTP_RET_KW_LF_FILE]      = "lf-file",
+	[HTTP_RET_KW_LF_STRING]    = "lf-string",
+	[HTTP_RET_KW_HDR]          = "hdr",
+};
+
 /* Parse an "http reply". It returns the reply on success or NULL on error. This
  * function creates one of the following http replies :
  *
@@ -1502,7 +1514,7 @@ struct http_reply *http_parse_http_reply(const char **args, int *orig_arg, struc
 	const char *act_arg = NULL;
 	char *obj = NULL;
 	int cur_arg, cap = 0, objlen = 0, fd = -1;
-
+	size_t kwidx = 0;
 
 	reply = calloc(1, sizeof(*reply));
 	if (!reply) {
@@ -1524,7 +1536,24 @@ struct http_reply *http_parse_http_reply(const char **args, int *orig_arg, struc
 
 	cur_arg = *orig_arg;
 	while (*args[cur_arg]) {
-		if (strcmp(args[cur_arg], "status") == 0) {
+		int match;
+
+		if (strcmp(args[cur_arg], "if") == 0 || strcmp(args[cur_arg], "unless") == 0)
+			break;
+
+		match = find_word_index_in_array(http_return_kwlist, sizeof(http_return_kwlist[0]),
+		                                 HTTP_RET_KW, 0, args[cur_arg], &kwidx);
+		if (match != 2) {
+			memprintf(errmsg, "unknown keyword '%s' in '%s'.%s%s%s\n",
+				 args[cur_arg], args[0],
+				 match == 1 ? " Maybe you meant '" : "",
+				 match == 1 ? http_return_kwlist[kwidx] : "",
+				 match == 1 ? "' ?" : "");
+			goto error;
+		}
+
+		switch (kwidx) {
+		case HTTP_RET_KW_STATUS:
 			cur_arg++;
 			if (!*args[cur_arg]) {
 				memprintf(errmsg, "'%s' expects <status_code> as argument", args[cur_arg-1]);
@@ -1536,8 +1565,9 @@ struct http_reply *http_parse_http_reply(const char **args, int *orig_arg, struc
 				goto error;
 			}
 			cur_arg++;
-		}
-		else if (strcmp(args[cur_arg], "content-type") == 0) {
+			break;
+
+		case HTTP_RET_KW_CONT_TYPE:
 			cur_arg++;
 			if (!*args[cur_arg]) {
 				memprintf(errmsg, "'%s' expects <ctype> as argument", args[cur_arg-1]);
@@ -1546,8 +1576,9 @@ struct http_reply *http_parse_http_reply(const char **args, int *orig_arg, struc
 			free(reply->ctype);
 			reply->ctype = strdup(args[cur_arg]);
 			cur_arg++;
-		}
-		else if (strcmp(args[cur_arg], "errorfiles") == 0) {
+			break;
+
+		case HTTP_RET_KW_ERRORFILES:
 			if (reply->type != HTTP_REPLY_EMPTY) {
 				memprintf(errmsg, "unexpected '%s' argument, '%s' already defined", args[cur_arg], act_arg);
 				goto error;
@@ -1565,8 +1596,9 @@ struct http_reply *http_parse_http_reply(const char **args, int *orig_arg, struc
 			}
 			reply->type = HTTP_REPLY_ERRFILES;
 			cur_arg++;
-		}
-		else if (strcmp(args[cur_arg], "default-errorfiles") == 0) {
+			break;
+
+		case HTTP_RET_KW_DEF_ERRFILES:
 			if (reply->type != HTTP_REPLY_EMPTY) {
 				memprintf(errmsg, "unexpected '%s' argument, '%s' already defined", args[cur_arg], act_arg);
 				goto error;
@@ -1574,8 +1606,9 @@ struct http_reply *http_parse_http_reply(const char **args, int *orig_arg, struc
 			act_arg = args[cur_arg];
 			reply->type = HTTP_REPLY_ERRMSG;
 			cur_arg++;
-		}
-		else if (strcmp(args[cur_arg], "errorfile") == 0) {
+			break;
+
+		case HTTP_RET_KW_ERRORFILE:
 			if (reply->type != HTTP_REPLY_EMPTY) {
 				memprintf(errmsg, "unexpected '%s' argument, '%s' already defined", args[cur_arg], act_arg);
 				goto error;
@@ -1592,8 +1625,9 @@ struct http_reply *http_parse_http_reply(const char **args, int *orig_arg, struc
 			}
 			reply->type = HTTP_REPLY_ERRMSG;
 			cur_arg++;
-		}
-		else if (strcmp(args[cur_arg], "file") == 0) {
+			break;
+
+		case HTTP_RET_KW_FILE:
 			if (reply->type != HTTP_REPLY_EMPTY) {
 				memprintf(errmsg, "unexpected '%s' argument, '%s' already defined", args[cur_arg], act_arg);
 				goto error;
@@ -1626,8 +1660,9 @@ struct http_reply *http_parse_http_reply(const char **args, int *orig_arg, struc
 			chunk_initlen(&reply->body.obj, obj, global.tune.bufsize, objlen);
 			obj = NULL;
 			cur_arg++;
-		}
-		else if (strcmp(args[cur_arg], "string") == 0) {
+			break;
+
+		case HTTP_RET_KW_STRING:
 			if (reply->type != HTTP_REPLY_EMPTY) {
 				memprintf(errmsg, "unexpected '%s' argument, '%s' already defined", args[cur_arg], act_arg);
 				goto error;
@@ -1648,8 +1683,9 @@ struct http_reply *http_parse_http_reply(const char **args, int *orig_arg, struc
 			chunk_initlen(&reply->body.obj, obj, global.tune.bufsize, objlen);
 			obj = NULL;
 			cur_arg++;
-		}
-		else if (strcmp(args[cur_arg], "lf-file") == 0) {
+			break;
+
+		case HTTP_RET_KW_LF_FILE:
 			if (reply->type != HTTP_REPLY_EMPTY) {
 				memprintf(errmsg, "unexpected '%s' argument, '%s' already defined", args[cur_arg], act_arg);
 				goto error;
@@ -1682,8 +1718,9 @@ struct http_reply *http_parse_http_reply(const char **args, int *orig_arg, struc
 			reply->type = HTTP_REPLY_LOGFMT;
 			lf_expr_init(&reply->body.fmt);
 			cur_arg++;
-		}
-		else if (strcmp(args[cur_arg], "lf-string") == 0) {
+			break;
+
+		case HTTP_RET_KW_LF_STRING:
 			if (reply->type != HTTP_REPLY_EMPTY) {
 				memprintf(errmsg, "unexpected '%s' argument, '%s' already defined", args[cur_arg], act_arg);
 				goto error;
@@ -1695,12 +1732,17 @@ struct http_reply *http_parse_http_reply(const char **args, int *orig_arg, struc
 				goto error;
 			}
 			obj = strdup(args[cur_arg]);
+			if (!obj) {
+				memprintf(errmsg, "out of memory");
+				goto error;
+			}
 			objlen = strlen(args[cur_arg]);
 			reply->type = HTTP_REPLY_LOGFMT;
 			lf_expr_init(&reply->body.fmt);
 			cur_arg++;
-		}
-		else if (strcmp(args[cur_arg], "hdr") == 0) {
+			break;
+
+		case HTTP_RET_KW_HDR:
 			cur_arg++;
 			if (!*args[cur_arg] || !*args[cur_arg+1]) {
 				memprintf(errmsg, "'%s' expects <name> and <value> as arguments", args[cur_arg-1]);
@@ -1730,9 +1772,8 @@ struct http_reply *http_parse_http_reply(const char **args, int *orig_arg, struc
 				goto error;
 
 			cur_arg += 2;
-		}
-		else
 			break;
+		}
 	}
 
 	if (reply->type == HTTP_REPLY_EMPTY) { /* no payload */
@@ -1831,9 +1872,12 @@ struct http_reply *http_parse_http_reply(const char **args, int *orig_arg, struc
  *
  * The normalization is processed on the target-uri at the condition that it is
  * in absolute-form. In the case where the target-uri was normalized, every
- * host headers values found are also replaced by the normalized hostname. This
- * assumes that the target-uri and host headers were properly identify as
- * similar before calling this function.
+ * host headers values found are also replaced by the normalized hostname. In
+ * addition, a host header value carrying the scheme's default port (or an
+ * empty one) is normalized as well even when the authority does not carry any
+ * port, so that the analyser, the ACLs, the cache and the forwarded request
+ * all see the same host value. This assumes that the target-uri and host
+ * headers were properly identify as similar before calling this function.
  */
 int http_scheme_based_normalize(struct htx *htx)
 {
@@ -1872,10 +1916,30 @@ int http_scheme_based_normalize(struct htx *htx)
 		normalize = 1;
 	}
 
+	/* Check for host header normalization if not performe on the authority */
+	if (!normalize) {
+		ctx.blk = NULL;
+		while (http_find_header(htx, ist("host"), &ctx, 1)) {
+			struct ist hval = ctx.value;
+			struct ist hport = http_get_host_port(hval);
+
+			if (!isttest(hport) || !http_is_default_port(scheme, hport))
+				continue;
+			hval = isttrim(hval, istlen(hval) - istlen(hport) - 1);
+			if (!isteqi(hval, host))
+				continue;
+			normalize = 1;
+			break;
+		}
+	}
+
 	if (normalize) {
 		/* reconstruct the uri with removal of the port */
 		struct buffer *temp = alloc_trash_chunk();
 		struct ist meth, vsn;
+
+		if (!temp)
+			goto fail;
 
 		/* meth */
 		chunk_memcat(temp, HTX_SL_REQ_MPTR(sl), HTX_SL_REQ_MLEN(sl));
@@ -1956,11 +2020,8 @@ void http_cookie_register(struct http_hdr *list, int idx, int *first, int *last)
  */
 int http_cookie_merge(struct htx *htx, struct http_hdr *list, int first)
 {
-	uint32_t fs; /* free space */
-	uint32_t bs; /* block size */
-	uint32_t vl; /* value len */
-	uint32_t tl; /* total length */
 	struct htx_blk *blk;
+	struct ist v;
 
 	if (first < 0)
 		return 0;
@@ -1969,31 +2030,184 @@ int http_cookie_merge(struct htx *htx, struct http_hdr *list, int first)
 	if (!blk)
 		return 1;
 
-	tl = list[first].v.len;
-	fs = htx_free_data_space(htx);
-	bs = htx_get_blksz(blk);
-
-	/* for each extra cookie, we'll extend the cookie's value and insert
-	 * ";" before the new value.
-	 */
-	fs += tl; /* first one is already counted */
-
-	/* Loop over cookies linked list built from http_cookie_register. */
 	while ((first = list[first].n.len) >= 0) {
-		vl = list[first].v.len;
-		tl += vl + 2;
-		if (tl > fs)
+		v = htx_get_blk_value(htx, blk);
+		blk = htx_replace_blk_value(htx, blk, ist2(istend(v), 0), ist("; "));
+		if (!blk)
 			return 1;
 
-		htx_change_blk_value_len(htx, blk, tl);
-		*(char *)(htx_get_blk_ptr(htx, blk) + bs + 0) = ';';
-		*(char *)(htx_get_blk_ptr(htx, blk) + bs + 1) = ' ';
-		memcpy(htx_get_blk_ptr(htx, blk) + bs + 2,
-		       list[first].v.ptr, vl);
-		bs += vl + 2;
+		v = htx_get_blk_value(htx, blk);
+		blk = htx_replace_blk_value(htx, blk, ist2(istend(v), 0), list[first].v);
+		if (!blk)
+			return 1;
 	}
 
 	return 0;
+}
+
+/* Takes an HTTP trailers list <list> terminated by a name being <NULL,0> and
+ * emits the equivalent HTX trailers blocks. The output contents are emitted in
+ * <htx>, and an HTTP_PRS_SUCCESS status code is returned if some bytes were
+ * emitted. In case of error, another code is returned, indicating the nature
+ * of the problem. The caller must have verified that the message in the buffer
+ * is compatible with receipt of trailers. The <flags> is a union of HTTP_PF_*
+ * describing the parser's state and permissions (direction, pseudo-headers,
+ * etc).
+ *
+ * The trailers list <list> must be composed of :
+ *   - n.name != NULL, n.len  > 0 : literal trailer name
+ *   - n.name == NULL, n.len  > 0 : reserved for indexed pseudo headers
+ *   - n.name ignored, n.len == 0 : end of list
+ *   - in all cases except the end of list, v.name and v.len must designate a
+ *     valid value.
+ */
+enum http_parser_status http_trailers_to_htx(struct http_hdr *list, struct htx *htx, uint flags)
+{
+	uint32_t data_ofs = htx->data; /* used to rollback on error */
+	enum http_parser_status ret = HTTP_PRS_SUCCESS;
+	struct ist v;
+	uint32_t idx;
+	int i;
+
+	for (idx = 0; list[idx].n.len != 0; idx++) {
+		if (!isttest(list[idx].n) ||           // indexed pseudo header
+		    istmatch(list[idx].n, ist(":"))) { // raw pseudo header
+			/* RFC 9114 4.3. HTTP Control Data
+			 * RFC 9113 8.3. HTTP Control Data
+			 * Pseudo-header fields MUST NOT appear in trailer sections.
+			 */
+			ret = HTTP_PRS_PHDR_TRL;
+			goto fail;
+		}
+
+		/* RFC 9113 8.2.1. Field Validity:
+		 *
+		 *   An implementation that validates fields according to the
+		 *   definitions in Sections 5.1 and 5.5 of [HTTP] only needs
+		 *   an additional check that field names do not include
+		 *   uppercase characters.
+		 *
+		 * RFC 9110 5.1. Field Names:
+		 *   field-name     = token
+		 */
+		for (i = 0; i < list[idx].n.len; i++) {
+			if (!(flags & HTTP_PF_UPCASE_OK) &&
+			    (uint8_t)(list[idx].n.ptr[i] - 'A') <= 'Z' - 'A') {
+				ret = HTTP_PRS_INV_HNAME;
+				goto fail;
+			}
+
+			if (!HTTP_IS_TOKEN(list[idx].n.ptr[i])) {
+				ret = HTTP_PRS_INV_HNAME;
+				goto fail;
+			}
+
+			if (list[idx].n.ptr[i] == '_' &&
+			    http_harden(HTTP_HRD_REJ_USCORE_TLR_NAM)) {
+				ret = HTTP_PRS_INV_HNAME;
+				goto fail;
+			}
+		}
+
+		/* All field names affecting decoding or routing are forbidden
+		 * in trailers.
+		 */
+		if (isteqi(list[idx].n, ist("host")) ||
+		    isteqi(list[idx].n, ist("content-length")) ||
+		    isteqi(list[idx].n, ist("connection")) ||
+		    isteqi(list[idx].n, ist("proxy-connection")) ||
+		    isteqi(list[idx].n, ist("keep-alive")) ||
+		    isteqi(list[idx].n, ist("upgrade")) ||
+		    isteqi(list[idx].n, ist("te")) ||
+		    isteqi(list[idx].n, ist("transfer-encoding"))) {
+			ret = HTTP_PRS_FORB_TRL;
+			goto fail;
+		}
+
+		/* RFC 9113 8.2.1. Field validity
+		 *
+		 *   A field value MUST NOT contain the zero value (ASCII NUL,
+		 *   0x00), line feed (ASCII LF, 0x0a), or carriage return (ASCII
+		 *   CR, 0x0d) at any position.
+		 *
+		 * RFC 9114 10.3 Intermediary-Encapsulation Attacks
+		 *
+		 *   While most values that can be encoded will not alter field
+		 *   parsing, carriage return (ASCII 0x0d), line feed (ASCII 0x0a),
+		 *   and the null character (ASCII 0x00) might be exploited by an
+		 *   attacker if they are translated verbatim. Any request or
+		 *   response that contains a character not permitted in a field
+		 *   value MUST be treated as malformed
+		 */
+		if (unlikely(http_header_has_forbidden_char(list[idx].v, istptr(list[idx].v)))) {
+			ret = HTTP_PRS_INV_HVAL;
+			goto fail;
+		}
+
+		/* we may have to delete any trailer (we do that after syntax check) */
+		if (unlikely(http_harden(HTTP_HRD_DEL_ALL_TLR))) {
+			/* skip it, so it won't be added */
+			continue;
+		}
+
+		/* we may have to delete trailers with underscores
+		 * in their names. These ones are already marked
+		 * as found when not rejected so we can avoid a
+		 * costly lookup in normal times.
+		 */
+		if (unlikely(http_hdng_chk.found & HTTP_HRD_REJ_USCORE_TLR_NAM) &&
+		    istlen(istfind(list[idx].n, '_')) && http_harden(HTTP_HRD_DEL_USCORE_TLR_NAM)) {
+			/* skip it, so it won't be added */
+			continue;
+		}
+
+		/* we may have to delete unregistered header names (X-) */
+		if (unlikely(http_hdng_chk.rules & HTTP_HRD_DEL_UNREG_TLR) &&
+		    (list[idx].n.len > 1 && list[idx].n.ptr[1] == '-' &&
+		     (list[idx].n.ptr[0] == 'x' || list[idx].n.ptr[0] == 'X')) &&
+		    http_harden(HTTP_HRD_DEL_UNREG_TLR)) {
+			/* skip it, so it won't be added */
+			continue;
+		}
+
+		/* trim leading/trailing LWS as per RC9113#8.2.1 */
+		for (v = list[idx].v; v.len; v.len--) {
+			if (unlikely(HTTP_IS_LWS(*v.ptr)))
+				v.ptr++;
+			else if (!unlikely(HTTP_IS_LWS(v.ptr[v.len - 1])))
+				break;
+		}
+
+		if (!htx_add_trailer(htx, list[idx].n, v)) {
+			ret = HTTP_PRS_TOO_MANY;
+			goto fail;
+		}
+	}
+
+	/* Check the number of trailers against "tune.http.maxhdr" value
+	 * before adding EOT block
+	 */
+	if (idx > global.tune.max_http_hdr) {
+		ret = HTTP_PRS_TOO_MANY;
+		goto fail;
+	}
+
+	/* now finalize the trailers block */
+	if (!htx_add_endof(htx, HTX_BLK_EOT)) {
+		ret = HTTP_PRS_TOO_LARGE;
+		goto fail;
+	}
+
+	return HTTP_PRS_SUCCESS;
+
+ fail:
+	/* Rollback the partial conversion. Note that a pointer on the tail
+	 * block cannot be used for this because it encodes a block position
+	 * and adding blocks may compact the block table, so rely on the
+	 * amount of data that was present on entry instead.
+	 */
+	htx_truncate(htx, data_ofs);
+	return ret;
 }
 
 /* Parses the "errorloc[302|303]" proxy keyword */
@@ -2722,6 +2936,7 @@ smp_fetch_htx_has_eom(const struct arg *arg_p, struct sample *smp, const char *k
 {
 	struct channel *chn;
 	struct htx *htx;
+	struct htx_blk *blk;
 
 	if (!smp->strm)
 		return 0;
@@ -2731,7 +2946,20 @@ smp_fetch_htx_has_eom(const struct arg *arg_p, struct sample *smp, const char *k
 	if (!htx)
 		return 0;
 
-	smp->data.u.sint = !!(htx->flags & HTX_FL_EOM);
+	/* Look for a block carrying the EOM flag. htx_msg_ended() cannot be
+	 * used here because it also reports the end of the message when the
+	 * block carrying the flag was already consumed. Here we really want to
+	 * know if the HTX message contains such block. Note it is not
+	 * necessarily the tail block because tunneled data may be stored after
+	 * the end of the message.
+	 */
+	smp->data.u.sint = 0;
+	for (blk = htx_get_head_blk(htx); blk; blk = htx_get_next_blk(htx, blk)) {
+		if (blk->flags & HTX_BLK_FL_EOM) {
+			smp->data.u.sint = 1;
+			break;
+		}
+	}
 	smp->data.type   = SMP_T_BOOL;
 	smp->flags = SMP_F_VOLATILE | SMP_F_MAY_CHANGE;
 	return 1;
@@ -2985,7 +3213,7 @@ smp_fetch_htx_blk_data(const struct arg *arg_p, struct sample *smp, const char *
 	else
 		blk = ((pos >= htx->head && pos <= htx->tail) ? htx_get_blk(htx, pos) : NULL);
 
-	if (!blk || htx_get_blk_type(blk) != HTX_BLK_DATA) {
+	if (!blk || !htx_is_data_type(htx_get_blk_type(blk))) {
 		smp->data.u.str.size = 0;
 		smp->data.u.str.area = "";
 		smp->data.u.str.data = 0;

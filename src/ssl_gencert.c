@@ -36,7 +36,7 @@ static char *x509v3_ext_values[X509V3_EXT_SIZE] = {
 };
 /* LRU cache to store generated certificate */
 static struct lru64_head *ssl_ctx_lru_tree = NULL;
-static unsigned int       ssl_ctx_lru_seed = 0;
+static uint64_t           ssl_ctx_lru_seed = 0;
 static unsigned int	  ssl_ctx_serial;
 __decl_rwlock(ssl_ctx_lru_rwlock);
 
@@ -131,9 +131,12 @@ static SSL_CTX *ssl_sock_do_create_cert(const char *servername, struct bind_conf
 	if (!ssl_sock_sni_is_valid(servername))
 		goto mkcert_error;
 
+	HA_RWLOCK_RDLOCK(SNI_LOCK, &bind_conf->sni_lock);
 	sni_ctx = ssl_sock_choose_sni_ctx(bind_conf, NULL, "", 1, 1);
-	if (!sni_ctx)
+	if (!sni_ctx) {
+		HA_RWLOCK_RDUNLOCK(SNI_LOCK, &bind_conf->sni_lock);
 		goto mkcert_error;
+	}
 
 	/* Get the private key of the default certificate and use it */
 #ifdef HAVE_SSL_CTX_get0_privatekey
@@ -143,8 +146,12 @@ static SSL_CTX *ssl_sock_do_create_cert(const char *servername, struct bind_conf
 	if (tmp_ssl)
 		pkey = SSL_get_privatekey(tmp_ssl);
 #endif
-	if (!pkey)
+	if (!pkey) {
+		HA_RWLOCK_RDUNLOCK(SNI_LOCK, &bind_conf->sni_lock);
 		goto mkcert_error;
+	}
+	EVP_PKEY_up_ref(pkey);
+	HA_RWLOCK_RDUNLOCK(SNI_LOCK, &bind_conf->sni_lock);
 
 	/* Create the certificate */
 	if (!(newcrt = X509_new()))
@@ -238,6 +245,10 @@ static SSL_CTX *ssl_sock_do_create_cert(const char *servername, struct bind_conf
 	if (!(ssl_ctx = SSL_CTX_new(SSLv23_server_method())))
 		goto mkcert_error;
 
+	/* the custom extensions must match the ones of the initial context */
+	if (!ssl_sock_ctx_add_sctl_ext(bind_conf, ssl_ctx))
+		goto mkcert_error;
+
 	if (global_ssl.security_level > -1)
 		SSL_CTX_set_security_level(ssl_ctx, global_ssl.security_level);
 
@@ -299,6 +310,9 @@ static SSL_CTX *ssl_sock_do_create_cert(const char *servername, struct bind_conf
 #endif /* defined(SSL_CTX_set_tmp_ecdh) && !defined(OPENSSL_NO_ECDH) */
 #endif /* HA_OPENSSL_VERSION_NUMBER >= 0x10101000L */
  end:
+	if (ctmp) NCONF_free(ctmp);
+	if (tmp_ssl) SSL_free(tmp_ssl);
+	EVP_PKEY_free(pkey);
 	return ssl_ctx;
 
  mkcert_error:
@@ -306,13 +320,14 @@ static SSL_CTX *ssl_sock_do_create_cert(const char *servername, struct bind_conf
 	if (tmp_ssl) SSL_free(tmp_ssl);
 	if (ssl_ctx) SSL_CTX_free(ssl_ctx);
 	if (newcrt)  X509_free(newcrt);
+	EVP_PKEY_free(pkey);
 	return NULL;
 }
 
 
 /* Do a lookup for a certificate in the LRU cache used to store generated
  * certificates and immediately assign it to the SSL session if not null. */
-SSL_CTX *ssl_sock_assign_generated_cert(unsigned int key, struct bind_conf *bind_conf, SSL *ssl)
+SSL_CTX *ssl_sock_assign_generated_cert(uint64_t key, struct bind_conf *bind_conf, SSL *ssl)
 {
 	struct lru64 *lru = NULL;
 
@@ -335,14 +350,14 @@ SSL_CTX *ssl_sock_assign_generated_cert(unsigned int key, struct bind_conf *bind
  * exists in the lru cache (with no warranty it will not be removed by another
  * thread). It is kept for backward compatibility. */
 SSL_CTX *
-ssl_sock_get_generated_cert(unsigned int key, struct bind_conf *bind_conf)
+ssl_sock_get_generated_cert(uint64_t key, struct bind_conf *bind_conf)
 {
 	return ssl_sock_assign_generated_cert(key, bind_conf, NULL);
 }
 
 /* Set a certificate int the LRU cache used to store generated
  * certificate. Return 0 on success, otherwise -1 */
-int ssl_sock_set_generated_cert(SSL_CTX *ssl_ctx, unsigned int key, struct bind_conf *bind_conf)
+int ssl_sock_set_generated_cert(SSL_CTX *ssl_ctx, uint64_t key, struct bind_conf *bind_conf)
 {
 	struct lru64 *lru = NULL;
 
@@ -363,10 +378,10 @@ int ssl_sock_set_generated_cert(SSL_CTX *ssl_ctx, unsigned int key, struct bind_
 }
 
 /* Compute the key of the certificate. */
-unsigned int
+uint64_t
 ssl_sock_generated_cert_key(const void *data, size_t len)
 {
-	return XXH32(data, len, ssl_ctx_lru_seed);
+	return XXH3(data, len, ssl_ctx_lru_seed);
 }
 
 /* Generate a cert and immediately assign it to the SSL session so that the cert's
@@ -377,7 +392,7 @@ int ssl_sock_generate_certificate(const char *servername, struct bind_conf *bind
 	X509         *cacert  = bind_conf->ca_sign_ckch->cert;
 	SSL_CTX      *ssl_ctx = NULL;
 	struct lru64 *lru     = NULL;
-	unsigned int  key;
+	uint64_t      key;
 
 	key = ssl_sock_generated_cert_key(servername, strlen(servername));
 	if (ssl_ctx_lru_tree) {
@@ -411,14 +426,27 @@ error:
 }
 int ssl_sock_generate_certificate_from_conn(struct bind_conf *bind_conf, SSL *ssl)
 {
-	unsigned int key;
-	struct connection *conn = SSL_get_ex_data(ssl, ssl_app_data_index);
+	uint64_t key;
+	struct connection *conn = ssl_sock_get_conn(ssl, NULL);
+#ifdef USE_QUIC
+	struct quic_conn *qc = SSL_get_ex_data(ssl, ssl_qc_app_data_index);
+#endif
+	struct sockaddr_storage *dst = NULL;
 
-	if (conn_get_dst(conn)) {
-		key = ssl_sock_generated_cert_key(conn->dst, get_addr_len(conn->dst));
-		if (ssl_sock_assign_generated_cert(key, bind_conf, ssl))
-			return 1;
-	}
+	if (conn && conn_get_dst(conn))
+		dst = conn->dst;
+#ifdef USE_QUIC
+	else if (!conn && qc)
+		dst = &qc->local_addr;
+#endif
+
+	if (!dst)
+		return 0;
+
+	key = ssl_sock_generated_cert_key(dst, get_addr_len(dst));
+	if (ssl_sock_assign_generated_cert(key, bind_conf, ssl))
+		return 1;
+
 	return 0;
 }
 
@@ -438,7 +466,8 @@ ssl_sock_gencert_load_ca(struct bind_conf *bind_conf)
 	if (global_ssl.ctx_cache) {
 		ssl_ctx_lru_tree = lru64_new(global_ssl.ctx_cache);
 	}
-	ssl_ctx_lru_seed = (unsigned int)time(NULL);
+	/* unpredictable seed, must not be guessable from the outside */
+	ssl_ctx_lru_seed = ha_random64();
 	ssl_ctx_serial   = now_ms;
 #endif
 

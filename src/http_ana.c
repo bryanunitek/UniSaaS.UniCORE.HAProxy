@@ -98,7 +98,7 @@ int http_wait_for_request(struct stream *s, struct channel *req, int an_bit)
 	struct htx_sl *sl;
 	char http_ver;
 
-	DBG_TRACE_ENTER(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn, msg);
+	TRACE_ENTER(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn, msg);
 
 	if (unlikely(!IS_HTX_STRM(s))) {
 		/* It is only possible when a TCP stream is upgrade to HTTP.
@@ -121,10 +121,10 @@ int http_wait_for_request(struct stream *s, struct channel *req, int an_bit)
 			stream_abort(s);
 			req->analysers &= AN_REQ_FLT_END;
 			req->analyse_exp = TICK_ETERNITY;
-			DBG_TRACE_LEAVE(STRM_EV_STRM_ANA, s);
+			TRACE_LEAVE(STRM_EV_STRM_ANA, s);
 			return 1;
 		}
-		DBG_TRACE_LEAVE(STRM_EV_STRM_ANA, s);
+		TRACE_LEAVE(STRM_EV_STRM_ANA, s);
 		return 0;
 	}
 
@@ -205,12 +205,33 @@ int http_wait_for_request(struct stream *s, struct channel *req, int an_bit)
 	if (sl->flags & HTX_SL_F_CONN_UPG)
 		msg->flags |= HTTP_MSGF_CONN_UPG;
 
+	/* check for incompatibilities with content */
+	if (!(msg->flags & HTTP_MSGF_BODYLESS)) {
+		/* there IS a body, either via T-E, or C-L > 0. For TRACE, this
+		 * is a violation of RFC9110 #9.3.8.
+		 */
+		if (txn->meth == HTTP_METH_TRACE &&
+		    !(s->be->options2 & PR_O2_REQBUG_OK &&
+		      global.acc_hreq_vio & (1U << HTTP_VIO_TRACE_CONTENT))) {
+			stream_inc_http_err_ctr(s);
+			goto return_bad_req;
+		}
+	}
+
 	/* we can make use of server redirect on GET and HEAD */
 	if (txn->meth == HTTP_METH_GET || txn->meth == HTTP_METH_HEAD)
 		s->flags |= SF_REDIRECTABLE;
 	else if (txn->meth == HTTP_METH_OTHER && isteqi(htx_sl_req_meth(sl), ist("PRI"))) {
 		/* PRI is reserved for the HTTP/2 preface */
 		goto return_bad_req;
+	}
+
+	/* Note that Expect: is not supported in HTTP/1.0 and must be dropped */
+	if (unlikely(!(msg->flags & HTTP_MSGF_VER_11))) {
+		struct http_hdr_ctx ctx = { .blk = NULL };
+
+		while (http_find_header(htx, ist("expect"), &ctx, 1))
+			http_remove_header(htx, &ctx);
 	}
 
 	/*
@@ -337,7 +358,7 @@ int http_wait_for_request(struct stream *s, struct channel *req, int an_bit)
 	req->analysers &= ~an_bit;
 	req->analyse_exp = TICK_ETERNITY;
 
-	DBG_TRACE_LEAVE(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
+	TRACE_LEAVE(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
 	return 1;
 
  return_int_err:
@@ -364,7 +385,7 @@ int http_wait_for_request(struct stream *s, struct channel *req, int an_bit)
 	http_set_term_flags(s);
 	http_reply_and_close(s, txn->status, http_error_message(s));
 
-	DBG_TRACE_DEVEL("leaving on error",
+	TRACE_DEVEL("leaving on error",
 			STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA|STRM_EV_HTTP_ERR, s, txn);
 	return 0;
 }
@@ -389,7 +410,7 @@ int http_process_req_common(struct stream *s, struct channel *req, int an_bit, s
 	struct connection *conn = objt_conn(sess->origin);
 	int stats_rules = 0;
 
-	DBG_TRACE_ENTER(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn, msg);
+	TRACE_ENTER(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn, msg);
 
 	htx = htxbuf(&req->buf);
 
@@ -472,6 +493,7 @@ int http_process_req_common(struct stream *s, struct channel *req, int an_bit, s
 	 * reqdeny can still block them. This clearly needs to change in 1.6!
 	 */
 	if (!s->target && http_stats_check_uri(s, txn, px)) {
+		/* s->target was NULL (checked above), no nb_strm reference to drop */
 		s->target = &http_stats_applet.obj_type;
 		if (unlikely(!sc_applet_create(s->scb, objt_applet(s->target)))) {
 			s->logs.request_ts = now_ns;
@@ -506,9 +528,18 @@ int http_process_req_common(struct stream *s, struct channel *req, int an_bit, s
 			req->analysers |= AN_REQ_FLT_HTTP_HDRS;
 
 		/* enable the minimally required analyzers to handle keep-alive and compression on the HTTP response */
-		req->analysers &= (AN_REQ_HTTP_BODY | AN_REQ_FLT_HTTP_HDRS | AN_REQ_FLT_END);
+		req->analysers &= AN_REQ_HTTP_BODY | AN_REQ_HTTP_INNER |
+				 AN_REQ_FLT_HTTP_HDRS | AN_REQ_FLT_END;
 		req->analysers &= ~AN_REQ_FLT_XFER_DATA;
 		req->analysers |= AN_REQ_HTTP_XFER_BODY;
+
+		/* inner is usually set only during backend processing, and is
+		 * also needed for applets branched from frontends in order to
+		 * enable compression, cookie processing, unique-id generation,
+		 * or whatever occasional feature they might rely on.
+		 */
+		if (s->be == sess->fe)
+			req->analysers |= AN_REQ_HTTP_INNER;
 
 		s->scb->flags |= SC_FL_SND_ASAP;
 		s->flags |= SF_ASSIGNED;
@@ -542,7 +573,7 @@ int http_process_req_common(struct stream *s, struct channel *req, int an_bit, s
  done_without_exp: /* done with this analyser, but don't reset the analyse_exp. */
 	req->analysers &= ~an_bit;
 	s->current_rule = s->current_rule_list = NULL;
-	DBG_TRACE_LEAVE(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
+	TRACE_LEAVE(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
 	return 1;
 
  tarpit:
@@ -641,19 +672,19 @@ int http_process_req_common(struct stream *s, struct channel *req, int an_bit, s
 	req->analysers &= AN_REQ_FLT_END;
 	req->analyse_exp = TICK_ETERNITY;
 	s->current_rule = s->current_rule_list = NULL;
-	DBG_TRACE_DEVEL("leaving on error",
+	TRACE_DEVEL("leaving on error",
 			STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA|STRM_EV_HTTP_ERR, s, txn);
 	return 0;
 
  return_prx_yield:
 	channel_dont_connect(req);
-	DBG_TRACE_DEVEL("waiting for more data",
+	TRACE_DEVEL("waiting for more data",
 			STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
 	return 0;
 
  return_prx_fyield:
 	channel_dont_connect(req);
-	DBG_TRACE_DEVEL("forced yield",
+	TRACE_DEVEL("forced yield",
 			STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
 	return 0;
 }
@@ -670,7 +701,7 @@ int http_process_request(struct stream *s, struct channel *req, int an_bit)
 	struct htx *htx;
 	struct connection *cli_conn = objt_conn(strm_sess(s)->origin);
 
-	DBG_TRACE_ENTER(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
+	TRACE_ENTER(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
 
 	/*
 	 * Right now, we know that we have processed the entire headers
@@ -742,7 +773,7 @@ int http_process_request(struct stream *s, struct channel *req, int an_bit)
 	 * in case we previously disabled it, otherwise we might cause
 	 * the client to delay further data.
 	 */
-	if ((sess->listener && (sess->listener->bind_conf->options & BC_O_NOQUICKACK)) && !(htx->flags & HTX_FL_EOM))
+	if ((sess->listener && (sess->listener->bind_conf->options & BC_O_NOQUICKACK)) && !htx_msg_ended(htx))
 		conn_set_quickack(cli_conn, 1);
 
 	/*************************************************************
@@ -754,7 +785,7 @@ int http_process_request(struct stream *s, struct channel *req, int an_bit)
 
 	s->logs.request_ts = now_ns;
 	/* OK let's go on with the BODY now */
-	DBG_TRACE_LEAVE(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
+	TRACE_LEAVE(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
 	return 1;
 
  return_fail_rewrite:
@@ -785,7 +816,7 @@ int http_process_request(struct stream *s, struct channel *req, int an_bit)
 	http_set_term_flags(s);
 	http_reply_and_close(s, txn->status, http_error_message(s));
 
-	DBG_TRACE_DEVEL("leaving on error",
+	TRACE_DEVEL("leaving on error",
 			STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA|STRM_EV_HTTP_ERR, s, txn);
 	return 0;
 }
@@ -798,7 +829,7 @@ int http_process_tarpit(struct stream *s, struct channel *req, int an_bit)
 {
 	struct http_txn *txn = s->txn.http;
 
-	DBG_TRACE_ENTER(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn, &txn->req);
+	TRACE_ENTER(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn, &txn->req);
 	/* This connection is being tarpitted. The CLIENT side has
 	 * already set the connect expiration date to the right
 	 * timeout. We just have to check that the client is still
@@ -809,7 +840,7 @@ int http_process_tarpit(struct stream *s, struct channel *req, int an_bit)
 	    !tick_is_expired(req->analyse_exp, now_ms)) {
 		/* Be sure to drain all data from the request channel */
 		channel_htx_erase(req, htxbuf(&req->buf));
-		DBG_TRACE_DEVEL("waiting for tarpit timeout expiry",
+		TRACE_DEVEL("waiting for tarpit timeout expiry",
 				STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
 		return 0;
 	}
@@ -827,7 +858,7 @@ int http_process_tarpit(struct stream *s, struct channel *req, int an_bit)
 	http_set_term_flags(s);
 	http_reply_and_close(s, txn->status, (!(s->scf->flags & SC_FL_ERROR) ? http_error_message(s) : NULL));
 
-	DBG_TRACE_LEAVE(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
+	TRACE_LEAVE(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
 	return 0;
 }
 
@@ -844,11 +875,11 @@ int http_wait_for_request_body(struct stream *s, struct channel *req, int an_bit
 	struct session *sess = s->sess;
 	struct http_txn *txn = s->txn.http;
 
-	DBG_TRACE_ENTER(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn,
+	TRACE_ENTER(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn,
 			&s->txn.http->req);
 
 
-	switch (http_wait_for_msg_body(s, req, s->be->timeout.httpreq, 0, 0)) {
+	switch (http_wait_for_msg_body(s, req, s->be->timeout.httpreq, 0, 0, 0)) {
 	case HTTP_RULE_RES_CONT:
 		s->waiting_entity.type = STRM_ENTITY_NONE;
 		s->waiting_entity.ptr = NULL;
@@ -873,12 +904,12 @@ int http_wait_for_request_body(struct stream *s, struct channel *req, int an_bit
 	s->logs.request_ts = now_ns;  /* update the request timer to reflect full request */
 	req->analysers &= ~an_bit;
 	req->analyse_exp = TICK_ETERNITY;
-	DBG_TRACE_LEAVE(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
+	TRACE_LEAVE(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
 	return 1;
 
  missing_data_or_waiting:
 	channel_dont_connect(req);
-	DBG_TRACE_DEVEL("waiting for more data",
+	TRACE_DEVEL("waiting for more data",
 			STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
 	return 0;
 
@@ -914,7 +945,7 @@ int http_wait_for_request_body(struct stream *s, struct channel *req, int an_bit
 
 	req->analysers &= AN_REQ_FLT_END;
 	req->analyse_exp = TICK_ETERNITY;
-	DBG_TRACE_DEVEL("leaving on error",
+	TRACE_DEVEL("leaving on error",
 			STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA|STRM_EV_HTTP_ERR, s, txn);
 	return 0;
 }
@@ -938,7 +969,7 @@ int http_request_forward_body(struct stream *s, struct channel *req, int an_bit)
 	short status = 0;
 	int ret;
 
-	DBG_TRACE_ENTER(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn, msg);
+	TRACE_ENTER(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn, msg);
 
 	htx = htxbuf(&req->buf);
 
@@ -986,12 +1017,14 @@ int http_request_forward_body(struct stream *s, struct channel *req, int an_bit)
 		ret  = flt_http_payload(s, msg, htx->data);
 		if (ret < 0)
 			goto return_bad_req;
+		/* a filter may have allocated the buffer */
+		htx = htxbuf(&req->buf);
 		c_adv(req, ret);
 	}
 	else {
 		c_adv(req, htx->data - co_data(req));
 		if ((global.tune.options & GTUNE_USE_FAST_FWD) && (msg->flags & HTTP_MSGF_XFER_LEN) &&
-		    (!(msg->flags & HTTP_MSGF_CONN_UPG) || (htx->flags & HTX_FL_EOM)))
+		    (!(msg->flags & HTTP_MSGF_CONN_UPG) || htx_msg_ended(htx)))
 			channel_htx_forward_forever(req, htx);
 	}
 
@@ -1002,7 +1035,7 @@ int http_request_forward_body(struct stream *s, struct channel *req, int an_bit)
 	 * in HTTP_MSG_ENDING state. Then if all data was marked to be
 	 * forwarded, set the state to HTTP_MSG_DONE.
 	 */
-	if (!(htx->flags & HTX_FL_EOM))
+	if (!htx_msg_ended(htx))
 		goto missing_data_or_waiting;
 
 	msg->msg_state = HTTP_MSG_ENDING;
@@ -1048,7 +1081,7 @@ int http_request_forward_body(struct stream *s, struct channel *req, int an_bit)
 
 	http_end_request(s);
 	if (!(req->analysers & an_bit)) {
-		DBG_TRACE_LEAVE(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
+		TRACE_LEAVE(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
 		return 1;
 	}
 
@@ -1069,7 +1102,7 @@ int http_request_forward_body(struct stream *s, struct channel *req, int an_bit)
 		 * on some systems (eg: Linux). */
 		channel_auto_read(req);
 	}
-	DBG_TRACE_DEVEL("waiting for the end of the HTTP txn",
+	TRACE_DEVEL("waiting for the end of the HTTP txn",
 			STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
 	return 0;
 
@@ -1112,7 +1145,7 @@ int http_request_forward_body(struct stream *s, struct channel *req, int an_bit)
 	if (HAS_REQ_DATA_FILTERS(s))
 		s->scb->flags |= SC_FL_SND_EXP_MORE;
 
-	DBG_TRACE_DEVEL("waiting for more data to forward",
+	TRACE_DEVEL("waiting for more data to forward",
 			STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
 	return 0;
 
@@ -1177,7 +1210,7 @@ int http_request_forward_body(struct stream *s, struct channel *req, int an_bit)
 		txn->status = status;
 		http_reply_and_close(s, txn->status, http_error_message(s));
 	}
-	DBG_TRACE_DEVEL("leaving on error ",
+	TRACE_DEVEL("leaving on error ",
 			STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA|STRM_EV_HTTP_ERR, s, txn);
 	return 0;
 }
@@ -1224,6 +1257,12 @@ static __inline int do_l7_retry(struct stream *s, struct stconn *sc)
 		return -1;
 	}
 
+	/* The retry is now certain: notify the filters that the response is
+	 * reset, while the failed one is still in the buffer. The request is
+	 * sent again as is from the L7 buffer, so it is not reset.
+	 */
+	FLT_STRM_CB(s, flt_http_reset(s, &s->txn.http->rsp));
+
 	b_free(&req->buf);
 
 	/* Swap the L7 buffer with the channel buffer */
@@ -1235,7 +1274,7 @@ static __inline int do_l7_retry(struct stream *s, struct stconn *sc)
 	s->txn.http->l7_buffer = BUF_NULL;
 	co_set_data(req, co_data);
 
-	DBG_TRACE_DEVEL("perform a L7 retry", STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s,
+	TRACE_DEVEL("perform a L7 retry", STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s,
 			s->txn.http);
 
 	b_reset(&res->buf);
@@ -1265,9 +1304,9 @@ int http_wait_for_response(struct stream *s, struct channel *rep, int an_bit)
 	struct htx *htx;
 	struct connection *srv_conn;
 	struct htx_sl *sl;
-	int n;
+	int n, l7_retry_failed = 0;
 
-	DBG_TRACE_ENTER(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn, msg);
+	TRACE_ENTER(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn, msg);
 
 	htx = htxbuf(&rep->buf);
 
@@ -1306,19 +1345,22 @@ int http_wait_for_response(struct stream *s, struct channel *rep, int an_bit)
 			    (!conn || conn->err_code != CO_ER_SSL_EARLY_FAILED)) {
 				if (co_data(rep) || do_l7_retry(s, s->scb) == 0)
 					return 0;
+				l7_retry_failed = 1;
 			}
 
 			/* Perform a L7 retry on empty response or because server refuses the early data. */
 			if ((txn->flags & TX_L7_RETRY) &&
 			    (s->be->retry_type & PR_RE_EARLY_ERROR) &&
-			    conn && conn->err_code == CO_ER_SSL_EARLY_FAILED &&
-			    do_l7_retry(s, s->scb) == 0) {
-				DBG_TRACE_DEVEL("leaving on L7 retry",
-						STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
-				return 0;
+			    conn && conn->err_code == CO_ER_SSL_EARLY_FAILED) {
+				if (do_l7_retry(s, s->scb) == 0) {
+					TRACE_DEVEL("leaving on L7 retry",
+							STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
+					return 0;
+				}
+				l7_retry_failed = 1;
 			}
 
-			if (s->flags & SF_SRV_REUSED)
+			if (!l7_retry_failed && (s->flags & SF_SRV_REUSED))
 				goto abort_keep_alive;
 
 			if (s->be_tgcounters)
@@ -1341,7 +1383,7 @@ int http_wait_for_response(struct stream *s, struct channel *rep, int an_bit)
 			http_set_term_flags(s);
 
 			http_reply_and_close(s, txn->status, http_error_message(s));
-			DBG_TRACE_DEVEL("leaving on error",
+			TRACE_DEVEL("leaving on error",
 					STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA|STRM_EV_HTTP_ERR, s, txn);
 			return 0;
 		}
@@ -1354,7 +1396,7 @@ int http_wait_for_response(struct stream *s, struct channel *rep, int an_bit)
 			if ((txn->flags & TX_L7_RETRY) &&
 			    (s->be->retry_type & PR_RE_TIMEOUT)) {
 				if (co_data(rep) || do_l7_retry(s, s->scb) == 0) {
-					DBG_TRACE_DEVEL("leaving on L7 retry",
+					TRACE_DEVEL("leaving on L7 retry",
 							STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
 					return 0;
 				}
@@ -1373,7 +1415,7 @@ int http_wait_for_response(struct stream *s, struct channel *rep, int an_bit)
 			http_set_term_flags(s);
 
 			http_reply_and_close(s, txn->status, http_error_message(s));
-			DBG_TRACE_DEVEL("leaving on error",
+			TRACE_DEVEL("leaving on error",
 					STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA|STRM_EV_HTTP_ERR, s, txn);
 			return 0;
 		}
@@ -1399,7 +1441,7 @@ int http_wait_for_response(struct stream *s, struct channel *rep, int an_bit)
 			http_reply_and_close(s, txn->status, http_error_message(s));
 
 			/* process_stream() will take care of the error */
-			DBG_TRACE_DEVEL("leaving on error",
+			TRACE_DEVEL("leaving on error",
 					STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA|STRM_EV_HTTP_ERR, s, txn);
 			return 0;
 		}
@@ -1412,13 +1454,14 @@ int http_wait_for_response(struct stream *s, struct channel *rep, int an_bit)
 			if ((txn->flags & TX_L7_RETRY) &&
 			    (s->be->retry_type & PR_RE_DISCONNECTED)) {
 				if (co_data(rep) || do_l7_retry(s, s->scb) == 0) {
-					DBG_TRACE_DEVEL("leaving on L7 retry",
+					TRACE_DEVEL("leaving on L7 retry",
 							STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
 					return 0;
 				}
+				l7_retry_failed = 1;
 			}
 
-			if (s->flags & SF_SRV_REUSED)
+			if (!l7_retry_failed && (s->flags & SF_SRV_REUSED))
 				goto abort_keep_alive;
 
 			if (s->be_tgcounters)
@@ -1435,7 +1478,7 @@ int http_wait_for_response(struct stream *s, struct channel *rep, int an_bit)
 			http_set_term_flags(s);
 
 			http_reply_and_close(s, txn->status, http_error_message(s));
-			DBG_TRACE_DEVEL("leaving on error",
+			TRACE_DEVEL("leaving on error",
 					STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA|STRM_EV_HTTP_ERR, s, txn);
 			return 0;
 		}
@@ -1457,14 +1500,14 @@ int http_wait_for_response(struct stream *s, struct channel *rep, int an_bit)
 
 			/* process_stream() will take care of the error */
 			http_reply_and_close(s, txn->status, NULL);
-			DBG_TRACE_DEVEL("leaving on error",
+			TRACE_DEVEL("leaving on error",
 					STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA|STRM_EV_HTTP_ERR, s, txn);
 			return 0;
 		}
 
 		channel_dont_close(rep);
 		s->scb->flags |= SC_FL_RCV_ONCE; /* try to get back here ASAP */
-		DBG_TRACE_DEVEL("waiting for more data",
+		TRACE_DEVEL("waiting for more data",
 				STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
 		return 0;
 	}
@@ -1511,7 +1554,7 @@ int http_wait_for_response(struct stream *s, struct channel *rep, int an_bit)
 	if ((txn->flags & TX_L7_RETRY) &&
 	    l7_status_match(s->be, sl->info.res.status) &&
 	    do_l7_retry(s, s->scb) == 0) {
-		DBG_TRACE_DEVEL("leaving on L7 retry", STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
+		TRACE_DEVEL("leaving on L7 retry", STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
 		return 0;
 	}
 
@@ -1582,29 +1625,41 @@ int http_wait_for_response(struct stream *s, struct channel *rep, int an_bit)
 	 * response, and we're waiting for the next one. Let's allow this response
 	 * to go to the client and wait for the next one. There's an exception for
 	 * 101 which is used later in the code to switch protocols.
+	 *
+	 * Anyway, for HTTP/1.0 (client or server), <200 is forbidden.
 	 */
-	if (txn->status < 200 &&
-	    (txn->status == 100 || txn->status >= 102)) {
-		FLT_STRM_CB(s, flt_http_reset(s, msg));
-		htx->first = channel_htx_fwd_headers(rep, htx);
-		msg->msg_state = HTTP_MSG_RPBEFORE;
-		msg->flags = 0;
-		txn->server_status = txn->status = 0;
-		s->logs.t_data = -1; /* was not a response yet */
-		s->scf->flags |= SC_FL_SND_ASAP; /* Send ASAP informational messages */
-		goto next_one;
-	}
+	if (unlikely(txn->status < 200)) {
+		if (!(txn->req.flags & txn->rsp.flags & HTTP_MSGF_VER_11) &&
+		    !(s->be->options2 & PR_O2_RSPBUG_OK &&
+		      global.acc_hres_vio & (1U << HTTP_VIO_1XX_HTTP_1_0))) {
+			/* at least one side is not 1.1 compatible, this is a violation */
+			if (objt_server(s->target))
+				health_adjust(__objt_server(s->target), HANA_STATUS_HTTP_HDRRSP);
+			goto return_bad_res;
+		}
 
-	/* A 101-switching-protocols must contains a Connection header with the
-	 * "upgrade" option and the request too. It means both are agree to
-	 * upgrade. It is not so strict because there is no test on the Upgrade
-	 * header content. But it is probably stronger enough for now.
-	 */
-	if (txn->status == 101 &&
-	    (!(txn->req.flags & HTTP_MSGF_CONN_UPG) || !(txn->rsp.flags & HTTP_MSGF_CONN_UPG))) {
-		if (objt_server(s->target))
-			health_adjust(__objt_server(s->target), HANA_STATUS_HTTP_HDRRSP);
-		goto return_bad_res;
+		if (txn->status == 100 || txn->status >= 102) {
+			FLT_STRM_CB(s, flt_http_reset(s, msg));
+			htx->first = channel_htx_fwd_headers(rep, htx);
+			msg->msg_state = HTTP_MSG_RPBEFORE;
+			msg->flags = 0;
+			txn->server_status = txn->status = 0;
+			s->logs.t_data = -1; /* was not a response yet */
+			s->scf->flags |= SC_FL_SND_ASAP; /* Send ASAP informational messages */
+			goto next_one;
+		}
+
+		/* A 101-switching-protocols must contains a Connection header with the
+		 * "upgrade" option and the request too. It means both are agree to
+		 * upgrade. It is not so strict because there is no test on the Upgrade
+		 * header content. But it is probably stronger enough for now.
+		 */
+		if (txn->status == 101 &&
+		    (!(txn->req.flags & HTTP_MSGF_CONN_UPG) || !(txn->rsp.flags & HTTP_MSGF_CONN_UPG))) {
+			if (objt_server(s->target))
+				health_adjust(__objt_server(s->target), HANA_STATUS_HTTP_HDRRSP);
+			goto return_bad_res;
+		}
 	}
 
 	/*
@@ -1661,6 +1716,17 @@ int http_wait_for_response(struct stream *s, struct channel *rep, int an_bit)
 		txn->flags |= TX_CON_WANT_TUN;
 	}
 
+	/* check if we need to switch to no-delay for SSE */
+	if (!(s->scf->flags & SC_FL_SND_NEVERWAIT)) {
+		struct http_hdr_ctx ctx = { .blk = NULL };
+
+		if (http_find_header(htx, ist("content-type"), &ctx, 0) &&
+		    istmatchi(ctx.value, ist("text/event-stream"))) {
+			s->scf->flags |= SC_FL_SND_NEVERWAIT;
+			s->scb->flags |= SC_FL_SND_NEVERWAIT;
+		}
+	}
+
 	/* Check for NTML authentication headers in 401 (WWW-Authenticate) and
 	 * 407 (Proxy-Authenticate) responses and set the connection to
 	 * private.
@@ -1712,7 +1778,7 @@ int http_wait_for_response(struct stream *s, struct channel *rep, int an_bit)
 	rep->analysers &= ~an_bit;
 	rep->analyse_exp = TICK_ETERNITY;
 	channel_auto_close(rep);
-	DBG_TRACE_LEAVE(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
+	TRACE_LEAVE(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
 	return 1;
 
  return_int_err:
@@ -1734,7 +1800,7 @@ int http_wait_for_response(struct stream *s, struct channel *rep, int an_bit)
 	if ((s->be->retry_type & PR_RE_JUNK_REQUEST) &&
 	    (txn->flags & TX_L7_RETRY) &&
 	    do_l7_retry(s, s->scb) == 0) {
-		DBG_TRACE_DEVEL("leaving on L7 retry",
+		TRACE_DEVEL("leaving on L7 retry",
 				STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
 		return 0;
 	}
@@ -1754,7 +1820,7 @@ int http_wait_for_response(struct stream *s, struct channel *rep, int an_bit)
 	http_reply_and_close(s, txn->status, http_error_message(s));
 
 	s->scb->flags |= SC_FL_NOLINGER;
-	DBG_TRACE_DEVEL("leaving on error",
+	TRACE_DEVEL("leaving on error",
 			STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA|STRM_EV_HTTP_ERR, s, txn);
 	return 0;
 
@@ -1768,7 +1834,7 @@ int http_wait_for_response(struct stream *s, struct channel *rep, int an_bit)
 	s->logs.level = 0;
 	s->scf->flags &= ~SC_FL_SND_EXP_MORE; /* speed up sending a previous response */
 	http_reply_and_close(s, txn->status, NULL);
-	DBG_TRACE_DEVEL("leaving by closing K/A connection",
+	TRACE_DEVEL("leaving by closing K/A connection",
 			STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
 	return 0;
 }
@@ -1791,7 +1857,7 @@ int http_process_res_common(struct stream *s, struct channel *rep, int an_bit, s
 	if (unlikely(msg->msg_state < HTTP_MSG_BODY))	/* we need more data */
 		return 0;
 
-	DBG_TRACE_ENTER(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn, msg);
+	TRACE_ENTER(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn, msg);
 
 	htx = htxbuf(&rep->buf);
 
@@ -1991,6 +2057,7 @@ int http_process_res_common(struct stream *s, struct channel *rep, int an_bit, s
 		send_log(s->be, LOG_ALERT,
 			 "Blocking cacheable cookie in response from instance %s, server %s.\n",
 			 s->be->id, objt_server(s->target) ? __objt_server(s->target)->id : "<dispatch>");
+		txn->status = 502;
 		goto deny;
 	}
 
@@ -2032,7 +2099,7 @@ int http_process_res_common(struct stream *s, struct channel *rep, int an_bit, s
 	}
 
  done:
-	DBG_TRACE_LEAVE(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
+	TRACE_LEAVE(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
 	rep->analysers &= ~an_bit;
 	rep->analyse_exp = TICK_ETERNITY;
 	s->current_rule = s->current_rule_list = NULL;
@@ -2105,19 +2172,19 @@ int http_process_res_common(struct stream *s, struct channel *rep, int an_bit, s
 	s->req.analysers &= AN_REQ_FLT_END;
 	rep->analyse_exp = TICK_ETERNITY;
 	s->current_rule = s->current_rule_list = NULL;
-	DBG_TRACE_DEVEL("leaving on error",
+	TRACE_DEVEL("leaving on error",
 			STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA|STRM_EV_HTTP_ERR, s, txn);
 	return 0;
 
  return_prx_yield:
 	channel_dont_close(rep);
-	DBG_TRACE_DEVEL("waiting for more data",
+	TRACE_DEVEL("waiting for more data",
 			STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
 	return 0;
 
  return_prx_fyield:
 	channel_dont_close(rep);
-	DBG_TRACE_DEVEL("forced yield",
+	TRACE_DEVEL("forced yield",
 			STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
 	return 0;
 
@@ -2160,7 +2227,7 @@ int http_response_forward_body(struct stream *s, struct channel *res, int an_bit
 	struct htx *htx;
 	int ret;
 
-	DBG_TRACE_ENTER(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn, msg);
+	TRACE_ENTER(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn, msg);
 
 	htx = htxbuf(&res->buf);
 
@@ -2204,6 +2271,8 @@ int http_response_forward_body(struct stream *s, struct channel *res, int an_bit
 		ret  = flt_http_payload(s, msg, htx->data);
 		if (ret < 0)
 			goto return_bad_res;
+		/* a filter may have allocated the buffer */
+		htx = htxbuf(&res->buf);
 		c_adv(res, ret);
 	}
 	else {
@@ -2224,7 +2293,7 @@ int http_response_forward_body(struct stream *s, struct channel *res, int an_bit
 	 * in HTTP_MSG_ENDING state. Then if all data was marked to be
 	 * forwarded, set the state to HTTP_MSG_DONE.
 	 */
-	if (!(htx->flags & HTX_FL_EOM))
+	if (!htx_msg_ended(htx))
 		goto missing_data_or_waiting;
 
 	msg->msg_state = HTTP_MSG_ENDING;
@@ -2266,10 +2335,10 @@ int http_response_forward_body(struct stream *s, struct channel *res, int an_bit
 
 	http_end_response(s);
 	if (!(res->analysers & an_bit)) {
-		DBG_TRACE_LEAVE(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
+		TRACE_LEAVE(STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
 		return 1;
 	}
-	DBG_TRACE_DEVEL("waiting for the end of the HTTP txn",
+	TRACE_DEVEL("waiting for the end of the HTTP txn",
 			STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
 	return 0;
 
@@ -2311,7 +2380,7 @@ int http_response_forward_body(struct stream *s, struct channel *res, int an_bit
 		s->scf->flags |= SC_FL_SND_EXP_MORE;
 
 	/* the stream handler will take care of timeouts and errors */
-	DBG_TRACE_DEVEL("waiting for more data to forward",
+	TRACE_DEVEL("waiting for more data to forward",
 			STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA, s, txn);
 	return 0;
 
@@ -2372,10 +2441,20 @@ int http_response_forward_body(struct stream *s, struct channel *res, int an_bit
 	/* don't send any error message as we're in the body */
 	http_set_term_flags(s);
 	http_reply_and_close(s, txn->status, NULL);
-	stream_inc_http_fail_ctr(s);
-	DBG_TRACE_DEVEL("leaving on error",
+	TRACE_DEVEL("leaving on error",
 			STRM_EV_STRM_ANA|STRM_EV_HTTP_ANA|STRM_EV_HTTP_ERR, s, txn);
 	return 0;
+}
+
+/* Don't emit a path which browsers would resolve as a network-path reference
+ * ("//host" or "/\host"): prepend "/." so it stays on the same host. Returns
+ * 0 if <chunk> is too small.
+ */
+static int http_redirect_protect_self_path(struct buffer *chunk, const struct ist path)
+{
+	if (path.len >= 2 && path.ptr[0] == '/' && (path.ptr[1] == '/' || path.ptr[1] == '\\'))
+		return chunk_memcat(chunk, "/.", 2);
+	return 1;
 }
 
 /* Perform an HTTP redirect based on the information in <rule>. The function
@@ -2502,6 +2581,10 @@ int http_apply_redirect_rule(struct redirect_rule *rule, struct stream *s, struc
 							     &rule->rdr_fmt);
 			}
 
+			/* no prefix (special prefix "/" or empty log format) */
+			if (!chunk->data && !http_redirect_protect_self_path(chunk, path))
+				goto fail;
+
 			/* add path */
 			if (!chunk_memcat(chunk, path.ptr, path.len))
 				goto fail;
@@ -2517,7 +2600,6 @@ int http_apply_redirect_rule(struct redirect_rule *rule, struct stream *s, struc
 		}
 		case REDIRECT_TYPE_LOCATION:
 		default:
-			memset(chunk->area, 0x50, chunk->size);
 			if (rule->rdr_str) { /* this is an old "redirect" rule */
 				/* add location */
 				if (!chunk_memcat(chunk, rule->rdr_str, rule->rdr_len))
@@ -2546,7 +2628,14 @@ int http_apply_redirect_rule(struct redirect_rule *rule, struct stream *s, struc
 				if (ptr != NULL)
 					sep = ((ptr+1 != b_tail(chunk)) ? '&' : '\0');
 
+				/* On the response path the request may already have
+				 * been forwarded and its start line released, in
+				 * which case there is no query-string to preserve.
+				 */
 				sl = http_get_stline(htx);
+				if (!sl)
+					break;
+
 				parser = http_uri_parser_init(htx_sl_req_uri(sl));
 				path = http_parse_path(&parser);
 				ptr = istptr(path);
@@ -2628,7 +2717,7 @@ int http_apply_redirect_rule(struct redirect_rule *rule, struct stream *s, struc
 	if (!htx_add_endof(htx, HTX_BLK_EOH))
 		goto fail;
 
-	htx->flags |= HTX_FL_EOM;
+	htx_set_eom(htx);
 	htx_to_buf(htx, &res->buf);
 
 	if (!(s->flags & SF_ERR_MASK))
@@ -3019,7 +3108,7 @@ static enum rule_result http_res_get_intercept_rule(struct proxy *px, struct lis
 
 	if (final)
 		act_opts |= ACT_OPT_FINAL;
-	if ((s->scf->flags & SC_FL_ERROR) ||
+	if ((s->scf->flags & SC_FL_ERROR) || (s->scb->flags & SC_FL_ERROR) ||
 	    ((s->scf->flags & SC_FL_EOS) && proxy_abrt_close_def(px, 1)))
 		act_opts |= ACT_OPT_FINAL | ACT_OPT_FINAL_EARLY;
 
@@ -3337,9 +3426,12 @@ static void http_manage_client_side_cookies(struct stream *s, struct channel *re
 			/* We have nothing to do with attributes beginning with
 			 * '$'. However, they will automatically be removed if a
 			 * header before them is removed, since they're supposed
-			 * to be linked together.
+			 * to be linked together. Note that <att_beg> may be equal
+			 * to <hdr_end> for a header value ending with a delimiter
+			 * possibly followed by blanks, so it must not be
+			 * dereferenced without being checked first.
 			 */
-			if (*att_beg == '$')
+			if (att_beg < hdr_end && *att_beg == '$')
 				continue;
 
 			/* Ignore cookies with no equal sign */
@@ -3420,7 +3512,7 @@ static void http_manage_client_side_cookies(struct stream *s, struct channel *re
 			 */
 			if ((att_end - att_beg == s->be->cookie_len) && (s->be->cookie_name != NULL) &&
 			    (memcmp(att_beg, s->be->cookie_name, att_end - att_beg) == 0)) {
-				struct server *srv = s->be->srv;
+				struct server *srv = proxy_first_server(s->be);
 				char *delim;
 
 				/* if we're in cookie prefix mode, we'll search the delimiter so that we
@@ -3516,7 +3608,7 @@ static void http_manage_client_side_cookies(struct stream *s, struct channel *re
 				if ((delim == val_beg) || (s->flags & (SF_IGNORE_PRST | SF_ASSIGNED)))
 					srv = NULL;
 
-				while (srv) {
+				for (; srv; srv = proxy_next_server(srv)) {
 					if (srv->cookie && (srv->cklen == delim - val_beg) &&
 					    !memcmp(val_beg, srv->cookie, delim - val_beg)) {
 						if ((srv->cur_state != SRV_ST_STOPPED) ||
@@ -3537,7 +3629,6 @@ static void http_manage_client_side_cookies(struct stream *s, struct channel *re
 							txn->flags |= TX_CK_DOWN;
 						}
 					}
-					srv = srv->next;
 				}
 
 				if (!srv && !(txn->flags & (TX_CK_DOWN|TX_CK_EXPIRED|TX_CK_OLD))) {
@@ -3849,7 +3940,8 @@ static void http_manage_server_side_cookies(struct stream *s, struct channel *re
 
 					ctx.value = ist2(val_beg, val_end - val_beg);
 				        ctx.lws_before = ctx.lws_after = 0;
-					http_replace_header_value(htx, &ctx, ist2(srv->cookie, srv->cklen), 0);
+					if (!http_replace_header_value(htx, &ctx, ist2(srv->cookie, srv->cklen), 0))
+						goto rewrite_err;
 					delta     = srv->cklen - (val_end - val_beg);
 					sliding   = (ctx.value.ptr - val_beg);
 					hdr_beg  += sliding;
@@ -3867,7 +3959,8 @@ static void http_manage_server_side_cookies(struct stream *s, struct channel *re
 					int sliding, delta;
 					ctx.value = ist2(val_beg, 0);
 				        ctx.lws_before = ctx.lws_after = 0;
-					http_replace_header_value(htx, &ctx, ist2(srv->cookie, srv->cklen + 1), 0);
+					if (!http_replace_header_value(htx, &ctx, ist2(srv->cookie, srv->cklen + 1), 0))
+						goto rewrite_err;
 					delta     = srv->cklen + 1;
 					sliding   = (ctx.value.ptr - val_beg);
 					hdr_beg  += sliding;
@@ -3886,6 +3979,13 @@ static void http_manage_server_side_cookies(struct stream *s, struct channel *re
 			 */
 		}
 	}
+	return;
+
+ rewrite_err:
+	if (s->be_tgcounters)
+		_HA_ATOMIC_INC(&s->be_tgcounters->failed_rewrites);
+	if (s->sess->fe_tgcounters)
+		_HA_ATOMIC_INC(&s->sess->fe_tgcounters->failed_rewrites);
 }
 
 /*
@@ -3937,7 +4037,11 @@ void http_check_request_for_cacheability(struct stream *s, struct channel *req)
 			continue;
 		}
 		if (istmatchi(ctx.value, ist("no-store"))) {
+			/* remembered, the response must not be able to
+			 * make itself cacheable again.
+			 */
 			txn->flags &= ~TX_CACHEABLE & ~TX_CACHE_COOK;
+			txn->flags |= TX_CACHE_NOSTORE;
 			continue;
 		}
 	}
@@ -3965,6 +4069,9 @@ void http_check_response_for_cacheability(struct stream *s, struct channel *res)
 	int has_freshness_info = 0;
 	int has_validator = 0;
 	int has_null_maxage = 0;
+	int has_smaxage = 0;
+	int forbidden = 0;
+	int cookie_forbidden = 0;
 
 	if (txn->status < 200) {
 		/* do not try to cache interim responses! */
@@ -3981,8 +4088,10 @@ void http_check_response_for_cacheability(struct stream *s, struct channel *res)
 		}
 	}
 
-	/* Look for "cache-control" header and iterate over all the values
-	 * until we find one that specifies that caching is possible or not. */
+	/* Look for "cache-control" header and iterate over all the values. The
+	 * directives forbidding storage are only applied at the end so that a
+	 * "public" directive, wherever it is, cannot cancel them.
+	 */
 	ctx.blk = NULL;
 	while (http_find_header(htx, ist("cache-control"), &ctx, 0)) {
 		if (isteqi(ctx.value, ist("public"))) {
@@ -3998,7 +4107,7 @@ void http_check_response_for_cacheability(struct stream *s, struct channel *res)
 
 		/* We might have a no-cache="set-cookie" form. */
 		if (isteqi(ctx.value, ist("no-cache=\"set-cookie\""))) {
-			txn->flags &= ~TX_CACHE_COOK;
+			cookie_forbidden = 1;
 			continue;
 		}
 
@@ -4006,12 +4115,12 @@ void http_check_response_for_cacheability(struct stream *s, struct channel *res)
 		    isteqi(ctx.value, ist("no-cache")) || istmatchi(ctx.value, ist("no-cache=")) ||
 		    isteqi(ctx.value, ist("no-store")) || istmatchi(ctx.value, ist("no-store=")) ||
 		    isteqi(ctx.value, ist("s-maxage=0"))) {
-			txn->flags &= ~TX_CACHEABLE & ~TX_CACHE_COOK;
+			forbidden = 1;
 			continue;
 		}
 		if (istmatchi(ctx.value, ist("s-maxage"))) {
 			has_freshness_info = 1;
-			has_null_maxage = 0;	/* The null max-age is overridden, ignore it */
+			has_smaxage = 1;	/* overrides a null max-age, wherever it is */
 			continue;
 		}
 		if (istmatchi(ctx.value, ist("max-age"))) {
@@ -4022,9 +4131,13 @@ void http_check_response_for_cacheability(struct stream *s, struct channel *res)
 
 	/* We had a 'max-age=0' directive but no extra s-maxage, do not cache
 	 * the response. */
-	if (has_null_maxage) {
+	if ((has_null_maxage && !has_smaxage) || forbidden ||
+	    (txn->flags & TX_CACHE_NOSTORE)) {
 		txn->flags &= ~TX_CACHEABLE & ~TX_CACHE_COOK;
 	}
+
+	if (cookie_forbidden)
+		txn->flags &= ~TX_CACHE_COOK;
 
 	/* If no freshness information could be found in Cache-Control values,
 	 * look for an Expires header. */
@@ -4089,6 +4202,37 @@ static int http_stats_check_uri(struct stream *s, struct http_txn *txn, struct p
 		return 0;
 
 	return 1;
+}
+
+/*
+ * Attempt to mitigate a CSRF attack, by checking that if we have an Origin
+ * or a Referer header, it matches what we expect.
+ */
+static int stats_check_same_origin(const struct htx *htx)
+{
+	struct http_hdr_ctx ctx = { .blk = NULL };
+	struct http_uri_parser parser;
+	struct ist host = IST_NULL;
+	struct ist source;
+
+	if (http_find_header(htx, ist("host"), &ctx, 1))
+		host = ctx.value;
+
+	ctx.blk = NULL;
+	/*
+	 * Check "Origin" first, as it is authoritative, and fallback to
+	 * "Referer" if not present.
+	 */
+	if (!http_find_header(htx, ist("origin"), &ctx, 1))
+		http_find_header(htx, ist("referer"), &ctx, 1);
+
+	/* Neither header present: most likely a non-browser client, allow it. */
+	if (!ctx.blk)
+		return 1;
+
+	parser = http_uri_parser_init(ctx.value);
+	source = http_parse_authority(&parser, 1);
+	return isttest(source) && isteqi(source, host);
 }
 
 /* This function prepares an applet to handle the stats. It can deal with the
@@ -4247,13 +4391,13 @@ static int http_handle_stats(struct stream *s, struct channel *req, struct proxy
 	if (txn->meth == HTTP_METH_GET || txn->meth == HTTP_METH_HEAD)
 		appctx->st0 = STAT_HTTP_HEAD;
 	else if (txn->meth == HTTP_METH_POST) {
-		if (ctx->flags & STAT_F_ADMIN) {
+		if ((ctx->flags & STAT_F_ADMIN) && stats_check_same_origin(htx)) {
 			appctx->st0 = STAT_HTTP_POST;
 			if (msg->msg_state < HTTP_MSG_DATA)
 				req->analysers |= AN_REQ_HTTP_BODY;
 		}
 		else {
-			/* POST without admin level */
+			/* POST without admin level, or potential CSRF attack */
 			ctx->flags &= ~STAT_F_CHUNKED;
 			ctx->st_code = STAT_STATUS_DENY;
 			appctx->st0 = STAT_HTTP_LAST;
@@ -4283,10 +4427,11 @@ static int http_handle_stats(struct stream *s, struct channel *req, struct proxy
  *
  * If a timeout occurred, this function is responsible to emit the right response
  * to the client, depending on the channel (408 on request side, 504 on response
- * side). All other errors must be handled by the caller.
+ * side), unless <no_fail> is set. All other errors must be handled by the caller.
  */
 enum rule_result http_wait_for_msg_body(struct stream *s, struct channel *chn,
-					unsigned int time, unsigned int bytes, unsigned int large_buffer)
+					unsigned int time, unsigned int bytes,
+					unsigned int large_buffer, unsigned int no_fail)
 {
 	struct session *sess = s->sess;
 	struct http_txn *txn = s->txn.http;
@@ -4319,7 +4464,7 @@ enum rule_result http_wait_for_msg_body(struct stream *s, struct channel *chn,
 	/* Now we're are waiting for the payload. We just need to know if all
 	 * data have been received or if the buffer is full.
 	 */
-	if ((htx->flags & HTX_FL_EOM) || htx_get_tail_type(htx) > HTX_BLK_DATA)
+	if (htx_msg_ended(htx) || htx_get_tail_type(htx) > HTX_BLK_DATA)
 		goto end; /* all data received */
 
 	if (bytes) {
@@ -4347,6 +4492,8 @@ enum rule_result http_wait_for_msg_body(struct stream *s, struct channel *chn,
 	}
 
 	if ((chn->flags & CF_READ_TIMEOUT) || tick_is_expired(chn->analyse_exp, now_ms)) {
+		if (no_fail)
+			goto end; /* on timeout, stop waiting and continue the analysis */
 		if (!(chn->flags & CF_ISRESP))
 			goto abort_req;
 		goto abort_res;
@@ -4367,8 +4514,6 @@ enum rule_result http_wait_for_msg_body(struct stream *s, struct channel *chn,
 	if (ret != HTTP_RULE_RES_YIELD)
 		chn->analyse_exp = TICK_ETERNITY;
 
-	if (htx->flags & (HTX_FL_FRAGMENTED|HTX_FL_UNORDERED))
-		htx_defrag(htx, NULL, 0);
 	return ret;
 
   abort:
@@ -4427,6 +4572,10 @@ void http_perform_server_redirect(struct stream *s, struct stconn *sc)
 	if (!isttest(path))
 		return;
 
+	/* no prefix (special prefix "/") */
+	if (!trash.data && !http_redirect_protect_self_path(&trash, path))
+		return;
+
 	if (!chunk_memcat(&trash, path.ptr, path.len))
 		return;
 	location = ist2(trash.area, trash.data);
@@ -4451,7 +4600,7 @@ void http_perform_server_redirect(struct stream *s, struct stconn *sc)
 	if (!htx_add_endof(htx, HTX_BLK_EOH))
 		goto fail;
 
-	htx->flags |= HTX_FL_EOM;
+	htx_set_eom(htx);
 	htx_to_buf(htx, &res->buf);
 
 	if (!(s->flags & SF_ERR_MASK))
@@ -4488,10 +4637,10 @@ static void http_end_request(struct stream *s)
 	struct channel *chn = &s->req;
 	struct http_txn *txn = s->txn.http;
 
-	DBG_TRACE_ENTER(STRM_EV_HTTP_ANA, s, txn);
+	TRACE_ENTER(STRM_EV_HTTP_ANA, s, txn);
 
 	if (unlikely(txn->req.msg_state < HTTP_MSG_DONE)) {
-		DBG_TRACE_DEVEL("waiting end of the request", STRM_EV_HTTP_ANA, s, txn);
+		TRACE_DEVEL("waiting end of the request", STRM_EV_HTTP_ANA, s, txn);
 		return;
 	}
 
@@ -4525,7 +4674,7 @@ static void http_end_request(struct stream *s)
 			 * backend SC is not closed, so we don't want to move in
 			 * order not to upset it.
 			 */
-			DBG_TRACE_DEVEL("waiting end of the response", STRM_EV_HTTP_ANA, s, txn);
+			TRACE_DEVEL("waiting end of the response", STRM_EV_HTTP_ANA, s, txn);
 			return;
 		}
 
@@ -4535,14 +4684,14 @@ static void http_end_request(struct stream *s)
 		 * direction, and sometimes for a close to be effective.
 		 */
 		if (txn->flags & TX_CON_WANT_TUN) {
-			/* Tunnel mode will not have any analyser so it needs to
-			 * poll for reads.
-			 */
+			/* Tunnel mode needs to poll for reads. */
 			channel_auto_read(&s->req);
 			txn->req.msg_state = HTTP_MSG_TUNNEL;
 			s->scb->flags &= ~SC_FL_NOHALF;
 			if (txn->rsp.msg_state != HTTP_MSG_TUNNEL)
 				s->res.flags |= CF_WAKE_ONCE;
+			else if (s->tunnel_timeout)
+				s->scf->ioto = s->scb->ioto = s->tunnel_timeout;
 		}
 		else {
 			/* we're not expecting any new data to come for this
@@ -4574,7 +4723,7 @@ static void http_end_request(struct stream *s)
 			txn->req.msg_state = HTTP_MSG_CLOSED;
 			goto http_msg_closed;
 		}
-		DBG_TRACE_LEAVE(STRM_EV_HTTP_ANA, s, txn);
+		TRACE_LEAVE(STRM_EV_HTTP_ANA, s, txn);
 		return;
 	}
 
@@ -4608,7 +4757,7 @@ static void http_end_request(struct stream *s)
 	}
 	channel_auto_close(chn);
 	channel_auto_read(chn);
-	DBG_TRACE_LEAVE(STRM_EV_HTTP_ANA, s, txn);
+	TRACE_LEAVE(STRM_EV_HTTP_ANA, s, txn);
 }
 
 
@@ -4620,10 +4769,10 @@ static void http_end_response(struct stream *s)
 	struct channel *chn = &s->res;
 	struct http_txn *txn = s->txn.http;
 
-	DBG_TRACE_ENTER(STRM_EV_HTTP_ANA, s, txn);
+	TRACE_ENTER(STRM_EV_HTTP_ANA, s, txn);
 
 	if (unlikely(txn->rsp.msg_state < HTTP_MSG_DONE)) {
-		DBG_TRACE_DEVEL("waiting end of the response", STRM_EV_HTTP_ANA, s, txn);
+		TRACE_DEVEL("waiting end of the response", STRM_EV_HTTP_ANA, s, txn);
 		return;
 	}
 
@@ -4641,7 +4790,7 @@ static void http_end_response(struct stream *s)
 			 * We have the choice of either breaking the connection
 			 * or letting it pass through. Let's do the later.
 			 */
-			DBG_TRACE_DEVEL("waiting end of the request", STRM_EV_HTTP_ANA, s, txn);
+			TRACE_DEVEL("waiting end of the request", STRM_EV_HTTP_ANA, s, txn);
 			return;
 		}
 
@@ -4655,6 +4804,8 @@ static void http_end_response(struct stream *s)
 			txn->rsp.msg_state = HTTP_MSG_TUNNEL;
 			if (txn->req.msg_state != HTTP_MSG_TUNNEL)
 				s->req.flags |= CF_WAKE_ONCE;
+			else if (s->tunnel_timeout)
+				s->scf->ioto = s->scb->ioto = s->tunnel_timeout;
 		}
 		else {
 			/* we're not expecting any new data to come for this
@@ -4677,7 +4828,7 @@ static void http_end_response(struct stream *s)
 			txn->rsp.msg_state = HTTP_MSG_CLOSED;
 			goto http_msg_closed;
 		}
-		DBG_TRACE_LEAVE(STRM_EV_HTTP_ANA, s, txn);
+		TRACE_LEAVE(STRM_EV_HTTP_ANA, s, txn);
 		return;
 	}
 
@@ -4708,7 +4859,7 @@ static void http_end_response(struct stream *s)
 	}
 	channel_auto_close(chn);
 	channel_auto_read(chn);
-	DBG_TRACE_LEAVE(STRM_EV_HTTP_ANA, s, txn);
+	TRACE_LEAVE(STRM_EV_HTTP_ANA, s, txn);
 }
 
 /* Forward a response generated by HAProxy (error/redirect/return). This
@@ -4746,7 +4897,8 @@ int http_forward_proxy_resp(struct stream *s, int final)
 		channel_auto_close(res);
 		sc_schedule_abort(s->scb);
 		s->scb->flags |= SC_FL_EOI; /* The response is terminated, add EOI */
-		htxbuf(&res->buf)->flags |= HTX_FL_EOM; /* no more data are expected */
+		if (!htx_is_empty(htx))
+			htx_set_eom(htx); /* no more data are expected */
 	}
 	else {
 		/* Send ASAP informational messages. Rely on SC_FL_EOI for final
@@ -4758,7 +4910,50 @@ int http_forward_proxy_resp(struct stream *s, int final)
 	data = htx->data - co_data(res);
 	c_adv(res, data);
 	htx->first = -1;
-	s->scf->bytes_out += data;
+	return 1;
+}
+
+/*
+ * Start a 103 Early Hints response in the response buffer if not already in
+ * progress (txn->status != 103). The caller is responsible for skipping this
+ * call for HTTP/1.0 clients. Returns the htx to which the caller can add Link
+ * headers, or NULL on error.
+ */
+struct htx *http_early_hint_start(struct stream *s)
+{
+	struct htx *htx = htx_from_buf(&s->res.buf);
+
+	if (s->txn.http->status != 103) {
+		struct htx_sl *sl;
+		unsigned int flags = (HTX_SL_F_IS_RESP|HTX_SL_F_VER_11|
+		                      HTX_SL_F_XFER_LEN|HTX_SL_F_BODYLESS);
+
+		sl = htx_add_stline(htx, HTX_BLK_RES_SL, flags,
+		                    ist("HTTP/1.1"), ist("103"), ist("Early Hints"));
+		if (!sl)
+			return NULL;
+		sl->info.res.status = 103;
+		s->txn.http->status = 103;
+	}
+	return htx;
+}
+
+/*
+ * Finalize a 103 Early Hints response. Returns 1 on success, 0 on error
+ * (caller is responsible for truncating the response buffer on failure).
+ */
+int http_early_hint_end(struct stream *s)
+{
+	struct htx *htx = htxbuf(&s->res.buf);
+
+	if (!htx_add_endof(htx, HTX_BLK_EOH))
+		return 0;
+	if (!http_forward_proxy_resp(s, 0))
+		return 0;
+	/* Restore the initial status of the transaction, so that rules
+	 * evaluated after this one may set theirs, e.g. a deny.
+	 */
+	s->txn.http->status = -1;
 	return 1;
 }
 
@@ -4924,7 +5119,7 @@ int http_reply_to_htx(struct stream *s, struct htx *htx, struct http_reply *repl
 		    (body && b_data(body) && !htx_add_data_atonce(htx, ist2(b_head(body), b_data(body)))))
 			goto fail;
 
-		htx->flags |= HTX_FL_EOM;
+		htx_set_eom(htx);
 	}
 
   leave:

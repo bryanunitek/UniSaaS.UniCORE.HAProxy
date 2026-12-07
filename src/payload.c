@@ -25,7 +25,6 @@
 #include <haproxy/payload.h>
 #include <haproxy/sample.h>
 #include <haproxy/stconn.h>
-#include <haproxy/tools.h>
 
 
 /************************************************************************/
@@ -120,8 +119,6 @@ smp_client_hello_parse( struct sample *smp, enum client_hello_type type, unsigne
 		goto too_short;
 
 	/* Check for a complete client hello starting at <data> */
-	if (bleft < 1)
-		goto too_short;
 	if (data[0] != 0x01) /* msg_type = Client Hello */
 		goto not_ssl_hello;
 
@@ -154,7 +151,7 @@ smp_client_hello_parse( struct sample *smp, enum client_hello_type type, unsigne
 
 	if (hs_len < 4 ||                               /* minimum one cipher */
 	    (ext_len = (data[0] << 8) + data[1]) < 2 || /* minimum 2 bytes for a cipher */
-	    ext_len > hs_len)
+	    ext_len > hs_len - 2)                       /* ciphers must fit after cipher_len */
 		goto not_ssl_hello;
 
 	/* Jump to the compression methods. For fetching cipher list this processing is not required. */
@@ -335,8 +332,12 @@ smp_fetch_req_ssl_ec_ext(const struct arg *args, struct sample *smp, const char 
 		hs_len -= 4 + ext_len;
 		data   += 4 + ext_len;
 	}
-	/* server name not found */
-	goto not_ssl_hello;
+
+	/* EC not found */
+	smp->data.type = SMP_T_BOOL;
+	smp->data.u.sint = 0;
+	smp->flags = SMP_F_VOLATILE;
+	return 1;
 
  too_short:
 	smp->flags = SMP_F_MAY_CHANGE;
@@ -589,8 +590,8 @@ smp_fetch_ssl_supported_groups(const struct arg *args, struct sample *smp, const
 				goto not_ssl_hello;
 
 			grp_len = (data[4] << 8) + data[5]; /* Supported group list length */
-			if (grp_len < 2 || grp_len > hs_len - 6)
-				goto not_ssl_hello; /* at least 2 bytes per supported group */
+			if (grp_len < 2 || grp_len > ext_len - 2)
+				goto not_ssl_hello; /* at least 2 bytes per supported group, and the list must fit in the extension */
 
 			smp->data.type = SMP_T_BIN;
 			smp->data.u.str.area = (char *)data + 6;
@@ -644,8 +645,8 @@ smp_fetch_ssl_sigalgs(const struct arg *args, struct sample *smp, const char *kw
 				goto not_ssl_hello;
 
 			sigalg_len = (data[4] << 8) + data[5]; /* Sigalgs list length */
-			if (sigalg_len < 2 || sigalg_len > hs_len - 6)
-				goto not_ssl_hello; /* at least 2 bytes per sigalg */
+			if (sigalg_len < 2 || sigalg_len > ext_len - 2)
+				goto not_ssl_hello; /* at least 2 bytes per sigalg, and the list must fit in the extension */
 
 			smp->data.type = SMP_T_BIN;
 			smp->data.u.str.area = (char *)data + 6;
@@ -703,8 +704,8 @@ smp_fetch_ssl_keyshare_groups(const struct arg *args, struct sample *smp, const 
 				goto not_ssl_hello;
 
 			keyshare_len = (data[4] << 8) + data[5]; /* Client keyshare length */
-			if (keyshare_len < 4 || keyshare_len > hs_len - 6)
-				goto not_ssl_hello; /* at least 4 bytes for one keyshare entry */
+			if (keyshare_len < 4 || keyshare_len > ext_len - 2)
+				goto not_ssl_hello; /* at least 4 bytes for one keyshare entry, and the list must fit in the extension */
 			dataPointer = data + 6; /* start of keyshare entries */
 			readPosition = 0;
 			numberOfKeyshares = 0;
@@ -770,95 +771,15 @@ not_ssl_hello:
 static int
 smp_fetch_ssl_hello_sni(const struct arg *args, struct sample *smp, const char *kw, void *private)
 {
-	int hs_len, ext_len, bleft;
-	struct channel *chn;
+	enum client_hello_status status;
+	int hs_len, ext_len;
 	unsigned char *data;
 
-	if (!smp->strm)
+	status = smp_client_hello_parse(smp, CLIENTHELLO_EXTENSIONS, &data, &hs_len);
+	if (status == CLIENTHELLO_ERR_UNAVAIL)
 		goto not_ssl_hello;
-
-	/* meaningless for HTX buffers */
-	if (IS_HTX_STRM(smp->strm))
-		goto not_ssl_hello;
-
-	chn = ((smp->opt & SMP_OPT_DIR) == SMP_OPT_DIR_RES) ? &smp->strm->res : &smp->strm->req;
-	bleft = ci_data(chn);
-	data = (unsigned char *)ci_head(chn);
-
-	/* Check for SSL/TLS Handshake */
-	if (!bleft)
+	else if (status == CLIENTHELLO_ERR_TOO_SHORT)
 		goto too_short;
-	if (*data != 0x16)
-		goto not_ssl_hello;
-
-	/* Check for SSLv3 or later (SSL version >= 3.0) in the record layer*/
-	if (bleft < 3)
-		goto too_short;
-	if (data[1] < 0x03)
-		goto not_ssl_hello;
-
-	if (bleft < 5)
-		goto too_short;
-	hs_len = (data[3] << 8) + data[4];
-	if (hs_len < 1 + 3 + 2 + 32 + 1 + 2 + 2 + 1 + 1 + 2 + 2)
-		goto not_ssl_hello; /* too short to have an extension */
-
-	data += 5; /* enter TLS handshake */
-	bleft -= 5;
-
-	/* Check for a complete client hello starting at <data> */
-	if (bleft < 1)
-		goto too_short;
-	if (data[0] != 0x01) /* msg_type = Client Hello */
-		goto not_ssl_hello;
-
-	/* Check the Hello's length */
-	if (bleft < 4)
-		goto too_short;
-	hs_len = (data[1] << 16) + (data[2] << 8) + data[3];
-	if (hs_len < 2 + 32 + 1 + 2 + 2 + 1 + 1 + 2 + 2)
-		goto not_ssl_hello; /* too short to have an extension */
-
-	/* We want the full handshake here */
-	if (bleft < hs_len)
-		goto too_short;
-
-	data += 4;
-	/* Start of the ClientHello message */
-	if (data[0] < 0x03 || data[1] < 0x01) /* TLSv1 minimum */
-		goto not_ssl_hello;
-
-	ext_len = data[34]; /* session_id_len */
-	if (ext_len > 32 || ext_len > (hs_len - 35)) /* check for correct session_id len */
-		goto not_ssl_hello;
-
-	/* Jump to cipher suite */
-	hs_len -= 35 + ext_len;
-	data   += 35 + ext_len;
-
-	if (hs_len < 4 ||                               /* minimum one cipher */
-	    (ext_len = (data[0] << 8) + data[1]) < 2 || /* minimum 2 bytes for a cipher */
-	    ext_len > hs_len)
-		goto not_ssl_hello;
-
-	/* Jump to the compression methods */
-	hs_len -= 2 + ext_len;
-	data   += 2 + ext_len;
-
-	if (hs_len < 2 ||                       /* minimum one compression method */
-	    data[0] < 1 || data[0] > hs_len)    /* minimum 1 bytes for a method */
-		goto not_ssl_hello;
-
-	/* Jump to the extensions */
-	hs_len -= 1 + data[0];
-	data   += 1 + data[0];
-
-	if (hs_len < 2 ||                       /* minimum one extension list length */
-	    (ext_len = (data[0] << 8) + data[1]) > hs_len - 2) /* list too long */
-		goto not_ssl_hello;
-
-	hs_len = ext_len; /* limit ourselves to the extension length */
-	data += 2;
 
 	while (hs_len >= 4) {
 		int ext_type, name_type, srv_len, name_len;
@@ -874,8 +795,8 @@ smp_fetch_ssl_hello_sni(const struct arg *args, struct sample *smp, const char *
 				goto not_ssl_hello;
 
 			srv_len = (data[4] << 8) + data[5];
-			if (srv_len < 4 || srv_len > hs_len - 6)
-				goto not_ssl_hello; /* at least 4 bytes per server name */
+			if (srv_len < 4 || srv_len > ext_len - 2)
+				goto not_ssl_hello; /* at least 4 bytes per server name, and the list must fit in the extension */
 
 			name_type = data[6];
 			name_len = (data[7] << 8) + data[8];
@@ -884,6 +805,10 @@ smp_fetch_ssl_hello_sni(const struct arg *args, struct sample *smp, const char *
 				goto not_ssl_hello;
 
 			if (name_type == 0) { /* hostname */
+				/* a host name never contains a \0 */
+				if (memchr(data + 9, 0, name_len))
+					goto not_ssl_hello;
+
 				smp->data.type = SMP_T_STR;
 				smp->data.u.str.area = (char *)data + 9;
 				smp->data.u.str.data = name_len;
@@ -943,95 +868,15 @@ smp_fetch_ssl_hello_sni(const struct arg *args, struct sample *smp, const char *
 static int
 smp_fetch_ssl_hello_alpn(const struct arg *args, struct sample *smp, const char *kw, void *private)
 {
-	int hs_len, ext_len, bleft;
-	struct channel *chn;
+	enum client_hello_status status;
+	int hs_len, ext_len;
 	unsigned char *data;
 
-	if (!smp->strm)
+	status = smp_client_hello_parse(smp, CLIENTHELLO_EXTENSIONS, &data, &hs_len);
+	if (status == CLIENTHELLO_ERR_UNAVAIL)
 		goto not_ssl_hello;
-
-	/* meaningless for HTX buffers */
-	if (IS_HTX_STRM(smp->strm))
-		goto not_ssl_hello;
-
-	chn = ((smp->opt & SMP_OPT_DIR) == SMP_OPT_DIR_RES) ? &smp->strm->res : &smp->strm->req;
-	bleft = ci_data(chn);
-	data = (unsigned char *)ci_head(chn);
-
-	/* Check for SSL/TLS Handshake */
-	if (!bleft)
+	else if (status == CLIENTHELLO_ERR_TOO_SHORT)
 		goto too_short;
-	if (*data != 0x16)
-		goto not_ssl_hello;
-
-	/* Check for SSLv3 or later (SSL version >= 3.0) in the record layer*/
-	if (bleft < 3)
-		goto too_short;
-	if (data[1] < 0x03)
-		goto not_ssl_hello;
-
-	if (bleft < 5)
-		goto too_short;
-	hs_len = (data[3] << 8) + data[4];
-	if (hs_len < 1 + 3 + 2 + 32 + 1 + 2 + 2 + 1 + 1 + 2 + 2)
-		goto not_ssl_hello; /* too short to have an extension */
-
-	data += 5; /* enter TLS handshake */
-	bleft -= 5;
-
-	/* Check for a complete client hello starting at <data> */
-	if (bleft < 1)
-		goto too_short;
-	if (data[0] != 0x01) /* msg_type = Client Hello */
-		goto not_ssl_hello;
-
-	/* Check the Hello's length */
-	if (bleft < 4)
-		goto too_short;
-	hs_len = (data[1] << 16) + (data[2] << 8) + data[3];
-	if (hs_len < 2 + 32 + 1 + 2 + 2 + 1 + 1 + 2 + 2)
-		goto not_ssl_hello; /* too short to have an extension */
-
-	/* We want the full handshake here */
-	if (bleft < hs_len)
-		goto too_short;
-
-	data += 4;
-	/* Start of the ClientHello message */
-	if (data[0] < 0x03 || data[1] < 0x01) /* TLSv1 minimum */
-		goto not_ssl_hello;
-
-	ext_len = data[34]; /* session_id_len */
-	if (ext_len > 32 || ext_len > (hs_len - 35)) /* check for correct session_id len */
-		goto not_ssl_hello;
-
-	/* Jump to cipher suite */
-	hs_len -= 35 + ext_len;
-	data   += 35 + ext_len;
-
-	if (hs_len < 4 ||                               /* minimum one cipher */
-	    (ext_len = (data[0] << 8) + data[1]) < 2 || /* minimum 2 bytes for a cipher */
-	    ext_len > hs_len)
-		goto not_ssl_hello;
-
-	/* Jump to the compression methods */
-	hs_len -= 2 + ext_len;
-	data   += 2 + ext_len;
-
-	if (hs_len < 2 ||                       /* minimum one compression method */
-	    data[0] < 1 || data[0] > hs_len)    /* minimum 1 bytes for a method */
-		goto not_ssl_hello;
-
-	/* Jump to the extensions */
-	hs_len -= 1 + data[0];
-	data   += 1 + data[0];
-
-	if (hs_len < 2 ||                       /* minimum one extension list length */
-	    (ext_len = (data[0] << 8) + data[1]) > hs_len - 2) /* list too long */
-		goto not_ssl_hello;
-
-	hs_len = ext_len; /* limit ourselves to the extension length */
-	data += 2;
 
 	while (hs_len >= 4) {
 		int ext_type, name_len, name_offset;
@@ -1048,10 +893,20 @@ smp_fetch_ssl_hello_alpn(const struct arg *args, struct sample *smp, const char 
 
 			/* Name cursor in ctx, must begin after protocol_names_len */
 			name_offset = smp->ctx.i < 6 ? 6 : smp->ctx.i;
+		next_name:
 			name_len = data[name_offset];
 
 			if (name_len + name_offset - 3 > ext_len)
 				goto not_ssl_hello;
+
+			/* skip the protocol names containing a \0 */
+			if (memchr(data + name_offset + 1, 0, name_len)) {
+				if (name_len + name_offset - 3 < ext_len) {
+					name_offset += name_len + 1;
+					goto next_name;
+				}
+				goto not_ssl_hello;
+			}
 
 			smp->data.type = SMP_T_STR;
 			smp->data.u.str.area = (char *)data + name_offset + 1; /* +1 to skip name_len */
@@ -1159,6 +1014,11 @@ fetch_rdp_cookie_name(struct stream *s, struct sample *smp, const char *cname, i
 		goto not_cookie;
 
 	smp->data.u.str.data = (char *)data - smp->data.u.str.area;
+
+	/* a string sample cannot contain a \0 */
+	if (memchr(smp->data.u.str.area, 0, smp->data.u.str.data))
+		goto not_cookie;
+
 	smp->flags = SMP_F_VOLATILE | SMP_F_CONST;
 	return 1;
 
@@ -1340,6 +1200,26 @@ smp_fetch_payload(const struct arg *arg_p, struct sample *smp, const char *kw, v
 	return 0;
 }
 
+/* This function is used to validate the arguments passed to a "payload" fetch
+ * keyword: an offset and a length, both positive or null. The fetch handles them
+ * as unsigned ints, so both are also limited to INT_MAX, which is far beyond any
+ * buffer size and guarantees that their sum cannot wrap. Returns 0 on error,
+ * non-zero if OK, with <err_msg> filled as for val_payload_lv() below.
+ */
+static int val_payload(struct arg *arg, char **err_msg)
+{
+	if (arg[0].data.sint < 0 || arg[0].data.sint > INT_MAX) {
+		memprintf(err_msg, "payload offset must be between 0 and %d", INT_MAX);
+		return 0;
+	}
+
+	if (arg[1].data.sint < 0 || arg[1].data.sint > INT_MAX) {
+		memprintf(err_msg, "payload length must be between 0 and %d", INT_MAX);
+		return 0;
+	}
+	return 1;
+}
+
 /* This function is used to validate the arguments passed to a "payload_lv" fetch
  * keyword. This keyword allows two positive integers and an optional signed one,
  * with the second one being strictly positive and the third one being greater than
@@ -1358,13 +1238,16 @@ int val_payload_lv(struct arg *arg, char **err_msg)
 	int relative = 0;
 	const char *str;
 
-	if (arg[0].data.sint < 0) {
-		memprintf(err_msg, "payload offset1 must be positive");
+	/* As for val_payload(), the fetch works on unsigned ints, so every
+	 * offset it computes must stay within [0, INT_MAX].
+	 */
+	if (arg[0].data.sint < 0 || arg[0].data.sint > INT_MAX) {
+		memprintf(err_msg, "payload offset1 must be between 0 and %d", INT_MAX);
 		return 0;
 	}
 
-	if (!arg[1].data.sint) {
-		memprintf(err_msg, "payload length must be > 0");
+	if (arg[1].data.sint <= 0 || arg[1].data.sint > INT_MAX) {
+		memprintf(err_msg, "payload length must be between 1 and %d", INT_MAX);
 		return 0;
 	}
 
@@ -1379,6 +1262,10 @@ int val_payload_lv(struct arg *arg, char **err_msg)
 			memprintf(err_msg, "payload offset2 is not a number");
 			return 0;
 		}
+		if (i < -2LL * INT_MAX || i > INT_MAX) {
+			memprintf(err_msg, "payload offset2 out of range");
+			return 0;
+		}
 		chunk_destroy(&arg[2].data.str);
 		arg[2].type = ARGT_SINT;
 		arg[2].data.sint = i;
@@ -1387,8 +1274,12 @@ int val_payload_lv(struct arg *arg, char **err_msg)
 			memprintf(err_msg, "payload offset2 too negative");
 			return 0;
 		}
-		if (relative)
-			arg[2].data.sint = ( arg[2].data.sint << 1 ) + 1;
+		if (relative && arg[0].data.sint + arg[1].data.sint + arg[2].data.sint > INT_MAX) {
+			memprintf(err_msg, "payload offset2 too large");
+			return 0;
+		}
+		/* the fetch reads the offset from the 63 MSB, see above */
+		arg[2].data.sint = (arg[2].data.sint << 1) + relative;
 	}
 	return 1;
 }
@@ -1541,14 +1432,10 @@ smp_fetch_distcc_body(const struct arg *arg_p, struct sample *smp, const char *k
 				smp->data.type = SMP_T_BIN;
 				smp->flags = SMP_F_VOLATILE | SMP_F_CONST;
 
-				if (ofs + body > ci_head(chn) - b_orig(&chn->buf) + ci_data(chn)) {
+				if (ofs + body > ci_data(chn)) {
 					/* incomplete body */
-
-					if (ofs + body > channel_recv_limit(chn) + b_orig(&chn->buf) - ci_head(chn)) {
-						/* truncate it to whatever will fit */
-						smp->flags |= SMP_F_MAY_CHANGE;
-						body = channel_recv_limit(chn) + b_orig(&chn->buf) - ci_head(chn) - ofs;
-					}
+					smp->flags |= SMP_F_MAY_CHANGE;
+					body = ci_data(chn) - ofs;
 				}
 
 				chunk_initlen(&smp->data.u.str, ci_head(chn) + ofs, 0, body);
@@ -1616,7 +1503,7 @@ int val_distcc(struct arg *arg, char **err_msg)
 static struct sample_fetch_kw_list smp_kws = {ILH, {
 	{ "distcc_body",         smp_fetch_distcc_body,    ARG2(1,STR,SINT),       val_distcc,     SMP_T_BIN,  SMP_USE_L6REQ|SMP_USE_L6RES },
 	{ "distcc_param",        smp_fetch_distcc_param,   ARG2(1,STR,SINT),       val_distcc,     SMP_T_SINT, SMP_USE_L6REQ|SMP_USE_L6RES },
-	{ "payload",             smp_fetch_payload,        ARG2(2,SINT,SINT),      NULL,           SMP_T_BIN,  SMP_USE_L6REQ|SMP_USE_L6RES },
+	{ "payload",             smp_fetch_payload,        ARG2(2,SINT,SINT),      val_payload,    SMP_T_BIN,  SMP_USE_L6REQ|SMP_USE_L6RES },
 	{ "payload_lv",          smp_fetch_payload_lv,     ARG3(2,SINT,SINT,STR),  val_payload_lv, SMP_T_BIN,  SMP_USE_L6REQ|SMP_USE_L6RES },
 	{ "rdp_cookie",          smp_fetch_rdp_cookie,     ARG1(0,STR),            NULL,           SMP_T_STR,  SMP_USE_L6REQ },
 	{ "rdp_cookie_cnt",      smp_fetch_rdp_cookie_cnt, ARG1(0,STR),            NULL,           SMP_T_SINT, SMP_USE_L6REQ },
@@ -1627,7 +1514,7 @@ static struct sample_fetch_kw_list smp_kws = {ILH, {
 	{ "req_ssl_ver",         smp_fetch_req_ssl_ver,    0,                      NULL,           SMP_T_SINT, SMP_USE_L6REQ },
 
 	{ "req.len",             smp_fetch_len,            0,                      NULL,           SMP_T_SINT, SMP_USE_L6REQ },
-	{ "req.payload",         smp_fetch_payload,        ARG2(2,SINT,SINT),      NULL,           SMP_T_BIN,  SMP_USE_L6REQ },
+	{ "req.payload",         smp_fetch_payload,        ARG2(2,SINT,SINT),      val_payload,    SMP_T_BIN,  SMP_USE_L6REQ },
 	{ "req.payload_lv",      smp_fetch_payload_lv,     ARG3(2,SINT,SINT,STR),  val_payload_lv, SMP_T_BIN,  SMP_USE_L6REQ },
 	{ "req.rdp_cookie",      smp_fetch_rdp_cookie,     ARG1(0,STR),            NULL,           SMP_T_STR,  SMP_USE_L6REQ },
 	{ "req.rdp_cookie_cnt",  smp_fetch_rdp_cookie_cnt, ARG1(0,STR),            NULL,           SMP_T_SINT, SMP_USE_L6REQ },
@@ -1642,7 +1529,7 @@ static struct sample_fetch_kw_list smp_kws = {ILH, {
 	{ "req.ssl_alpn",        smp_fetch_ssl_hello_alpn, 0,                      NULL,           SMP_T_STR,  SMP_USE_L6REQ },
 	{ "req.ssl_ver",         smp_fetch_req_ssl_ver,    0,                      NULL,           SMP_T_SINT, SMP_USE_L6REQ },
 	{ "res.len",             smp_fetch_len,            0,                      NULL,           SMP_T_SINT, SMP_USE_L6RES },
-	{ "res.payload",         smp_fetch_payload,        ARG2(2,SINT,SINT),      NULL,           SMP_T_BIN,  SMP_USE_L6RES },
+	{ "res.payload",         smp_fetch_payload,        ARG2(2,SINT,SINT),      val_payload,    SMP_T_BIN,  SMP_USE_L6RES },
 	{ "res.payload_lv",      smp_fetch_payload_lv,     ARG3(2,SINT,SINT,STR),  val_payload_lv, SMP_T_BIN,  SMP_USE_L6RES },
 	{ "res.ssl_hello_type",  smp_fetch_ssl_hello_type, 0,                      NULL,           SMP_T_SINT, SMP_USE_L6RES },
 	{ "wait_end",            smp_fetch_wait_end,       0,                      NULL,           SMP_T_BOOL, SMP_USE_INTRN },

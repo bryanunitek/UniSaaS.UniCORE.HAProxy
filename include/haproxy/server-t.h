@@ -174,6 +174,9 @@ enum srv_init_state {
 #define SRV_F_STRICT_MAXCONN 0x10000     /* maxconn is to be strictly enforced, as a limit of outbound connections */
 #define SRV_F_CHK_NO_AUTO_SNI 0x20000    /* disable automatic SNI selection for healthcheck */
 #define SRV_F_UDP_GSO_NOTSUPP 0x40000    /* UDP GSO is disabled due to a previous error encountered */
+#define SRV_F_NAME_REFD    0x80000       /* this server's name is statically referenced (use-server, track, sample arg) */
+#define SRV_F_UMODIFIED    0x100000      /* at least one setting has been explicitely set via a server keyword */
+#define SRV_F_TO_PURGE     0x200000      /* server will be deleted when unused */
 
 /* configured server options for send-proxy (server->pp_opts) */
 #define SRV_PP_V1               0x0001   /* proxy protocol version 1 */
@@ -203,7 +206,8 @@ enum srv_init_state {
 
 /* server ssl options */
 #define SRV_SSL_O_NONE           0x0000
-#define SRV_SSL_O_NO_AUTO_SNI   0x0001  /* disable automatic SNI */
+#define SRV_SSL_O_NO_AUTO_SNI    0x0001 /* disable automatic SNI */
+#define SRV_SSL_O_PHA            0x0002 /* Post Handshake Authentication */
 #define SRV_SSL_O_NO_TLS_TICKETS 0x0100 /* disable session resumption tickets */
 #define SRV_SSL_O_NO_REUSE       0x200  /* disable session reuse */
 #define SRV_SSL_O_EARLY_DATA     0x400  /* Allow using early data */
@@ -279,6 +283,8 @@ struct srv_per_thread {
 	struct ceb_root *idle_conns;            /* Shareable idle connections */
 	struct ceb_root *safe_conns;            /* Safe idle connections */
 	struct ceb_root *avail_conns;           /* Connections in use, but with still new streams available */
+	struct server *srv;                     /* Back-pointer to the server */
+	struct eb32_node idle_node;             /* When to next do cleanup in the idle connections */
 #ifdef USE_QUIC
 	struct ist quic_retry_token;
 #endif
@@ -293,6 +299,7 @@ struct srv_per_tgroup {
 	struct server *next_full;               /* next server in the temporary full list */
 	unsigned int last_other_tgrp_served;	/* Last other tgrp we dequeued from */
 	unsigned int self_served;		/* Number of connection we dequeued from our own queue */
+	unsigned int nb_strm;                   /* nb streams in this tgroup referencing this server */
 	unsigned int dequeuing;                 /* non-zero = dequeuing in progress (atomic) */
 	unsigned int next_takeover;             /* thread ID to try to steal connections from next time */
 	struct eb_root *lb_tree;                 /* For LB algos with split between thread groups, the tree to be used, for each group */
@@ -336,6 +343,8 @@ struct path_parameters {
 };
 
 struct proxy;
+struct http_hdng_prf;
+
 struct server {
 	/* mostly config or admin stuff, doesn't change often */
 	enum obj_type obj_type;                 /* object type == OBJ_TYPE_SERVER */
@@ -345,8 +354,12 @@ struct server {
 	signed char use_ssl;		        /* ssl enabled (1: on, 0: disabled, -1 forced off)  */
 	unsigned int flags;                     /* server flags (SRV_F_*) */
 	unsigned int pp_opts;                   /* proxy protocol options (SRV_PP_*) */
-	struct mt_list global_list;             /* attach point in the global servers_list */
-	struct server *next;
+	const struct http_hdng_prf *hdng_prf;   /* HTTP hardening profile ("http-hardening") if set, or NULL */
+	struct list el_px;                      /* attach point in parent proxy */
+	struct list el_alt;                     /* extra attach point for several usages
+	                                         * - for <servers_to_init> global list during parsing
+	                                         * - for parent proxy purge list at runtime
+	                                         */
 	int cklen;				/* the len of the cookie, to speed up checks */
 	int rdr_len;				/* the length of the redirection prefix */
 	char *cookie;				/* the id set in the cookie */
@@ -401,7 +414,6 @@ struct server {
 	 * thread, and generally at the same time.
 	 */
 	THREAD_ALIGN();
-	struct eb32_node idle_node;             /* When to next do cleanup in the idle connections */
 	unsigned int curr_idle_conns;           /* Current number of orphan idling connections, both the idle and the safe lists */
 	unsigned int curr_idle_nb;              /* Current number of connections in the idle list */
 	unsigned int curr_safe_nb;              /* Current number of connections in the safe list */
@@ -570,6 +582,7 @@ struct event_hdl_cb_data_server {
 	 *   EVENT_HDL_SUB_SERVER_ADMIN
 	 *   EVENT_HDL_SUB_SERVER_CHECK
 	 *   EVENT_HDL_SUB_SERVER_INETADDR
+	 *   EVENT_HDL_SUB_SERVER_NAME
 	 */
 	struct {
 		/* safe data can be safely used from both
@@ -769,6 +782,24 @@ struct event_hdl_cb_data_server_inetaddr {
 		struct server_inetaddr prev;
 		struct server_inetaddr next;
 		struct server_inetaddr_updater updater;
+	} safe;
+	/* no unsafe data */
+};
+
+/* data provided to EVENT_HDL_SUB_SERVER_NAME handlers through
+ * event_hdl facility
+ *
+ * Note that this may be casted to regular event_hdl_cb_data_server if
+ * you don't care about name related optional info
+ */
+struct event_hdl_cb_data_server_name {
+	/* provided by:
+	 *   EVENT_HDL_SUB_SERVER_NAME
+	 */
+	struct event_hdl_cb_data_server server;                 /* must be at the beginning */
+	struct {
+		char old_name[64];
+		char new_name[64];
 	} safe;
 	/* no unsafe data */
 };

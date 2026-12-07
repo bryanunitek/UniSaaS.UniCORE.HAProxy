@@ -6,12 +6,18 @@
 #include <openssl/kdf.h>
 #include <openssl/ssl.h>
 
+#if defined(OPENSSL_IS_AWSLC) || defined(OPENSSL_IS_BORINGSSL)
+#include <openssl/hkdf.h>
+#elif OPENSSL_VERSION_NUMBER >= 0x30000000L && !defined(LIBRESSL_VERSION_NUMBER)
+#include <openssl/core_names.h>
+#include <openssl/params.h>
+#endif
+
 #include <haproxy/buf.h>
 #include <haproxy/chunk.h>
 #include <haproxy/pool.h>
 #include <haproxy/quic_ack.h>
 #include <haproxy/quic_conn.h>
-#include <haproxy/quic_rx.h>
 #include <haproxy/quic_stream.h>
 
 
@@ -59,7 +65,7 @@ void quic_tls_keys_hexdump(struct buffer *buf,
 		return;
 	aead_keylen = (size_t)QUIC_AEAD_key_length(secs->aead);
 	aead_ivlen = (size_t)QUIC_AEAD_iv_length(secs->aead);
-	hp_len = (size_t)EVP_CIPHER_key_length(secs->hp);
+	hp_len = quic_hp_key_len(secs->hp);
 
 	chunk_appendf(buf, "\n          key=");
 	for (i = 0; i < aead_keylen; i++)
@@ -144,11 +150,6 @@ struct quic_cstream *quic_cstream_new(struct quic_conn *qc)
 
 	cs->rx.offset = 0;
 	cs->rx.ncbuf = NCBMBUF_NULL;
-	cs->rx.offset = 0;
-
-	cs->tx.offset = 0;
-	cs->tx.sent_offset = 0;
-	cs->tx.buf = BUF_NULL;
 	cs->desc = qc_stream_desc_new((uint64_t)-1, -1, cs, qc);
 	if (!cs->desc) {
 		TRACE_ERROR("crypto stream allocation failed", QUIC_EV_CONN_INIT, qc);
@@ -232,8 +233,6 @@ static int quic_conn_enc_level_init(struct quic_conn *qc,
 	qel->tx.crypto.bufs[0]->sz = 0;
 	qel->tx.crypto.nb_buf = 1;
 
-	qel->tx.crypto.sz = 0;
-	qel->tx.crypto.offset = 0;
 	/* No CRYPTO data for early data TLS encryption level */
 	if (level == ssl_encryption_early_data)
 		qel->cstream = NULL;
@@ -314,58 +313,148 @@ void qc_enc_level_free(struct quic_conn *qc, struct quic_enc_level **qel)
 	*qel = NULL;
 }
 
-int quic_hkdf_extract(const EVP_MD *md,
-                      unsigned char *buf, size_t buflen,
-                      const unsigned char *key, size_t keylen,
-                      const unsigned char *salt, size_t saltlen)
-{
-    EVP_PKEY_CTX *ctx;
+enum quic_hkdf_mode {
+	QUIC_HKDF_EXTRACT,
+	QUIC_HKDF_EXPAND,
+	QUIC_HKDF_EXTRACT_AND_EXPAND,
+};
 
-    ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF, NULL);
-    if (!ctx)
-        return 0;
-
-    if (EVP_PKEY_derive_init(ctx) <= 0 ||
-        EVP_PKEY_CTX_hkdf_mode(ctx, EVP_PKEY_HKDEF_MODE_EXTRACT_ONLY) <= 0 ||
-        EVP_PKEY_CTX_set_hkdf_md(ctx, md) <= 0 ||
-        EVP_PKEY_CTX_set1_hkdf_salt(ctx, salt, saltlen) <= 0 ||
-        EVP_PKEY_CTX_set1_hkdf_key(ctx, key, keylen) <= 0 ||
-        EVP_PKEY_derive(ctx, buf, &buflen) <= 0)
-        goto err;
-
-    EVP_PKEY_CTX_free(ctx);
-    return 1;
-
- err:
-    EVP_PKEY_CTX_free(ctx);
-    return 0;
-}
-
-int quic_hkdf_expand(const EVP_MD *md,
+/* Run the HKDF operation <mode> with <md> as hash function and <key> as input
+ * key. Extract uses <salt>, expand uses <label>, extract and expand use both.
+ * The result is written to <buf> with <buflen> as length.
+ * Return 1 if succeeded, 0 if not.
+ */
+static int quic_hkdf(enum quic_hkdf_mode mode, const EVP_MD *md,
                      unsigned char *buf, size_t buflen,
                      const unsigned char *key, size_t keylen,
+                     const unsigned char *salt, size_t saltlen,
                      const unsigned char *label, size_t labellen)
 {
-    EVP_PKEY_CTX *ctx;
+#if defined(OPENSSL_IS_AWSLC) || defined(OPENSSL_IS_BORINGSSL)
+	switch (mode) {
+	case QUIC_HKDF_EXTRACT:
+		/* HKDF_extract() writes the hash length and ignores <buflen>. */
+		if (buflen < (size_t)EVP_MD_size(md))
+			return 0;
 
-    ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF, NULL);
-    if (!ctx)
-        return 0;
+		return HKDF_extract(buf, &buflen, md, key, keylen, salt, saltlen);
 
-    if (EVP_PKEY_derive_init(ctx) <= 0 ||
-        EVP_PKEY_CTX_hkdf_mode(ctx, EVP_PKEY_HKDEF_MODE_EXPAND_ONLY) <= 0 ||
-        EVP_PKEY_CTX_set_hkdf_md(ctx, md) <= 0 ||
-        EVP_PKEY_CTX_set1_hkdf_key(ctx, key, keylen) <= 0 ||
-        EVP_PKEY_CTX_add1_hkdf_info(ctx, label, labellen) <= 0 ||
-        EVP_PKEY_derive(ctx, buf, &buflen) <= 0)
-        goto err;
+	case QUIC_HKDF_EXPAND:
+		return HKDF_expand(buf, buflen, md, key, keylen, label, labellen);
 
-    EVP_PKEY_CTX_free(ctx);
-    return 1;
+	case QUIC_HKDF_EXTRACT_AND_EXPAND:
+		return HKDF(buf, buflen, md, key, keylen, salt, saltlen,
+		            label, labellen);
+	}
 
- err:
-    EVP_PKEY_CTX_free(ctx);
-    return 0;
+	return 0;
+
+#elif OPENSSL_VERSION_NUMBER >= 0x30000000L && !defined(LIBRESSL_VERSION_NUMBER)
+	OSSL_PARAM params[6], *p = params;
+	EVP_KDF_CTX *kctx;
+	EVP_KDF *kdf;
+	int kdf_mode;
+	int ret;
+
+	switch (mode) {
+	case QUIC_HKDF_EXTRACT:
+		kdf_mode = EVP_KDF_HKDF_MODE_EXTRACT_ONLY;
+		break;
+	case QUIC_HKDF_EXPAND:
+		kdf_mode = EVP_KDF_HKDF_MODE_EXPAND_ONLY;
+		break;
+	default:
+		kdf_mode = EVP_KDF_HKDF_MODE_EXTRACT_AND_EXPAND;
+		break;
+	}
+
+	kdf = EVP_KDF_fetch(NULL, "HKDF", NULL);
+	if (!kdf)
+		return 0;
+
+	kctx = EVP_KDF_CTX_new(kdf);
+	EVP_KDF_free(kdf);
+	if (!kctx)
+		return 0;
+
+	*p++ = OSSL_PARAM_construct_int(OSSL_KDF_PARAM_MODE, &kdf_mode);
+	*p++ = OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST,
+	                                        (char *)EVP_MD_get0_name(md), 0);
+	*p++ = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_KEY,
+	                                         (void *)key, keylen);
+	if (salt)
+		*p++ = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SALT,
+		                                         (void *)salt, saltlen);
+
+	if (label)
+		*p++ = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_INFO,
+		                                         (void *)label, labellen);
+
+	*p = OSSL_PARAM_construct_end();
+
+	ret = EVP_KDF_derive(kctx, buf, buflen, params) > 0;
+	EVP_KDF_CTX_free(kctx);
+	return ret;
+
+#else
+	EVP_PKEY_CTX *ctx;
+	int pkey_mode;
+	int ret = 0;
+
+	switch (mode) {
+	case QUIC_HKDF_EXTRACT:
+		pkey_mode = EVP_PKEY_HKDEF_MODE_EXTRACT_ONLY;
+		break;
+	case QUIC_HKDF_EXPAND:
+		pkey_mode = EVP_PKEY_HKDEF_MODE_EXPAND_ONLY;
+		break;
+	default:
+		pkey_mode = EVP_PKEY_HKDEF_MODE_EXTRACT_AND_EXPAND;
+		break;
+	}
+
+	ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF, NULL);
+	if (!ctx)
+		return 0;
+
+	if (EVP_PKEY_derive_init(ctx) <= 0 ||
+	    EVP_PKEY_CTX_hkdf_mode(ctx, pkey_mode) <= 0 ||
+	    EVP_PKEY_CTX_set_hkdf_md(ctx, md) <= 0 ||
+	    EVP_PKEY_CTX_set1_hkdf_key(ctx, key, keylen) <= 0)
+		goto leave;
+
+	if (salt && EVP_PKEY_CTX_set1_hkdf_salt(ctx, salt, saltlen) <= 0)
+		goto leave;
+
+	if (label && EVP_PKEY_CTX_add1_hkdf_info(ctx, label, labellen) <= 0)
+		goto leave;
+
+	if (EVP_PKEY_derive(ctx, buf, &buflen) <= 0)
+		goto leave;
+
+	ret = 1;
+ leave:
+	EVP_PKEY_CTX_free(ctx);
+	return ret;
+#endif
+}
+
+static int quic_hkdf_extract(const EVP_MD *md,
+                             unsigned char *buf, size_t buflen,
+                             const unsigned char *key, size_t keylen,
+                             const unsigned char *salt, size_t saltlen)
+{
+	return quic_hkdf(QUIC_HKDF_EXTRACT, md, buf, buflen,
+	                 key, keylen, salt, saltlen, NULL, 0);
+}
+
+static int quic_hkdf_expand(const EVP_MD *md,
+                            unsigned char *buf, size_t buflen,
+                            const unsigned char *key, size_t keylen,
+                            const unsigned char *label, size_t labellen)
+{
+	return quic_hkdf(QUIC_HKDF_EXPAND, md, buf, buflen,
+	                 key, keylen, NULL, 0, label, labellen);
 }
 
 /* Extracts a peudo-random secret key from <key> which is eventually not
@@ -382,27 +471,8 @@ int quic_hkdf_extract_and_expand(const EVP_MD *md,
                                  const unsigned char *salt, size_t saltlen,
                                  const unsigned char *label, size_t labellen)
 {
-	EVP_PKEY_CTX *ctx;
-
-	ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF, NULL);
-	if (!ctx)
-		return 0;
-
-	if (EVP_PKEY_derive_init(ctx) <= 0 ||
-	    EVP_PKEY_CTX_hkdf_mode(ctx, EVP_PKEY_HKDEF_MODE_EXTRACT_AND_EXPAND) <= 0 ||
-	    EVP_PKEY_CTX_set_hkdf_md(ctx, md) <= 0 ||
-	    EVP_PKEY_CTX_set1_hkdf_salt(ctx, salt, saltlen) <= 0 ||
-	    EVP_PKEY_CTX_set1_hkdf_key(ctx, key, keylen) <= 0 ||
-	    EVP_PKEY_CTX_add1_hkdf_info(ctx, label, labellen) <= 0 ||
-	    EVP_PKEY_derive(ctx, buf, &buflen) <= 0)
-		goto err;
-
-	EVP_PKEY_CTX_free(ctx);
-	return 1;
-
- err:
-	EVP_PKEY_CTX_free(ctx);
-	return 0;
+	return quic_hkdf(QUIC_HKDF_EXTRACT_AND_EXPAND, md, buf, buflen,
+	                 key, keylen, salt, saltlen, label, labellen);
 }
 
 /* https://quicwg.org/base-drafts/draft-ietf-quic-tls.html#protection-keys
@@ -454,12 +524,18 @@ int quic_hkdf_expand_label(const EVP_MD *md,
 	                        key, keylen, hdkf_label, pos - hdkf_label);
 }
 
-/*
- * This function derives two keys from <secret> is <ctx> as TLS cryptographic context.
- * ->key is the TLS key to be derived to encrypt/decrypt data at TLS level.
- * ->iv is the initialization vector to be used with ->key.
- * ->hp_key is the key to be derived for header protection.
- * Obviouly these keys have the same size becaused derived with the same TLS cryptographic context.
+/* Derive into <key>, <iv> and <hp_key> the AEAD key, the AEAD IV and the
+ * header protection key from <secret>, using <md> as hash function and the
+ * labels of <qv>. This follows the packet protection key derivation of
+ * RFC 9001 5.1: each value is the output of HKDF-Expand-Label applied to the
+ * encryption level secret, with the "quic key", "quic iv" and "quic hp"
+ * labels.
+ *
+ * The length of each derived value depends on the AEAD algorithm and on the
+ * header protection cipher, and is checked against the size of the
+ * corresponding output buffer.
+ *
+ * Return 1 if succeeded, 0 if not.
  */
 int quic_tls_derive_keys(const QUIC_AEAD *aead, const EVP_CIPHER *hp,
                          const EVP_MD *md, const struct quic_version *qv,
@@ -470,16 +546,7 @@ int quic_tls_derive_keys(const QUIC_AEAD *aead, const EVP_CIPHER *hp,
 {
 	size_t aead_keylen = (size_t)QUIC_AEAD_key_length(aead);
 	size_t aead_ivlen = (size_t)QUIC_AEAD_iv_length(aead);
-#ifdef QUIC_AEAD_API
-	size_t hp_len = 0;
-
-	if (hp == EVP_CIPHER_CHACHA20)
-		hp_len = 32;
-	else if (hp)
-		hp_len = (size_t)EVP_CIPHER_key_length(hp);
-#else
-	size_t hp_len = hp ? (size_t)EVP_CIPHER_key_length(hp) : 0;
-#endif
+	size_t hp_len = quic_hp_key_len(hp);
 
 	if (aead_keylen > keylen || aead_ivlen > ivlen || hp_len > hp_keylen)
 		return 0;
@@ -618,7 +685,9 @@ int quic_tls_rx_ctx_init(QUIC_AEAD_CTX **rx_ctx,
 	return 0;
 }
 
-/* Initialize <*hp_ctx> cipher context with <key> as key for header protection encryption */
+/* Initialize <*hp_ctx> with <key> for header protection mask generation,
+ * both when applying (TX) and removing (RX) header protection.
+ */
 int quic_tls_enc_hp_ctx_init(EVP_CIPHER_CTX **hp_ctx,
                               const EVP_CIPHER *hp, unsigned char *key)
 {
@@ -647,9 +716,9 @@ int quic_tls_enc_hp_ctx_init(EVP_CIPHER_CTX **hp_ctx,
 	return 0;
 }
 
-/* Encrypt <inlen> bytes from <in> buffer into <out> with <ctx> as
- * cipher context. This is the responsibility of the caller to check there
- * is at least <inlen> bytes of available space in <out> buffer.
+/* Generate the header protection mask in <out> using <in> as the sample.
+ * The caller must provide <inlen> zero bytes in <out>.
+ * The same operation is used for TX and RX, with their respective keys.
  * Return 1 if succeeded, 0 if not.
  */
 int quic_tls_hp_encrypt(unsigned char *out,
@@ -680,73 +749,6 @@ int quic_tls_hp_encrypt(unsigned char *out,
 	if (!EVP_EncryptInit_ex(ctx, NULL, NULL, NULL, in) ||
 	    !EVP_EncryptUpdate(ctx, out, &ret, out, inlen) ||
 	    !EVP_EncryptFinal_ex(ctx, out, &ret))
-		return 0;
-
-	return 1;
-}
-
-/* Initialize <*hp_ctx> cipher context with <key> as key for header protection decryption */
-int quic_tls_dec_hp_ctx_init(EVP_CIPHER_CTX **hp_ctx,
-                              const EVP_CIPHER *hp, unsigned char *key)
-{
-	EVP_CIPHER_CTX *ctx;
-
-#ifdef QUIC_AEAD_API
-
-	if (hp == EVP_CIPHER_CHACHA20) {
-		*hp_ctx = EVP_CIPHER_CTX_CHACHA20;
-		return 1;
-	}
-#endif
-
-	ctx = EVP_CIPHER_CTX_new();
-	if (!ctx)
-		return 0;
-
-	if (!EVP_DecryptInit_ex(ctx, hp, NULL, key, NULL))
-		goto err;
-
-	*hp_ctx = ctx;
-	return 1;
-
- err:
-	EVP_CIPHER_CTX_free(ctx);
-	return 0;
-}
-
-/* Decrypt <in> data into <out> with <ctx> as cipher context.
- * This is the responsibility of the caller to check there is at least
- * <outlen> bytes into <in> buffer.
- * Return 1 if succeeded, 0 if not.
- */
-int quic_tls_hp_decrypt(unsigned char *out,
-                         const unsigned char *in, size_t inlen,
-                         EVP_CIPHER_CTX *ctx, unsigned char *key)
-{
-	int ret = 0;
-
-#ifdef QUIC_AEAD_API
-	if (ctx == EVP_CIPHER_CTX_CHACHA20) {
-		uint32_t counter;
-
-		/* According to RFC 9001, 5.4.4. ChaCha20-Based Header Protection:
-		 * The first 4 bytes of the sampled ciphertext are the block counter.
-		 * The remaining 12 bytes are used as the nonce.
-		 */
-#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-		counter = (uint32_t)in[0] + (uint32_t)(in[1] << 8) + (uint32_t)(in[2] << 16) + (uint32_t)(in[3] << 24);
-#else
-		memcpy(&counter, in, sizeof(counter));
-#endif
-		CRYPTO_chacha_20(out, out, inlen, key, in + sizeof(counter), counter);
-		return 1;
-	}
-
-#endif
-
-	if (!EVP_DecryptInit_ex(ctx, NULL, NULL, NULL, in) ||
-	    !EVP_DecryptUpdate(ctx, out, &ret, out, inlen) ||
-	    !EVP_DecryptFinal_ex(ctx, out, &ret))
 		return 0;
 
 	return 1;
@@ -870,7 +872,7 @@ int quic_tls_encrypt(unsigned char *buf, size_t len,
 int quic_tls_decrypt(unsigned char *buf, size_t len,
                      unsigned char *aad, size_t aad_len,
                      QUIC_AEAD_CTX *ctx, const QUIC_AEAD *aead,
-                     const unsigned char *key, const unsigned char *iv)
+                     const unsigned char *iv)
 {
 #ifdef QUIC_AEAD_API
 	size_t outlen;
@@ -919,7 +921,7 @@ int quic_tls_decrypt2(unsigned char *out,
                       unsigned char *in, size_t len,
                       unsigned char *aad, size_t aad_len,
                       QUIC_AEAD_CTX *ctx, const QUIC_AEAD *aead,
-                      const unsigned char *key, const unsigned char *iv)
+                      const unsigned char *iv)
 {
 #ifdef QUIC_AEAD_API
 	size_t outlen;
@@ -1075,10 +1077,7 @@ int quic_tls_key_update(struct quic_conn *qc)
 
 	TRACE_ENTER(QUIC_EV_CONN_KP, qc);
 
-	nxt_rx = &qc->ku.nxt_rx;
-	nxt_tx = &qc->ku.nxt_tx;
-
-	TRACE_PRINTF(TRACE_LEVEL_DEVELOPER, QUIC_EV_CONN_SPPKTS, qc, 0, 0, 0,
+	TRACE_PRINTF(TRACE_LEVEL_DEVELOPER, QUIC_EV_CONN_KP, qc, 0, 0, 0,
 	             "nxt_rx->secretlen=%llu rx->secretlen=%llu",
 	             (ull)nxt_rx->secretlen, (ull)rx->secretlen);
 	/* Prepare new RX secrets */
@@ -1172,7 +1171,6 @@ void quic_tls_rotate_keys(struct quic_conn *qc)
 	qc->ku.prv_rx.secret = curr_secret;
 	qc->ku.prv_rx.iv     = curr_iv;
 	qc->ku.prv_rx.key    = curr_key;
-	qc->ku.prv_rx.pn     = tls_ctx->rx.pn;
 
 	/* Update the TX secrets */
 	curr_ctx = tls_ctx->tx.ctx;
@@ -1190,7 +1188,50 @@ void quic_tls_rotate_keys(struct quic_conn *qc)
 	qc->ku.nxt_tx.iv     = curr_iv;
 	qc->ku.nxt_tx.key    = curr_key;
 
+	/* The new keys have not encrypted any packet yet. */
+	tls_ctx->tx.count = 0;
+	/* Store the lowest packet number to be sent with the new keys. */
+	tls_ctx->tx.pn = qc->ael->pktns->tx.next_pn + 1;
+
 	TRACE_LEAVE(QUIC_EV_CONN_RXPKT, qc);
+}
+
+/* Initiate a key update for <qc> connection. This is the local counterpart of
+ * the key update triggered by the peer.
+ * Return 1 if succeeded, 0 if not.
+ */
+int quic_tls_initiate_key_update(struct quic_conn *qc)
+{
+	struct quic_tls_ctx *tls_ctx = &qc->ael->tls_ctx;
+	int ret = 0;
+
+	TRACE_ENTER(QUIC_EV_CONN_KP, qc);
+
+	/* The next keys may be missing if a previous update failed. */
+	if ((!qc->ku.nxt_rx.ctx || !qc->ku.nxt_tx.ctx) &&
+	    !quic_tls_key_update(qc)) {
+		TRACE_ERROR("quic_tls_key_update() failed", QUIC_EV_CONN_KP, qc);
+		goto leave;
+	}
+
+	quic_tls_rotate_keys(qc);
+	/* Toggle the Key Phase bit */
+	tls_ctx->flags ^= QUIC_FL_TLS_KP_BIT_SET;
+	/* The peer keeps sending with the previous key phase for at least one
+	 * round trip. Its packets must be decrypted with the previous keys.
+	 */
+	tls_ctx->flags |= QUIC_FL_TLS_KP_LOCAL_IN_PROGRESS;
+
+	/* Prepare the next key update. On failure, the keys are derived again
+	 * at the next key phase change.
+	 */
+	if (!quic_tls_key_update(qc))
+		TRACE_ERROR("quic_tls_key_update() failed", QUIC_EV_CONN_KP, qc);
+
+	ret = 1;
+ leave:
+	TRACE_LEAVE(QUIC_EV_CONN_KP, qc);
+	return ret;
 }
 
 /* Release the memory allocated for the QUIC TLS context with <ctx> as address. */
@@ -1240,3 +1281,93 @@ int quic_tls_finalize(struct quic_conn *qc, int server)
 	quic_tls_ctx_free(&qc->nictx);
 	goto out;
 }
+
+#ifdef DEBUG_UNIT
+/* RFC 5869 cases 1 and 3, then case 1 again. Check extract, expand and
+ * combined operations with non-empty and empty salt/info.
+ */
+static int quic_hkdf_unittest(int argc, char **argv)
+{
+	enum {
+		HKDF_TEST_SALTED,
+		HKDF_TEST_EMPTY_SALT_AND_INFO,
+		HKDF_TEST_MAX,
+	};
+	const struct {
+		unsigned char prk[32];
+		unsigned char okm[42];
+	} vectors[HKDF_TEST_MAX] = {
+		[HKDF_TEST_SALTED] = {
+			.prk = {
+				0x07, 0x77, 0x09, 0x36, 0x2c, 0x2e, 0x32, 0xdf,
+				0x0d, 0xdc, 0x3f, 0x0d, 0xc4, 0x7b, 0xba, 0x63,
+				0x90, 0xb6, 0xc7, 0x3b, 0xb5, 0x0f, 0x9c, 0x31,
+				0x22, 0xec, 0x84, 0x4a, 0xd7, 0xc2, 0xb3, 0xe5,
+			},
+			.okm = {
+				0x3c, 0xb2, 0x5f, 0x25, 0xfa, 0xac, 0xd5, 0x7a,
+				0x90, 0x43, 0x4f, 0x64, 0xd0, 0x36, 0x2f, 0x2a,
+				0x2d, 0x2d, 0x0a, 0x90, 0xcf, 0x1a, 0x5a, 0x4c,
+				0x5d, 0xb0, 0x2d, 0x56, 0xec, 0xc4, 0xc5, 0xbf,
+				0x34, 0x00, 0x72, 0x08, 0xd5, 0xb8, 0x87, 0x18,
+				0x58, 0x65,
+			},
+		},
+		[HKDF_TEST_EMPTY_SALT_AND_INFO] = {
+			.prk = {
+				0x19, 0xef, 0x24, 0xa3, 0x2c, 0x71, 0x7b, 0x16,
+				0x7f, 0x33, 0xa9, 0x1d, 0x6f, 0x64, 0x8b, 0xdf,
+				0x96, 0x59, 0x67, 0x76, 0xaf, 0xdb, 0x63, 0x77,
+				0xac, 0x43, 0x4c, 0x1c, 0x29, 0x3c, 0xcb, 0x04,
+			},
+			.okm = {
+				0x8d, 0xa4, 0xe7, 0x75, 0xa5, 0x63, 0xc1, 0x8f,
+				0x71, 0x5f, 0x80, 0x2a, 0x06, 0x3c, 0x5a, 0x31,
+				0xb8, 0xa1, 0x1f, 0x5c, 0x5e, 0xe1, 0x87, 0x9e,
+				0xc3, 0x45, 0x4e, 0x5f, 0x3c, 0x73, 0x8d, 0x2d,
+				0x9d, 0x20, 0x13, 0x95, 0xfa, 0xa4, 0xb6, 0x1a,
+				0x96, 0xc8,
+			},
+		},
+	};
+	const unsigned int sequence[] = {
+		HKDF_TEST_SALTED, HKDF_TEST_EMPTY_SALT_AND_INFO, HKDF_TEST_SALTED,
+	};
+	unsigned char key[22], salt[13], info[10], out[42];
+	unsigned int i, test;
+	int empty;
+
+	memset(key, 0x0b, sizeof(key));
+	for (i = 0; i < sizeof(salt); i++)
+		salt[i] = i;
+	for (i = 0; i < sizeof(info); i++)
+		info[i] = 0xf0 + i;
+
+	for (i = 0; i < sizeof(sequence) / sizeof(sequence[0]); i++) {
+		test = sequence[i];
+		empty = test == HKDF_TEST_EMPTY_SALT_AND_INFO;
+
+		if (!quic_hkdf_extract(EVP_sha256(), out, sizeof(vectors[test].prk),
+		                       key, sizeof(key),
+		                       empty ? NULL : salt, empty ? 0 : sizeof(salt)) ||
+		    memcmp(out, vectors[test].prk, sizeof(vectors[test].prk)))
+			return 1;
+
+		if (!quic_hkdf_expand(EVP_sha256(), out, sizeof(out),
+		                      vectors[test].prk, sizeof(vectors[test].prk),
+		                      empty ? NULL : info, empty ? 0 : sizeof(info)) ||
+		    memcmp(out, vectors[test].okm, sizeof(out)))
+			return 1;
+
+		if (!quic_hkdf_extract_and_expand(EVP_sha256(), out, sizeof(out),
+		                                  key, sizeof(key),
+		                                  empty ? NULL : salt, empty ? 0 : sizeof(salt),
+		                                  empty ? NULL : info, empty ? 0 : sizeof(info)) ||
+		    memcmp(out, vectors[test].okm, sizeof(out)))
+			return 1;
+	}
+
+	return 0;
+}
+REGISTER_UNITTEST("quic_hkdf", quic_hkdf_unittest);
+#endif

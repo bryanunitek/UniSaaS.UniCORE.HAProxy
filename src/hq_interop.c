@@ -13,23 +13,38 @@
 #include <haproxy/quic_utils.h>
 #include <haproxy/trace.h>
 
+static void hq_trace_req(struct ist meth, struct ist path, uint64_t mask,
+                         const struct ist trc_loc, const char *func,
+                         struct qcs *qcs, struct qcc *qcc);
+
+static void hq_trace_resp(struct ist status, uint64_t mask,
+                          const struct ist trc_loc, const char *func,
+                          struct qcs *qcs, struct qcc *qcc);
+
+static void hq_trace_hdr(struct ist name, struct ist value, uint64_t mask,
+                         const struct ist trc_loc, const char *func,
+                         struct qcs *qcs, struct qcc *qcc);
+
 /* HTTP/0.9 request -> HTX. */
 static ssize_t hq_interop_rcv_buf_req(struct qcs *qcs, struct buffer *b, int fin)
 {
 	struct htx *htx;
 	struct htx_sl *sl;
 	struct buffer htx_buf = BUF_NULL;
-	struct ist path;
+	struct ist meth, path;
 	char *ptr = b_head(b);
 	size_t data = b_data(b);
 
 	/* hq-interop parser does not support buffer wrapping. */
 	BUG_ON(b_data(b) != b_contig_data(b, 0));
 
-	if (!b_data(b) && fin && quic_stream_is_bidi(qcs->id)) {
-		if (qcs_http_handle_standalone_fin(qcs))
+	if (unlikely(qcs->sd) || (fin && !data)) {
+		/* Drain any data after the request and handle FIN if present,
+		 * including the case where it is set without any payload.
+		 */
+		if (fin && qcs_http_handle_standalone_fin(qcs))
 			return -1;
-		return 0;
+		return data;
 	}
 
 	/* skip method */
@@ -39,12 +54,22 @@ static ssize_t hq_interop_rcv_buf_req(struct qcs *qcs, struct buffer *b, int fin
 	}
 
 	if (!data || !HTTP_IS_SPHT(*ptr)) {
+		if (b_size(b) - b_room(b) >= qcm_stream_rx_bufsz()) {
+			fprintf(stderr, "content too big\n");
+			return -1;
+		}
+
 		fprintf(stderr, "truncated stream\n");
 		return 0;
 	}
 
 	ptr++;
 	if (!--data) {
+		if (b_size(b) - b_room(b) >= qcm_stream_rx_bufsz()) {
+			fprintf(stderr, "content too big\n");
+			return -1;
+		}
+
 		fprintf(stderr, "truncated stream\n");
 		return 0;
 	}
@@ -62,6 +87,11 @@ static ssize_t hq_interop_rcv_buf_req(struct qcs *qcs, struct buffer *b, int fin
 	}
 
 	if (!data) {
+		if (b_size(b) - b_room(b) >= qcm_stream_rx_bufsz()) {
+			fprintf(stderr, "content too big\n");
+			return -1;
+		}
+
 		fprintf(stderr, "truncated stream\n");
 		return 0;
 	}
@@ -71,18 +101,22 @@ static ssize_t hq_interop_rcv_buf_req(struct qcs *qcs, struct buffer *b, int fin
 	b_alloc(&htx_buf, DB_MUX_RX);
 	htx = htx_from_buf(&htx_buf);
 
-	sl = htx_add_stline(htx, HTX_BLK_REQ_SL, 0, ist("GET"), path, ist("HTTP/1.0"));
+	meth = ist("GET");
+	sl = htx_add_stline(htx, HTX_BLK_REQ_SL, 0, meth, path, ist("HTTP/1.0"));
 	if (!sl) {
 		b_free(&htx_buf);
 		return -1;
 	}
 
 	sl->flags |= HTX_SL_F_BODYLESS;
-	sl->info.req.meth = find_http_meth("GET", 3);
+	sl->info.req.meth = find_http_meth(istptr(meth), 3);
 
 	htx_add_endof(htx, HTX_BLK_EOH);
-	htx->flags |= HTX_FL_EOM;
+	if (fin)
+		htx_set_eom(htx);
 	htx_to_buf(htx, &htx_buf);
+
+	hq_trace_req(meth, path, QMUX_EV_QCC_RECV, ist(TRC_LOC), __FUNCTION__, qcs, qcs->qcc);
 
 	if (qcs_attach_sc(qcs, &htx_buf, fin)) {
 		b_free(&htx_buf);
@@ -100,29 +134,38 @@ static ssize_t hq_interop_rcv_buf_res(struct qcs *qcs, struct buffer *b, int fin
 	struct htx *htx;
 	struct htx_sl *sl;
 	struct buffer *htx_buf;
-	const struct stream *strm = __sc_strm(qcs->sd->sc);
 	const unsigned int flags = HTX_SL_F_VER_11|HTX_SL_F_XFER_LEN;
 	size_t to_copy = b_data(b);
 	size_t htx_sent = 0;
 	uint32_t htx_space;
+	struct ist status;
+	char h, t, u;
+	char *head;
 
 	htx_buf = qcc_get_stream_rxbuf(qcs);
 	BUG_ON(!htx_buf);
 	htx = htx_from_buf(htx_buf);
 
-	if (htx_is_empty(htx) && !strm->scb->bytes_in) {
+	if (htx_is_empty(htx) && !qcs->rx.offset) {
+		status = ist("200");
+		h = status.ptr[0] - '0';
+		t = status.ptr[1] - '0';
+		u = status.ptr[2] - '0';
+
 		/* First data transfer, add HTX response start-line first. */
 		sl = htx_add_stline(htx, HTX_BLK_RES_SL, flags,
-		                    ist("HTTP/1.0"), ist("200"), ist(""));
+		                    ist("HTTP/1.0"), status, ist(""));
 		BUG_ON(!sl);
-		sl->info.res.status = 200;
+		sl->info.res.status = h * 100 + t * 10 + u;
 		if (fin && !to_copy)
 			sl->flags |= HTX_SL_F_BODYLESS;
 		htx_add_endof(htx, HTX_BLK_EOH);
+
+		hq_trace_resp(status, QMUX_EV_QCC_RECV, ist(TRC_LOC), __FUNCTION__, qcs, qcs->qcc);
 	}
 
 	if (!to_copy) {
-		if (fin && quic_stream_is_bidi(qcs->id)) {
+		if (fin) {
 			if (qcs_http_handle_standalone_fin(qcs)) {
 				htx_to_buf(htx, htx_buf);
 				return -1;
@@ -130,21 +173,43 @@ static ssize_t hq_interop_rcv_buf_res(struct qcs *qcs, struct buffer *b, int fin
 		}
 	}
 	else {
-		BUG_ON(b_head(b) + to_copy > b_wrap(b)); /* TODO */
-
+		head = b_head(b);
+ retry:
 		htx_space = htx_free_data_space(htx);
+		if (!htx_space) {
+			qcs->flags |= QC_SF_DEM_FULL;
+			goto out;
+		}
+
 		if (to_copy > htx_space) {
 			to_copy = htx_space;
 			fin = 0;
 		}
 
+		if (head + to_copy > b_wrap(b)) {
+			size_t contig = b_wrap(b) - head;
+			htx_sent = htx_add_data(htx, ist2(b_head(b), contig));
+			if (htx_sent < contig) {
+				qcs->flags |= QC_SF_DEM_FULL;
+				goto out;
+			}
+
+			to_copy -= contig;
+			head = b_orig(b);
+			goto retry;
+		}
+
 		htx_sent = htx_add_data(htx, ist2(b_head(b), to_copy));
-		BUG_ON(htx_sent < to_copy); /* TODO */
+		if (htx_sent < to_copy) {
+			qcs->flags |= QC_SF_DEM_FULL;
+			goto out;
+		}
 
 		if (fin && to_copy == htx_sent)
-			htx->flags |= HTX_FL_EOM;
+			htx_set_eom(htx);
 	}
 
+ out:
 	htx_to_buf(htx, htx_buf);
 	return htx_sent;
 }
@@ -152,8 +217,9 @@ static ssize_t hq_interop_rcv_buf_res(struct qcs *qcs, struct buffer *b, int fin
 /* Returns the amount of decoded bytes from <b> or a negative error code. */
 static ssize_t hq_interop_rcv_buf(struct qcs *qcs, struct buffer *b, int fin)
 {
-	/* hq-interop parser does not support buffer wrapping. */
-	BUG_ON(b_data(b) != b_contig_data(b, 0));
+	/* Ignore uni streams with HTTP/0.9 */
+	if (quic_stream_is_uni(qcs->id))
+		return b_data(b);
 
 	return !(qcs->qcc->flags & QC_CF_IS_BACK) ?
 	  hq_interop_rcv_buf_req(qcs, b, fin) :
@@ -168,17 +234,21 @@ static size_t hq_interop_snd_buf(struct qcs *qcs, struct buffer *buf,
 	struct htx *htx = NULL;
 	struct htx_blk *blk;
 	struct htx_sl *sl = NULL;
+	struct http_uri_parser uri_parser;
 	int32_t idx;
 	uint32_t bsize, fsize;
 	struct buffer *res = NULL;
+	struct ist meth, path;
 	size_t total = 0;
+	struct ist status;
+	char sts[4];
 	char eom;
 	int err;
 
 	*fin = 0;
 	htx = htx_from_buf(buf);
 	/* EOM is saved here, useful if 0-copy is performed with HTX buf. */
-	eom = htx->flags & HTX_FL_EOM;
+	eom = htx_msg_ended(htx);
 
 	while (count && !htx_is_empty(htx) && qcc_stream_can_send(qcs)) {
 		/* Not implemented : QUIC on backend side */
@@ -199,11 +269,16 @@ static size_t hq_interop_snd_buf(struct qcs *qcs, struct buffer *buf,
 			sl = htx_get_blk_ptr(htx, blk);
 
 			/* Only GET supported for HTTP/0.9. */
-			b_putist(res, ist("GET "));
-			b_putist(res, htx_sl_req_uri(sl));
-			b_putist(res, ist("\r\n"));
+			meth = ist("GET");
+			uri_parser = http_uri_parser_init(htx_sl_req_uri(sl));
+			path = http_parse_path(&uri_parser);
+			chunk_appendf(res, "%.*s %.*s\r\n",
+			              (uint)istlen(meth), istptr(meth),
+			              (uint)istlen(path), istptr(path));
 			htx_remove_blk(htx, blk);
 			total += fsize;
+
+			hq_trace_req(meth, path, QMUX_EV_STRM_SEND, ist(TRC_LOC), __FUNCTION__, qcs, qcs->qcc);
 			break;
 
 		case HTX_BLK_DATA:
@@ -214,7 +289,7 @@ static size_t hq_interop_snd_buf(struct qcs *qcs, struct buffer *buf,
 				goto end;
 			}
 
-			if (unlikely(fsize == count &&
+			if (unlikely(fsize == count && b_size(res) == b_size(buf) &&
 				     !b_data(res) &&
 				     htx_nbblks(htx) == 1 && btype == HTX_BLK_DATA)) {
 				void *old_area = res->area;
@@ -260,6 +335,23 @@ static size_t hq_interop_snd_buf(struct qcs *qcs, struct buffer *buf,
 
 		/* only body is transferred on HTTP/0.9 */
 		case HTX_BLK_RES_SL:
+			sl = htx_get_blk_ptr(htx, blk);
+			if (!(sl->flags & HTX_SL_F_XFER_LEN))
+				qcs->flags |= QC_SF_UNKNOWN_PL_LENGTH;
+			htx_remove_blk(htx, blk);
+
+			status = ist(ultoa_r(sl->info.res.status, sts, sizeof(sts)));
+			hq_trace_resp(status, QMUX_EV_STRM_SEND, ist(TRC_LOC), __FUNCTION__, qcs, qcs->qcc);
+
+			total += bsize;
+			count -= bsize;
+			break;
+
+		case HTX_BLK_HDR:
+			hq_trace_hdr(htx_get_blk_name(htx, blk),
+			             htx_get_blk_value(htx, blk),
+			             QMUX_EV_STRM_SEND, ist(TRC_LOC), __FUNCTION__, qcs, qcs->qcc);
+			__fallthrough;
 		case HTX_BLK_TLR:
 		case HTX_BLK_EOT:
 		default:
@@ -319,7 +411,8 @@ static size_t hq_interop_done_ff(struct qcs *qcs)
 
 static int hq_interop_attach(struct qcs *qcs, void *conn_ctx)
 {
-	qcs_wait_http_req(qcs);
+	if (quic_stream_is_bidi(qcs->id))
+		qcs_wait_http_req(qcs);
 	return 0;
 }
 
@@ -340,6 +433,81 @@ static void hq_interop_lclose(struct qcs *qcs, enum qcc_app_ops_lclose_mode mode
 		if (!(qcs->qcc->flags & (QC_CF_ERR_CONN|QC_CF_ERRL)))
 			qcc_set_error(qcs->qcc, 0, 0, muxc_tevt_type_graceful_shut);
 		break;
+
+	case QCC_APP_OPS_LCLO_MODE_READ:
+		qcc_abort_stream_read(qcs, 0);
+		break;
+	}
+}
+
+static void _hq_trace_http(const char *line, uint64_t mask,
+                           const struct ist trc_loc, const char *func,
+                           struct qcs *qcs, struct qcc *qcc)
+{
+	const char *c_str __maybe_unused;
+	const char *s_str __maybe_unused;
+
+	c_str = chunk_newstr(&trash);
+	if (qcc)
+		chunk_appendf(&trash, "qcc=%p(%c)", qcc, (qcc->flags & QC_CF_IS_BACK) ? 'B' : 'F');
+
+	s_str = chunk_newstr(&trash);
+	if (qcs)
+		chunk_appendf(&trash, " qcs=%p(%llu)", qcs, (ullong)qcs->id);
+
+	TRACE_PRINTF_LOC(TRACE_LEVEL_USER, mask, trc_loc, func,
+	                 qcc ? qcc->conn : NULL, qcs, 0, 0,
+	                 "%s%s %s %s", c_str, s_str,
+	                 mask & QMUX_EV_STRM_SEND ? "sndh" : "rcvh", line);
+}
+
+static void hq_trace_req(struct ist meth, struct ist path, uint64_t mask,
+                         const struct ist trc_loc, const char *func,
+                         struct qcs *qcs, struct qcc *qcc)
+{
+	const char *line __maybe_unused;
+
+	if (TRACE_ENABLED(TRACE_LEVEL_USER, mask, qcs->qcc->conn, qcs, 0, 0)) {
+		chunk_reset(&trash);
+		line = chunk_newstr(&trash);
+		chunk_appendf(&trash, "HTTP/0.9 req: %.*s %.*s",
+		              (uint)istlen(meth), istptr(meth),
+		              (uint)istlen(path), istptr(path));
+
+		_hq_trace_http(line, mask, trc_loc, func, qcs, qcc);
+	}
+}
+
+static void hq_trace_resp(struct ist status, uint64_t mask,
+                          const struct ist trc_loc, const char *func,
+                          struct qcs *qcs, struct qcc *qcc)
+{
+	const char *line __maybe_unused;
+
+	if (TRACE_ENABLED(TRACE_LEVEL_USER, mask, qcs->qcc->conn, qcs, 0, 0)) {
+		chunk_reset(&trash);
+		line = chunk_newstr(&trash);
+		chunk_appendf(&trash, "HTTP/0.9 resp (%.*s)",
+		              (uint)istlen(status), istptr(status));
+
+		_hq_trace_http(line, mask, trc_loc, func, qcs, qcc);
+	}
+}
+
+static void hq_trace_hdr(struct ist name, struct ist value, uint64_t mask,
+                         const struct ist trc_loc, const char *func,
+                         struct qcs *qcs, struct qcc *qcc)
+{
+	const char *line __maybe_unused;
+
+	if (TRACE_ENABLED(TRACE_LEVEL_USER, mask, qcs->qcc->conn, qcs, 0, 0)) {
+		chunk_reset(&trash);
+		line = chunk_newstr(&trash);
+		chunk_appendf(&trash, "HTTP/0.9 (%.*s: %.*s)",
+		              (uint)istlen(name), istptr(name),
+		              (uint)istlen(value), istptr(value));
+
+		_hq_trace_http(line, mask, trc_loc, func, qcs, qcc);
 	}
 }
 

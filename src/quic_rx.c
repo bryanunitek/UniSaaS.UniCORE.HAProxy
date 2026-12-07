@@ -95,7 +95,7 @@ static int qc_do_rm_hp(struct quic_conn *qc,
 
 	sample = pn + QUIC_PACKET_PN_MAXLEN;
 
-	if (!quic_tls_hp_decrypt(mask, sample, sizeof mask, tls_ctx->rx.hp_ctx, tls_ctx->rx.hp_key)) {
+	if (!quic_tls_hp_encrypt(mask, sample, sizeof mask, tls_ctx->rx.hp_ctx, tls_ctx->rx.hp_key)) {
 		TRACE_ERROR("HP removing failed", QUIC_EV_CONN_RMHP, qc, pkt);
 		goto leave;
 	}
@@ -126,47 +126,55 @@ static int qc_do_rm_hp(struct quic_conn *qc,
 static int qc_pkt_decrypt(struct quic_conn *qc, struct quic_enc_level *qel,
                           struct quic_rx_packet *pkt)
 {
-	int ret, kp_changed;
+	int ret, kp_changed, kp_prv;
 	unsigned char iv[QUIC_TLS_IV_LEN];
 	struct quic_tls_ctx *tls_ctx =
 		qc_select_tls_ctx(qc, qel, pkt->type, pkt->version);
 	QUIC_AEAD_CTX *rx_ctx = tls_ctx->rx.ctx;
 	unsigned char *rx_iv = tls_ctx->rx.iv;
 	size_t rx_iv_sz = tls_ctx->rx.ivlen;
-	unsigned char *rx_key = tls_ctx->rx.key;
 
 	TRACE_ENTER(QUIC_EV_CONN_RXPKT, qc);
 
 	ret = 0;
 	kp_changed = 0;
+	kp_prv = 0;
 
 	if (pkt->type == QUIC_PACKET_TYPE_SHORT) {
 		/* The two tested bits are not at the same position,
 		 * this is why they are first both inversed.
 		 */
 		if (!(*pkt->data & QUIC_PACKET_KEY_PHASE_BIT) ^ !(tls_ctx->flags & QUIC_FL_TLS_KP_BIT_SET)) {
-			if (pkt->pn < tls_ctx->rx.pn) {
-				/* The lowest packet number of a previous key phase
-				 * cannot be null if it really stores previous key phase
-				 * secrets.
+			if ((tls_ctx->flags & QUIC_FL_TLS_KP_LOCAL_IN_PROGRESS) ||
+			    pkt->pn < tls_ctx->rx.pn) {
+				/* The previous key phase secrets are only
+				 * available after a first key update.
 				 */
-				// TODO: check if BUG_ON() more suitable
-				if (!qc->ku.prv_rx.pn) {
-					TRACE_ERROR("null previous packet number", QUIC_EV_CONN_RXPKT, qc);
+				if (!qc->ku.prv_rx.ctx) {
+					TRACE_ERROR("no previous key phase secrets", QUIC_EV_CONN_RXPKT, qc);
 					goto leave;
 				}
 
 				rx_ctx = qc->ku.prv_rx.ctx;
 				rx_iv  = qc->ku.prv_rx.iv;
-				rx_key = qc->ku.prv_rx.key;
+				kp_prv = 1;
 			}
 			else if (pkt->pn > qel->pktns->rx.largest_pn) {
 				/* Next key phase */
 				TRACE_PROTO("Key phase changed", QUIC_EV_CONN_RXPKT, qc);
+
+				/* The next keys may be missing if a previous
+				 * update failed. Derive them again.
+				 */
+				if ((!qc->ku.nxt_rx.ctx || !qc->ku.nxt_tx.ctx) &&
+				    !quic_tls_key_update(qc)) {
+					TRACE_ERROR("quic_tls_key_update() failed", QUIC_EV_CONN_RXPKT, qc);
+					goto leave;
+				}
+
 				kp_changed = 1;
 				rx_ctx = qc->ku.nxt_rx.ctx;
 				rx_iv  = qc->ku.nxt_rx.iv;
-				rx_key = qc->ku.nxt_rx.key;
 			}
 		}
 	}
@@ -175,9 +183,24 @@ static int qc_pkt_decrypt(struct quic_conn *qc, struct quic_enc_level *qel,
 
 	ret = quic_tls_decrypt(pkt->data + pkt->aad_len, pkt->len - pkt->aad_len,
 	                       pkt->data, pkt->aad_len,
-	                       rx_ctx, tls_ctx->rx.aead, rx_key, iv);
+	                       rx_ctx, tls_ctx->rx.aead, iv);
 	if (!ret) {
 		TRACE_ERROR("quic_tls_decrypt() failed", QUIC_EV_CONN_RXPKT, qc);
+
+		/* RFC 9001 6.6. Limits on AEAD Usage
+		 *
+		 * If the total number of received packets that fail
+		 * authentication within the connection, across all keys,
+		 * exceeds the integrity limit for the selected AEAD, the
+		 * endpoint MUST immediately close the connection with a
+		 * connection error of type AEAD_LIMIT_REACHED and not process
+		 * any more packets.
+		 */
+		if (++qc->rx.auth_fails > quic_aead_integrity_limit(tls_ctx->rx.aead)) {
+			TRACE_ERROR("AEAD integrity limit reached", QUIC_EV_CONN_RXPKT, qc);
+			quic_set_connection_close(qc, quic_err_transport(QC_ERR_AEAD_LIMIT_REACHED));
+		}
+
 		goto leave;
 	}
 
@@ -188,11 +211,16 @@ static int qc_pkt_decrypt(struct quic_conn *qc, struct quic_enc_level *qel,
 		tls_ctx->flags ^= QUIC_FL_TLS_KP_BIT_SET;
 		/* Store the lowest packet number received for the current key phase */
 		tls_ctx->rx.pn = pkt->pn;
-		/* Prepare the next key update */
-		if (!quic_tls_key_update(qc)) {
+		/* Prepare the next key update. On failure, the keys are
+		 * derived again at the next key phase change.
+		 */
+		if (!quic_tls_key_update(qc))
 			TRACE_ERROR("quic_tls_key_update() failed", QUIC_EV_CONN_RXPKT, qc);
-			goto leave;
-		}
+	}
+	else if (!kp_prv && (tls_ctx->flags & QUIC_FL_TLS_KP_LOCAL_IN_PROGRESS)) {
+		/* The peer has switched to the new key phase. */
+		tls_ctx->flags &= ~QUIC_FL_TLS_KP_LOCAL_IN_PROGRESS;
+		tls_ctx->rx.pn = pkt->pn;
 	}
 
 	/* Update the packet length (required to parse the frames). */
@@ -454,7 +482,11 @@ static void qc_notify_cc_of_newly_acked_pkts(struct quic_conn *qc,
 		if (pkt->largest_acked_pn != -1)
 			qc_treat_ack_of_ack(qc, &pkt->pktns->rx.arngs, pkt->largest_acked_pn);
 		bytes_delivered += pkt->len;
-		pkt_delivered = pkt->rs.delivered;
+		/* Delivery rate sampling is applied to ack-eliciting
+		 * packets only: never read it for the other ones.
+		 */
+		if (pkt->flags & QUIC_FL_TX_PACKET_ACK_ELICITING)
+			pkt_delivered = pkt->rs.delivered;
 		ev.ack.acked = pkt->in_flight_len;
 		ev.ack.time_sent = pkt->time_sent_ms;
 		ev.ack.pn = pkt->pn_node.key;
@@ -498,6 +530,7 @@ static int qc_parse_ack_frm(struct quic_conn *qc,
 	unsigned int time_sent, pkt_flags;
 	struct list newly_acked_pkts = LIST_HEAD_INIT(newly_acked_pkts);
 	struct list lost_pkts = LIST_HEAD_INIT(lost_pkts);
+	uint64_t ect0, ect1, ecn_ce;
 	int ret = 0, new_largest_acked_pn = 0;
 	struct quic_tx_packet *pkt, *tmp;
 
@@ -576,6 +609,16 @@ static int qc_parse_ack_frm(struct quic_conn *qc,
 		TRACE_PROTO("RX next ack range", QUIC_EV_CONN_PRSAFRM,
 		            qc, NULL, &largest, &smallest);
 	} while (1);
+
+	/* Decode ECN counts if ACK frame type contains them.
+	 * TODO use these values to adjust the sending window
+	 */
+	if (frm->type == QUIC_FT_ACK_ECN &&
+	    (!quic_dec_int(&ect0, pos, end) || !quic_dec_int(&ect1, pos, end) ||
+	     !quic_dec_int(&ecn_ce, pos, end))) {
+		TRACE_ERROR("error on parsing ACK ECN fields", QUIC_EV_CONN_PRSAFRM, qc);
+		goto err;
+	}
 
 	if (!LIST_ISEMPTY(&newly_acked_pkts)) {
 		unsigned int bytes_lost = 0;
@@ -669,6 +712,7 @@ static int qc_handle_crypto_frm(struct quic_conn *qc,
 	struct quic_cstream *cstream = qel->cstream;
 	struct ncbmbuf *ncbuf = &qel->cstream->rx.ncbuf;
 	uint64_t off_rel;
+	ncb_sz_t data;
 
 	TRACE_ENTER(QUIC_EV_CONN_PRSHPKT, qc);
 
@@ -718,8 +762,22 @@ static int qc_handle_crypto_frm(struct quic_conn *qc,
 	                    crypto_frm->len, NCB_ADD_OVERWRT);
 	BUG_ON(ncb_ret != NCB_RET_OK);
 
+	data = ncbmb_data(ncbuf, 0);
 	/* Reschedule with TASK_HEAVY if CRYPTO data ready for decoding. */
-	if (ncbmb_data(ncbuf, 0)) {
+	if (data) {
+		/* Reject CRYPTO content in case of wrapping. This ensures
+		 * there is no read of out-of-bound read by the SSL stack in
+		 * ha_quic_ossl_crypto_recv_rcd()/qc_ssl_provide_all_quic_data().
+		 * TODO implement proper support for CRYPTO wrapping.
+		 */
+		if (ncbmb_head(ncbuf) + data > ncbmb_wrap(ncbuf)) {
+			TRACE_ERROR("unsupported wrapping CRYPTO frames", QUIC_EV_CONN_PRSHPKT, qc);
+			COUNT("connection closed on unsupported wrapping CRYPTO content");
+			quic_set_connection_close(qc, quic_err_transport(QC_ERR_CRYPTO_BUFFER_EXCEEDED));
+			quic_free_ncbuf(ncbuf);
+			goto err;
+		}
+
 		HA_ATOMIC_OR(&qc->wait_event.tasklet->state, TASK_HEAVY);
 		tasklet_wakeup(qc->wait_event.tasklet);
 	}
@@ -756,6 +814,17 @@ static int qc_handle_retire_connection_id_frm(struct quic_conn *qc,
 	 */
 	if (rcid_frm->seq_num >= qc->next_cid_seq_num) {
 		TRACE_PROTO("CID seq. number too big", QUIC_EV_CONN_PSTRM, qc, frm);
+		goto protocol_violation;
+	}
+
+	/* RFC 9000 19.16. RETIRE_CONNECTION_ID Frames:
+	 * Receipt of a RETIRE_CONNECTION_ID frame containing a sequence number
+	 * greater than any previously sent to the peer MUST be treated as a
+	 * connection error of type PROTOCOL_VIOLATION.
+	 */
+	/* Note that <next_cid_seq_num> counts CIDs at allocation time. */
+	if (rcid_frm->seq_num > qc->max_sent_cid_seq_num) {
+		TRACE_PROTO("CID seq. number not sent to peer", QUIC_EV_CONN_PSTRM, qc, frm);
 		goto protocol_violation;
 	}
 
@@ -975,26 +1044,55 @@ static int qc_parse_pkt_frms(struct quic_conn *qc, struct quic_rx_packet *pkt,
 		{
 			struct qf_stream *strm_frm = &frm->stream;
 			const char fin = frm->type & QUIC_STREAM_FRAME_TYPE_FIN_BIT;
-			const uint64_t max = quic_stream_is_uni(strm_frm->id) ?
-			  qc->rx.stream_max_uni : qc->rx.stream_max_bidi;
+			uint64_t *max, lim;
 
 			/* The upper layer may not be allocated. */
 			if (!qc_is_conn_ready(qc)) {
-				if (strm_frm->id < max) {
+				if (qc_is_back(qc)) {
+					/* Drain STREAM frames on the backend side. MUX should
+					 * have emitted STOP_SENDING on shut for incomplete streams,
+					 * so the peer should soon stop emission.
+					 */
+					TRACE_DATA("Ignore stream on backend", QUIC_EV_CONN_PRSHPKT, qc);
+					break;
+				}
+
+				if (quic_stream_is_uni(strm_frm->id)) {
+					lim =  qc->rx.stream_lim_uni;
+					max = &qc->rx.stream_max_uni;
+				}
+				else {
+					lim =  qc->rx.stream_lim_bidi;
+					max = &qc->rx.stream_max_bidi;
+				}
+
+				if (strm_frm->id < *max) {
 					TRACE_DATA("Already closed stream", QUIC_EV_CONN_PRSHPKT, qc);
 				}
 				else {
+					if (strm_frm->id & QCS_ID_SRV_INTIATOR_BIT) {
+						TRACE_ERROR("Unknown local stream ID after MUX closure", QUIC_EV_CONN_PRSHPKT, qc);
+						quic_set_connection_close(qc, quic_err_transport(QC_ERR_STREAM_STATE_ERROR));
+						goto err;
+					}
+					else if (strm_frm->id >= lim) {
+						TRACE_ERROR("Stream ID limit violation after MUX closure", QUIC_EV_CONN_PRSHPKT, qc);
+						quic_set_connection_close(qc, quic_err_transport(QC_ERR_STREAM_LIMIT_ERROR));
+						goto err;
+					}
+
 					TRACE_DEVEL("No mux for new stream", QUIC_EV_CONN_PRSHPKT, qc);
-					if (qc->strm_reject) {
-						if (!qc->strm_reject(&qc->ael->pktns->tx.frms, strm_frm->id)) {
+					if (!qc->strm_reject) {
+						/* This packet will not be acknowledged */
+						goto err;
+					}
+
+					for (; *max <= strm_frm->id; *max += 4) {
+						if (!qc->strm_reject(&qc->ael->pktns->tx.frms, *max)) {
 							TRACE_ERROR("error on request rejection", QUIC_EV_CONN_PRSHPKT, qc);
 							/* This packet will not be acknowledged */
 							goto err;
 						}
-					}
-					else {
-						/* This packet will not be acknowledged */
-						goto err;
 					}
 				}
 
@@ -1339,6 +1437,7 @@ int qc_treat_rx_pkts(struct quic_conn *qc)
 	int64_t largest_pn = -1;
 	unsigned int largest_pn_time_received = 0;
 	struct quic_enc_level *qel, *qelbak;
+	int arm_ack_timer;
 
 	TRACE_ENTER(QUIC_EV_CONN_RXPKT, qc);
 
@@ -1369,6 +1468,14 @@ int qc_treat_rx_pkts(struct quic_conn *qc)
 				else {
 					struct quic_arng ar = { .first = pkt->pn, .last = pkt->pn };
 
+					if (pkt->type == QUIC_PACKET_TYPE_INITIAL && qc_is_back(qc) &&
+					    !(qc->flags & QUIC_FL_CONN_SCID_RECEIVED)) {
+						/* Adopt the peer CID only after accepting its Initial. */
+						memcpy(qc->dcid.data, pkt->scid.data, pkt->scid.len);
+						qc->dcid.len = pkt->scid.len;
+						qc->flags |= QUIC_FL_CONN_SCID_RECEIVED;
+					}
+
 					/* RFC 9000 8.1. Address Validation during Connection Establishment
 					 *
 					 * Connection establishment implicitly provides address validation for
@@ -1386,16 +1493,17 @@ int qc_treat_rx_pkts(struct quic_conn *qc)
 						HA_ATOMIC_DEC(&qc->prx_counters->half_open_conn);
 					}
 
+					arm_ack_timer = 0;
+
 					/* Update the list of ranges to acknowledge. */
 					if (quic_update_ack_ranges_list(qc, &qel->pktns->rx.arngs, &ar)) {
 						if (pkt->flags & QUIC_FL_RX_PACKET_ACK_ELICITING) {
-							int arm_ack_timer =
-								qc->state >= QUIC_HS_ST_COMPLETE &&
-								qel->pktns == qc->apktns;
+							arm_ack_timer =
+							  qc->state >= QUIC_HS_ST_COMPLETE &&
+							  qel->pktns == qc->apktns;
 
 							qel->pktns->flags |= QUIC_FL_PKTNS_ACK_REQUIRED;
 							qel->pktns->rx.nb_aepkts_since_last_ack++;
-							qc_idle_timer_rearm(qc, 1, arm_ack_timer);
 						}
 
 						if (pkt->pn > largest_pn) {
@@ -1407,6 +1515,13 @@ int qc_treat_rx_pkts(struct quic_conn *qc)
 						TRACE_ERROR("Could not update ack range list",
 						            QUIC_EV_CONN_RXPKT, qc);
 					}
+
+					/* RFC 9000 10.1. Idle Timeout
+					 *
+					 * An endpoint restarts its idle timer when a packet from its peer is
+					 * received and processed successfully.
+					 */
+					qc_idle_timer_rearm(qc, 1, arm_ack_timer);
 				}
 			}
 			node = eb64_next(node);
@@ -1567,6 +1682,17 @@ static int qc_try_rm_hp(struct quic_conn *qc, struct quic_rx_packet *pkt,
 		}
 
 		TRACE_PROTO("RX hp removed", QUIC_EV_CONN_TRMHP, qc, pkt);
+	}
+	else if (qel == qc->eel && qc->state >= QUIC_HS_ST_COMPLETE &&
+	         !quic_tls_has_rx_sec(qel)) {
+		/* Past handshake completion, a 0-RTT packet can no longer hope
+		 * for 0-RTT keys to be installed: if none exist, it will never
+		 * be decrypted. Queueing it would pin the Rx buffer, since
+		 * quic_rx_pkts_del() stops at the first referenced packet.
+		 * The packets already queued are released in quic_conn_io_cb().
+		 */
+		TRACE_PROTO("RX 0RTT packet dropped (no 0RTT keys)", QUIC_EV_CONN_TRMHP, qc, pkt);
+		goto out;
 	}
 	else {
 		TRACE_PROTO("RX hp not removed", QUIC_EV_CONN_TRMHP, qc, pkt);
@@ -1788,7 +1914,9 @@ static struct quic_conn *quic_rx_pkt_retrieve_conn(struct quic_rx_packet *pkt,
 				/* Validate the token, retry or not only when connection is unknown. */
 				if (!quic_token_validate(pkt, dgram, l, qc, &token_odcid)) {
 					if (dgram->flags & QUIC_DGRAM_FL_SEND_RETRY) {
-						if (send_retry(l->rx.fd, (struct sockaddr_storage *)&dgram->saddr, pkt, pkt->version)) {
+						if (send_retry(l, (struct sockaddr_storage *)&dgram->daddr,
+						               (struct sockaddr_storage *)&dgram->saddr,
+						               pkt, pkt->version)) {
 							TRACE_ERROR("Error during Retry generation",
 							            QUIC_EV_CONN_LPKT, NULL, NULL, NULL, pkt->version);
 						}
@@ -1818,7 +1946,9 @@ static struct quic_conn *quic_rx_pkt_retrieve_conn(struct quic_rx_packet *pkt,
 
 					TRACE_PROTO("Initial without token, sending retry",
 						    QUIC_EV_CONN_LPKT, NULL, NULL, NULL, pkt->version);
-					if (send_retry(l->rx.fd, (struct sockaddr_storage *)&dgram->saddr, pkt, pkt->version)) {
+					if (send_retry(l, (struct sockaddr_storage *)&dgram->daddr,
+					               (struct sockaddr_storage *)&dgram->saddr,
+					               pkt, pkt->version)) {
 						TRACE_ERROR("Error during Retry generation",
 							    QUIC_EV_CONN_LPKT, NULL, NULL, NULL, pkt->version);
 						goto out;
@@ -1872,7 +2002,7 @@ static struct quic_conn *quic_rx_pkt_retrieve_conn(struct quic_rx_packet *pkt,
 				in46un_to_addr(&pkt->saddr, &saddr);
 				in46un_to_addr(&dgram->daddr, &daddr);
 
-				qc = qc_new_conn(l, pkt, &token_odcid, NULL, conn_id,
+				qc = qc_new_conn(&l->obj_type, pkt, &token_odcid, NULL, conn_id,
 				                 &daddr, &saddr);
 				if (qc == NULL) {
 					quic_cid_delete(conn_id); /* Removes CID from global tree as it points to a NULL qc. */
@@ -1900,7 +2030,8 @@ static struct quic_conn *quic_rx_pkt_retrieve_conn(struct quic_rx_packet *pkt,
 		 * emits stateless_reset_token in its TPs.
 		 */
 		TRACE_PROTO("RX non Initial pkt without connection", QUIC_EV_CONN_LPKT, NULL, NULL, NULL, pkt->version);
-		if (!send_stateless_reset(l, (struct sockaddr_storage *)&dgram->saddr, pkt))
+		if (!send_stateless_reset(l, (struct sockaddr_storage *)&dgram->daddr,
+		                          (struct sockaddr_storage *)&dgram->saddr, pkt))
 			TRACE_ERROR("stateless reset not sent", QUIC_EV_CONN_LPKT, qc);
 		goto err;
 	}
@@ -1997,13 +2128,20 @@ static int quic_rx_pkt_parse(struct quic_conn *qc, struct quic_rx_packet *pkt,
 		 */
 		if (l && !pkt->version) {
 			 /* unsupported version, send Negotiation packet */
-			if (send_version_negotiation(l->rx.fd, (struct sockaddr_storage *)&dgram->saddr, pkt)) {
+			if (send_version_negotiation(l, (struct sockaddr_storage *)&dgram->daddr,
+			                             (struct sockaddr_storage *)&dgram->saddr, pkt)) {
 				TRACE_ERROR("VN packet not sent", QUIC_EV_CONN_LPKT);
 				goto drop_silent;
 			}
 
 			TRACE_PROTO("VN packet sent", QUIC_EV_CONN_LPKT);
 			goto drop_silent;
+		}
+
+		if (!l && (!pkt->version || pkt->version == &quic_version_VN_reserved)) {
+			TRACE_PROTO("RX unsupported version or VN packet on backend",
+			            QUIC_EV_CONN_LPKT, NULL, NULL, NULL, pkt->version);
+			goto drop;
 		}
 
 		if (pkt->type == QUIC_PACKET_TYPE_INITIAL) {
@@ -2019,9 +2157,9 @@ static int quic_rx_pkt_parse(struct quic_conn *qc, struct quic_rx_packet *pkt,
 				goto drop;
 			}
 
-			if (!l && pkt->token_len) {
+			if (!l && token_len) {
 				/* A server must sent Initial packets with a null token length. */
-				TRACE_PROTO("Packet dropped",
+				TRACE_PROTO("RX Initial packet with non-zero token length on backend",
 				            QUIC_EV_CONN_LPKT, NULL, NULL, NULL, pkt->version);
 				goto drop;
 			}
@@ -2035,6 +2173,19 @@ static int quic_rx_pkt_parse(struct quic_conn *qc, struct quic_rx_packet *pkt,
 				TRACE_PROTO("Packet dropped",
 				            QUIC_EV_CONN_LPKT, NULL, NULL, NULL, pkt->version);
 				goto drop;
+			}
+
+			/* RFC 9000 17.2.5.2. Handling a Retry Packet
+			 *
+			 * A client MUST accept and process at most one Retry packet for each
+			 * connection attempt. After the client has received and processed an
+			 * Initial or Retry packet from the server, it MUST discard any
+			 * subsequent Retry packets that it receives.
+			 */
+			if (qc->retry_token) {
+				TRACE_PROTO("Drop duplicate Retry packet",
+				            QUIC_EV_CONN_LPKT, NULL, NULL, NULL, pkt->version);
+				goto drop_silent;
 			}
 
 			if (!quic_retry_packet_check(qc, pkt, beg, end, pos, &qc->retry_token_len))
@@ -2128,12 +2279,6 @@ static int quic_rx_pkt_parse(struct quic_conn *qc, struct quic_rx_packet *pkt,
 				 * ack-eliciting Initial packets to at least the smallest allowed maximum
 				 * datagram size of 1200 bytes.
 				 */
-				if (!(qc->flags & QUIC_FL_CONN_SCID_RECEIVED)) {
-					qc->flags |= QUIC_FL_CONN_SCID_RECEIVED;
-					memcpy(qc->dcid.data, pkt->scid.data, pkt->scid.len);
-					qc->dcid.len = pkt->scid.len;
-				}
-
 				if (qc_is_back(qc)) {
 					if (qc->flags & QUIC_FL_CONN_CLOSING) {
 						TRACE_PROTO("Packet dropped",
@@ -2419,6 +2564,24 @@ int quic_dgram_parse(struct quic_dgram *dgram, struct quic_conn *from_qc,
 
 	TRACE_ENTER(QUIC_EV_CONN_LPKT);
 
+	/*
+	 * Make sure we have a usable file descriptor. When each thread
+	 * group has its own file descriptor tables, we can't just assume
+	 * we can use the current listener, so find a more fitting one if
+	 * needed.
+	 */
+	if (li && (global.tune.options & GTUNE_NO_TG_FD_SHARING) &&
+	    li->rx.bind_tgroup != tgid) {
+		struct listener *l2;
+
+		list_for_each_entry(l2, &li->bind_conf->listeners, by_bind) {
+			if (l2->rx.bind_tgroup == tgid) {
+				li = l2;
+				break;
+			}
+		}
+	}
+
 	pos = dgram->buf;
 	end = pos + dgram->len;
 	do {
@@ -2448,7 +2611,8 @@ int quic_dgram_parse(struct quic_dgram *dgram, struct quic_conn *from_qc,
 			pkt->flags |= QUIC_FL_RX_PACKET_DGRAM_FIRST;
 
 		quic_rx_packet_refinc(pkt);
-		if (quic_rx_pkt_parse(from_qc, pkt, pos, end, dgram, o))
+		if (quic_rx_pkt_parse(from_qc, pkt, pos, end, dgram,
+		                      li ? &li->obj_type : o))
 			goto next;
 
 		/* Search quic-conn instance for first packet of the datagram.

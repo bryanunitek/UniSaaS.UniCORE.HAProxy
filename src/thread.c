@@ -44,7 +44,6 @@
 #include <haproxy/global.h>
 #include <haproxy/log.h>
 #include <haproxy/thread.h>
-#include <haproxy/tools.h>
 
 struct tgroup_info ha_tgroup_info[MAX_TGROUPS] = { };
 THREAD_LOCAL const struct tgroup_info *tg = &ha_tgroup_info[0];
@@ -89,6 +88,9 @@ void thread_harmless_till_end()
 void thread_isolate()
 {
 	uint tgrp, thr;
+
+	BUG_ON(thread_isolated(), "thread_isolate() called recursively!");
+	BUG_ON(th_ctx->lock_level, "thread_isolate() called with a lock held!");
 
 	_HA_ATOMIC_OR(&tg_ctx->threads_harmless, ti->ltid_bit);
 	__ha_barrier_atomic_store();
@@ -239,6 +241,13 @@ void *start_extra_tgroup_threads(void *arg)
 	struct tgroup_info *tgi = (struct tgroup_info *)arg;
 	int i;
 
+#ifdef HA_HAVE_UNSHARE
+	if (global.tune.options & GTUNE_NO_TG_FD_SHARING)
+		if (unshare(CLONE_FILES) != 0) {
+			ha_alert("unshare(CLONE_FILES) failed while trying to use one FD table per thread group (%s)\n", strerror(errno));
+			exit(1);
+		}
+#endif
 	/* Create nbthread-1 thread. The first thread is the current one */
 	for (i = 1; i < tgi->count; i++)
 		pthread_create(&ha_pthread[tgi->base + i], NULL, tgi->start, &ha_thread_info[tgi->base + i]);
@@ -271,6 +280,22 @@ void setup_extra_threads(void *(*handler)(void *))
 	/* the startup thread will be thread 1 */
 	ha_pthread[0] = pthread_self();
 
+	/* The FD tables were allocated with mmap() and are still unfaulted
+	 * (see init_pollers()): copy each extra group's table now, when it
+	 * holds the FDs common to all groups, with the boot thread bound to
+	 * that group's CPUs so that the kernel's first-touch placement keeps
+	 * it local to the group's NUMA node. The boot thread is finally
+	 * bound back to its own group's CPUs, as init_pollers() had set.
+	 */
+	if (global.tune.options & GTUNE_NO_TG_FD_SHARING) {
+		for (i = 1; i < global.nbtgroups; i++) {
+			thread_bind_to_cpu_map(i, 0);
+			memcpy(ha_tgroup_ctx[i].fdtab, ha_tgroup_ctx[0].fdtab,
+			       global.maxsock * sizeof(*fdtab));
+		}
+	}
+	thread_bind_to_cpu_map(0, 0);
+
 	/* Create one initial thread for each extra thread group. These will
 	 * each be responsible for creating their own extra threads. The first
 	 * group's initial thread is the current thread.
@@ -301,19 +326,16 @@ void wait_for_threads_completion()
 #endif
 }
 
-/* Tries to set the current thread's CPU affinity according to the cpu_map */
-void set_thread_cpu_affinity()
+/* Tries to bind the current thread to the CPUs the cpu_map assigns to
+ * the provided thread and thread group.
+ */
+void thread_bind_to_cpu_map(uint tgrp, uint ltid)
 {
 #if defined(USE_CPU_AFFINITY)
-	/* no affinity setting for the master process */
-	if (master)
-		return;
-
-	/* Now the CPU affinity for all threads */
-	if (ha_cpuset_count(&cpu_map[tgid - 1].thread[ti->ltid])) {/* only do this if the thread has a THREAD map */
+	if (ha_cpuset_count(&cpu_map[tgrp].thread[ltid])) {/* only do this if the thread has a THREAD map */
 #  if defined(__APPLE__)
 		/* Note: this API is limited to the first 32/64 CPUs */
-		unsigned long set = cpu_map[tgid - 1].thread[ti->ltid].cpuset;
+		unsigned long set = cpu_map[tgrp].thread[ltid].cpuset;
 		int j;
 
 		while ((j = ffsl(set)) > 0) {
@@ -325,12 +347,23 @@ void set_thread_cpu_affinity()
 			set &= ~(1UL << (j - 1));
 		}
 #  else
-		struct hap_cpuset *set = &cpu_map[tgid - 1].thread[ti->ltid];
+		struct hap_cpuset *set = &cpu_map[tgrp].thread[ltid];
 
 		pthread_setaffinity_np(pthread_self(), sizeof(set->cpuset), &set->cpuset);
 #  endif
 	}
 #endif /* USE_CPU_AFFINITY */
+}
+
+/* Tries to set the current thread's CPU affinity according to the cpu_map */
+void set_thread_cpu_affinity()
+{
+	/* no affinity setting for the master process */
+	if (master)
+		return;
+
+	/* Now the CPU affinity for all threads */
+	thread_bind_to_cpu_map(tgid - 1, ti->ltid);
 }
 
 /* Retrieves the opaque pthread_t of thread <thr> cast to an unsigned long long
@@ -434,7 +467,6 @@ const char *lock_label(enum lock_label label)
 {
 	switch (label) {
 	case TASK_RQ_LOCK:         return "TASK_RQ";
-	case TASK_WQ_LOCK:         return "TASK_WQ";
 	case LISTENER_LOCK:        return "LISTENER";
 	case PROXY_LOCK:           return "PROXY";
 	case SERVER_LOCK:          return "SERVER";
@@ -474,12 +506,14 @@ const char *lock_label(enum lock_label label)
 	case CACHE_LOCK:           return "CACHE";
 	case GUID_LOCK:            return "GUID";
 	case PROXIES_DEL_LOCK:     return "PROXIES_DEL";
+	case JWT_LOCK:             return "JWT";
 	case OTHER_LOCK:           return "OTHER";
 	case DEBUG1_LOCK:          return "DEBUG1";
 	case DEBUG2_LOCK:          return "DEBUG2";
 	case DEBUG3_LOCK:          return "DEBUG3";
 	case DEBUG4_LOCK:          return "DEBUG4";
 	case DEBUG5_LOCK:          return "DEBUG5";
+	case EXTRAS_LOCK:          return "EXTRAS";
 	case LOCK_LABELS:          break; /* keep compiler happy */
 	};
 	/* only way to come here is consecutive to an internal bug */
@@ -1667,7 +1701,9 @@ void thread_detect_count(void)
 	char *err __maybe_unused;
 	int thr_forced = 0;
 	int tgrp_forced = 0;
+#ifdef USE_THREAD
 	int cpus_detected = 0;
+#endif
 
 	thr_min = 1; thr_max = MAX_THREADS;
 	grp_min = 1; grp_max = MAX_TGROUPS;
@@ -1810,6 +1846,7 @@ void thread_detect_count(void)
 	if (!global.nbtgroups)
 		global.nbtgroups = grp_min;
 
+#ifdef USE_THREAD
 	if (tgrp_forced && !thr_forced && !cpu_map_in_conf &&
 	    (!global.thread_limit || (global.nbthread < global.thread_limit)) &&
 	    global.nbthread < MIN(cpus_detected, thread_cpus_enabled_at_boot) &&
@@ -1828,6 +1865,7 @@ void thread_detect_count(void)
 		ha_notice("%d usable CPUs detected but 'nbthread' forced to %d (%d%%). Remove 'nbthread' for optimal tuning.\n",
 		          nbcpus, global.nbthread, global.nbthread * 100 / nbcpus);
 	}
+#endif
 
 	if (global.nbthread > global.maxthrpertgroup * global.nbtgroups) {
 		ha_diag_warning("nbthread too large or not set, found %d CPUs, limiting to %d threads (maximum is %d per thread group and %d groups). Please set nbthreads and/or increase thread-groups in the global section to silence this warning.\n",
@@ -2019,6 +2057,17 @@ int parse_thread_set(const char *arg, struct thread_set *ts, char **err)
 					memprintf(err, "invalid last thread number '%s', permitted range is 1..%d.",
 						  set, is_rel ? MAX_THREADS_PER_GROUP : MAX_THREADS);
 					return -1;
+				}
+
+				/* a range given in reverse order is accepted and
+				 * swapped, as done for "cpu-map" and "process".
+				 * Otherwise max < min would be stored as "all",
+				 * "odd" or "even" below.
+				 */
+				if (max < min) {
+					v = min;
+					min = max;
+					max = v;
 				}
 			}
 

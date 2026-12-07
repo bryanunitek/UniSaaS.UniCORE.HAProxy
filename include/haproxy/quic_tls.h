@@ -66,12 +66,12 @@ int quic_tls_decrypt2(unsigned char *out,
                       unsigned char *in, size_t ilen,
                       unsigned char *aad, size_t aad_len,
                       QUIC_AEAD_CTX *ctx, const QUIC_AEAD *aead,
-                      const unsigned char *key, const unsigned char *iv);
+                      const unsigned char *iv);
 
 int quic_tls_decrypt(unsigned char *buf, size_t len,
                      unsigned char *aad, size_t aad_len,
                      QUIC_AEAD_CTX *tls_ctx, const QUIC_AEAD *aead,
-                     const unsigned char *key, const unsigned char *iv);
+                     const unsigned char *iv);
 
 int quic_tls_generate_retry_integrity_tag(unsigned char *odcid, unsigned char odcid_len,
                                           const unsigned char *buf, size_t len,
@@ -97,11 +97,6 @@ int quic_tls_derive_token_secret(const EVP_MD *md,
                                  const unsigned char *salt, size_t saltlen,
                                  const unsigned char *secret, size_t secretlen);
 
-int quic_hkdf_expand(const EVP_MD *md,
-                     unsigned char *buf, size_t buflen,
-                     const unsigned char *key, size_t keylen,
-                     const unsigned char *label, size_t labellen);
-
 int quic_hkdf_expand_label(const EVP_MD *md,
                            unsigned char *buf, size_t buflen,
                            const unsigned char *key, size_t keylen,
@@ -125,20 +120,16 @@ int quic_tls_sec_update(const EVP_MD *md, const struct quic_version *qv,
 void quic_aead_iv_build(unsigned char *iv, size_t ivlen,
                         unsigned char *aead_iv, size_t aead_ivlen, uint64_t pn);
 
-/* HP protection (AES) */
-int quic_tls_dec_hp_ctx_init(EVP_CIPHER_CTX **aes_ctx,
-                              const EVP_CIPHER *aes, unsigned char *key);
+/* Header protection: encryption generates the mask for both TX and RX. */
 int quic_tls_enc_hp_ctx_init(EVP_CIPHER_CTX **aes_ctx,
                               const EVP_CIPHER *aes, unsigned char *key);
-int quic_tls_hp_decrypt(unsigned char *out,
-                         const unsigned char *in, size_t inlen,
-                         EVP_CIPHER_CTX *ctx, unsigned char *key);
 int quic_tls_hp_encrypt(unsigned char *out,
                          const unsigned char *in, size_t inlen,
                          EVP_CIPHER_CTX *ctx, unsigned char *key);
 
 int quic_tls_key_update(struct quic_conn *qc);
 void quic_tls_rotate_keys(struct quic_conn *qc);
+int quic_tls_initiate_key_update(struct quic_conn *qc);
 
 static inline const QUIC_AEAD *tls_aead(const SSL_CIPHER *cipher)
 {
@@ -182,6 +173,80 @@ static inline const QUIC_AEAD *tls_aead(const SSL_CIPHER *cipher)
 	}
 }
 
+/* Return the number of packets which may fail authentication with <aead> as
+ * AEAD algorithm, as stated by RFC 9001 6.6.
+ */
+static inline uint64_t quic_aead_integrity_limit(const QUIC_AEAD *aead)
+{
+	/* Note that QUIC_AEAD_API is defined only if OPENSSL_IS_AWSLC is defined.
+	 *
+	 * tls_aead() may only return, depending on the library:
+	 *   AWS-LC        : aes_128_gcm, aes_256_gcm, chacha20_poly1305
+	 *   wolfSSL       : aes_128_gcm, aes_256_gcm, chacha20_poly1305
+	 *   LibreSSL < 4.0: aes_128_gcm, aes_256_gcm, aes_128_ccm
+	 *   others        : the four of them
+	 */
+#ifdef QUIC_AEAD_API
+	if (aead == EVP_aead_chacha20_poly1305())
+		return 1ULL << 36;
+	if (aead == EVP_aead_aes_128_gcm() ||
+	    aead == EVP_aead_aes_256_gcm())
+		return 1ULL << 52;
+#else /* !QUIC_AEAD_API */
+	switch (EVP_CIPHER_nid(aead)) {
+#if !defined(USE_OPENSSL_WOLFSSL)
+	case NID_aes_128_ccm:
+		/* 2^21.5 */
+		return 2965820;
+#endif
+#if (!defined(LIBRESSL_VERSION_NUMBER) || LIBRESSL_VERSION_NUMBER >= 0x4000000fL)
+	case NID_chacha20_poly1305:
+		return 1ULL << 36;
+#endif
+	case NID_aes_128_gcm:
+	case NID_aes_256_gcm:
+		return 1ULL << 52;
+	}
+#endif
+	return 0;
+}
+
+/* Return the number of packets which may be encrypted with the same keys with
+ * <aead> as AEAD algorithm, as stated by RFC 9001 6.6.
+ */
+static inline uint64_t quic_aead_confidentiality_limit(const QUIC_AEAD *aead)
+{
+	/* See quic_aead_integrity_limit() about QUIC_AEAD_API and the
+	 * algorithms tls_aead() may return.
+	 *
+	 * The limit for ChaCha20-Poly1305 is greater than the number of
+	 * possible packets, so it may be disregarded.
+	 */
+#ifdef QUIC_AEAD_API
+	if (aead == EVP_aead_chacha20_poly1305())
+		return QUIC_AEAD_NO_CONFIDENTIALITY_LIMIT;
+	if (aead == EVP_aead_aes_128_gcm() ||
+	    aead == EVP_aead_aes_256_gcm())
+		return 1ULL << 23;
+#else /* !QUIC_AEAD_API */
+	switch (EVP_CIPHER_nid(aead)) {
+#if !defined(USE_OPENSSL_WOLFSSL)
+	case NID_aes_128_ccm:
+		/* 2^21.5 */
+		return 2965820;
+#endif
+#if (!defined(LIBRESSL_VERSION_NUMBER) || LIBRESSL_VERSION_NUMBER >= 0x4000000fL)
+	case NID_chacha20_poly1305:
+		return QUIC_AEAD_NO_CONFIDENTIALITY_LIMIT;
+#endif
+	case NID_aes_128_gcm:
+	case NID_aes_256_gcm:
+		return 1ULL << 23;
+	}
+#endif
+	return 0;
+}
+
 static inline const EVP_MD *tls_md(const SSL_CIPHER *cipher)
 {
 	switch (SSL_CIPHER_get_id(cipher)) {
@@ -214,6 +279,25 @@ static inline const EVP_CIPHER *tls_hp(const SSL_CIPHER *cipher)
 		return NULL;
 	}
 
+}
+
+/* Return the key length of <hp>, the header protection cipher.
+ * Under QUIC_AEAD_API, tls_hp() returns
+ * EVP_CIPHER_CHACHA20, which is not an EVP_CIPHER at all but an EVP_AEAD
+ * cast to that type, as the underlying SSL library does not expose a
+ * ChaCha20 cipher usable for header protection. Calling
+ * EVP_CIPHER_key_length() on it would read the field of an EVP_CIPHER
+ * inside an EVP_AEAD object, so handle this case first.
+ */
+static inline size_t quic_hp_key_len(const EVP_CIPHER *hp)
+{
+	if (!hp)
+		return 0;
+#ifdef QUIC_AEAD_API
+	if (hp == EVP_CIPHER_CHACHA20)
+		return 32;
+#endif
+	return (size_t)EVP_CIPHER_key_length(hp);
 }
 
 /* These following functions map TLS implementation encryption level to ours */
@@ -753,6 +837,8 @@ static inline void quic_tls_ctx_reset(struct quic_tls_ctx *ctx)
 	ctx->rx.key = NULL;
 	ctx->rx.keylen = 0;
 	ctx->rx.pn = 0;
+	/* Not used on the RX path. */
+	ctx->rx.count = 0;
 
 	ctx->tx.ctx = NULL;
 	ctx->tx.aead = NULL;
@@ -765,8 +851,8 @@ static inline void quic_tls_ctx_reset(struct quic_tls_ctx *ctx)
 	ctx->tx.ivlen = 0;
 	ctx->tx.key = NULL;
 	ctx->tx.keylen = 0;
-	/* Not used on the TX path. */
 	ctx->tx.pn = 0;
+	ctx->tx.count = 0;
 
 	ctx->flags = 0;
 }
@@ -868,9 +954,16 @@ static inline void quic_tls_secrets_keys_free(struct quic_tls_secrets *secs)
 	}
 
 	/* HP protection */
+#ifdef QUIC_AEAD_API
+	if (secs->hp_ctx != EVP_CIPHER_CTX_CHACHA20)
+		EVP_CIPHER_CTX_free(secs->hp_ctx);
+#else
 	EVP_CIPHER_CTX_free(secs->hp_ctx);
+#endif
+	secs->hp_ctx = NULL;
 	/* AEAD decryption */
 	QUIC_AEAD_CTX_free(secs->ctx);
+	secs->ctx = NULL;
 	pool_free(pool_head_quic_tls_iv,  secs->iv);
 	pool_free(pool_head_quic_tls_key, secs->key);
 
@@ -1077,9 +1170,6 @@ static inline void quic_tls_ku_free(struct quic_conn *qc)
  */
 static inline int quic_tls_kp_init(struct quic_tls_kp *kp)
 {
-	kp->count = 0;
-	kp->pn = 0;
-	kp->flags = 0;
 	kp->secret = pool_alloc(pool_head_quic_tls_secret);
 	kp->secretlen = QUIC_TLS_SECRET_LEN;
 	kp->iv = pool_alloc(pool_head_quic_tls_iv);

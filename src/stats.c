@@ -64,7 +64,6 @@
 #include <haproxy/task.h>
 #include <haproxy/ticks.h>
 #include <haproxy/time.h>
-#include <haproxy/tools.h>
 #include <haproxy/uri_auth-t.h>
 #include <haproxy/version.h>
 
@@ -175,6 +174,9 @@ const struct stat_col stat_cols_info[ST_I_INF_MAX] = {
 	[ST_I_INF_PATTERNS_ADDED]                 = { .name = "PatternsAdded",               .alt_name = "patterns_added_total",          .desc = "Total number of patterns added (acl/map entries)" },
 	[ST_I_INF_PATTERNS_FREED]                 = { .name = "PatternsFreed",               .alt_name = "patterns_freed_total",          .desc = "Total number of patterns freed (acl/map entries)" },
 	[ST_I_INF_NBTGROUPS]                      = { .name = "NbThreadGroups",              .alt_name = "nb_thread_groups",              .desc = "Number of started thread groups (global.thread-groups)" },
+	[ST_I_INF_MASTER_ID]                      = { .name = "Master_id",                   .alt_name = "master_id",                     .desc = "Unique identifier of the master process, preserved across reloads (master-worker mode only)" },
+	[ST_I_INF_WORKER_ID]                      = { .name = "Worker_id",                   .alt_name = "worker_id",                     .desc = "Unique identifier of this worker process, renewed on each reload unless set with global 'worker-id'" },
+	[ST_I_INF_FIPS_MODE]                      = { .name = "FipsMode",                    .alt_name = "fips_mode",                     .desc = "1 if the loaded SSL library is currently running in FIPS mode, otherwise zero" },
 };
 
 /* one line of info */
@@ -240,7 +242,7 @@ int stats_putchk(struct appctx *appctx, struct buffer *buf, struct htx *htx)
 			applet_fl_set(appctx, APPCTX_FL_OUTBLK_FULL);
 			return 0;
 		}
-		if (!htx_add_data_atonce(htx, ist2(b_orig(chk), b_data(chk)))) {
+		if (b_data(chk) && !htx_add_data_atonce(htx, ist2(b_orig(chk), b_data(chk)))) {
 			applet_fl_set(appctx, APPCTX_FL_OUTBLK_FULL);
 			return 0;
 		}
@@ -596,7 +598,7 @@ int stats_dump_stat_to_buffer(struct stconn *sc, struct buffer *buf, struct htx 
 		ctx->state = STAT_STATE_LIST;
 		/* Update ctx->obj1 via watcher to point on the first proxy. */
 		if (domain == STATS_DOMAIN_PROXY)
-			watcher_attach(&ctx->px_watch, proxies_list);
+			watcher_attach(&ctx->px_watch, main_proxies_first());
 
 		__fallthrough;
 
@@ -844,6 +846,13 @@ int stats_fill_info(struct field *line, int len, uint flags)
 	line[ST_I_INF_PATTERNS_FREED]                 = mkf_u64(0, patterns_freed);
 	line[ST_I_INF_NBTGROUPS]                      = mkf_u32(FO_CONFIG|FS_SERVICE, global.nbtgroups);
 
+	if (global.master_id)
+		line[ST_I_INF_MASTER_ID]              = mkf_str(FO_CONFIG|FN_OUTPUT|FS_SERVICE, global.master_id);
+	if (global.worker_id)
+		line[ST_I_INF_WORKER_ID]              = mkf_str(FO_CONFIG|FN_OUTPUT|FS_SERVICE, global.worker_id);
+#ifdef USE_OPENSSL
+	line[ST_I_INF_FIPS_MODE]                      = mkf_u32(FO_STATUS, openssl_fips_mode() > 0);
+#endif
 	return 1;
 }
 
@@ -889,6 +898,21 @@ more:
 static int cli_parse_clear_counters(char **args, char *payload, struct appctx *appctx, void *private)
 {
 	int clrall = 0;
+
+	/* "clear counters server <b>/<s> [force]" resets the counters of a
+	 * single server. Handled here rather than via a dedicated three-word
+	 * CLI keyword because "clear counters" is a two-word keyword that would
+	 * shadow any three-word variant during keyword lookup. Requires ADMIN
+	 * level like "clear counters all": it clears cumulative counters, and
+	 * an OPER-only user must not be able to wipe those to hide activity.
+	 */
+	if (strcmp(args[2], "server") == 0) {
+		int force = (strcmp(args[4], "force") == 0);
+
+		if (!cli_has_level(appctx, ACCESS_LVL_ADMIN))
+			return 1;
+		return cli_clear_counters_server(appctx, args[3], force);
+	}
 
 	if (strcmp(args[2], "all") == 0)
 		clrall = 1;
@@ -1167,7 +1191,7 @@ int stats_allocate_proxy_counters(struct proxy *px)
 		}
 	}
 
-	for (sv = px->srv; sv; sv = sv->next) {
+	list_for_each_entry(sv, &px->servers, el_px) {
 		if (!stats_allocate_proxy_counters_internal(&sv->extra_counters,
 		                                            COUNTERS_SV,
 		                                            STATS_PX_CAP_SRV,
@@ -1226,7 +1250,7 @@ static int allocate_stats_px_postcheck(void)
 		i += offset;
 	}
 
-	for (px = proxies_list; px; px = px->next) {
+	list_for_each_entry(px, &main_proxies, el) {
 		if (!stats_allocate_proxy_counters(px)) {
 			ha_alert("stats: cannot allocate all counters for proxy statistics\n");
 			err_code |= ERR_ALERT | ERR_FATAL;
@@ -1355,7 +1379,7 @@ REGISTER_PER_THREAD_FREE(free_trash_counters);
 
 /* register cli keywords */
 static struct cli_kw_list cli_kws = {{ },{
-	{ { "clear", "counters",  NULL },      "clear counters [all]                    : clear max statistics counters (or all counters)", cli_parse_clear_counters, NULL, NULL },
+	{ { "clear", "counters",  NULL },      "clear counters [all|server <bk>/<srv> [force]] : clear max statistics counters (or all, or one server's)", cli_parse_clear_counters,   NULL, NULL },
 	{ { "show", "info",  NULL },           "show info [desc|json|typed|float]*      : report information about the running process",    cli_parse_show_info, cli_io_handler_dump_info, NULL },
 	{ { "show", "stat",  NULL },           "show stat [desc|json|no-maint|typed|up]*: report counters for each proxy and server",       cli_parse_show_stat, cli_io_handler_dump_stat, cli_io_handler_release_stat },
 	{ { "show", "schema",  "json", NULL }, "show schema json                        : report schema used for stats",                    cli_parse_show_schema_json, cli_io_handler_dump_json_schema, NULL },

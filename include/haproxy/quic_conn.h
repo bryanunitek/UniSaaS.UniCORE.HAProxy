@@ -35,6 +35,7 @@
 #include <haproxy/dynbuf.h>
 #include <haproxy/ncbmbuf.h>
 #include <haproxy/net_helper.h>
+#include <haproxy/obj_type-t.h>
 #include <haproxy/openssl-compat.h>
 #include <haproxy/ticks.h>
 
@@ -50,6 +51,7 @@
 #include <haproxy/quic_rx.h>
 #include <haproxy/quic_tune.h>
 #include <haproxy/mux_quic.h>
+#include <haproxy/stress.h>
 
 #include <openssl/rand.h>
 
@@ -60,12 +62,11 @@ int ssl_quic_initial_ctx(struct bind_conf *bind_conf);
 struct quic_cstream *quic_cstream_new(struct quic_conn *qc);
 void quic_cstream_free(struct quic_cstream *cs);
 void quic_free_arngs(struct quic_conn *qc, struct quic_arngs *arngs);
-struct quic_cstream *quic_cstream_new(struct quic_conn *qc);
 struct task *quic_conn_app_io_cb(struct task *t, void *context, unsigned int state);
 
 void quic_conn_closed_err_count_inc(struct quic_conn *qc, struct quic_frame *frm);
 int qc_h3_request_reject(struct quic_conn *qc, uint64_t id);
-struct quic_conn *qc_new_conn(void *target,
+struct quic_conn *qc_new_conn(enum obj_type *target,
                               const struct quic_rx_packet *initial_pkt,
                               const struct quic_cid *token_odcid,
                               struct connection *connection,
@@ -156,7 +157,8 @@ static inline struct ncbmbuf *quic_get_ncbuf(struct ncbmbuf *ncbuf)
 		return NULL;
 
 	*ncbuf = ncbmb_make(buf.area, buf.size, 0);
-	ncbmb_init(ncbuf, 0);
+	STRESS_RUN5(ncbmb_init(ncbuf, ncbmb_size(ncbuf) - 256),
+	            ncbmb_init(ncbuf, 0));
 
 	return ncbuf;
 }

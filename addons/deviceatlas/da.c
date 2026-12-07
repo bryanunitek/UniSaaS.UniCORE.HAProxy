@@ -6,6 +6,7 @@
 #include <haproxy/api.h>
 #include <haproxy/arg.h>
 #include <haproxy/cfgparse.h>
+#include <haproxy/clock.h>
 #include <haproxy/errors.h>
 #include <haproxy/global.h>
 #include <haproxy/http.h>
@@ -176,6 +177,12 @@ static int init_deviceatlas(void)
 		size_t atlasimglen;
 		da_status_t status;
 
+		if ((global.tune.options & GTUNE_NO_TG_FD_SHARING) &&
+		    global.nbtgroups > 1) {
+			ha_alert("deviceatlas is incompatible with tune.fd.tables per-thread-group\n");
+			err_code |= ERR_ALERT | ERR_FATAL;
+			goto out;
+		}
 		jsonp = fopen(global_deviceatlas.jsonpath, "r");
 		if (unlikely(jsonp == 0)) {
 			ha_alert("deviceatlas : '%s' json file has invalid path or is not readable.\n",
@@ -279,22 +286,24 @@ static void da_haproxy_checkinst(void)
             char *base;
             base = (char *)global_deviceatlas.atlasmap;
 
-            if (base[0] != 0) {
+            if (base[0] != 0 && base[0] != '0') {
             FILE *jsonp;
-            void *cnew;
+            void *cnew = NULL, *cold;
             da_status_t status;
             size_t atlassz;
             char atlasp[ATLASTOKSZ] = {0};
             da_atlas_t inst;
             da_property_decl_t extraprops[1] = {{NULL, 0}};
 #ifdef USE_THREAD
-            HA_SPIN_LOCK(OTHER_LOCK, &dadwsch_lock);
-            if (base[0] == 0) {
+            if (HA_SPIN_TRYLOCK(OTHER_LOCK, &dadwsch_lock) != 0)
+                return;
+            if (base[0] == 0 || base[0] == '0') {
                 HA_SPIN_UNLOCK(OTHER_LOCK, &dadwsch_lock);
                 return;
             }
 #endif
             strlcpy2(atlasp, base + sizeof(char), sizeof(atlasp));
+            base[0] = 0;
             jsonp = fopen(atlasp, "r");
             if (jsonp == 0) {
                 ha_alert("deviceatlas : '%s' json file has invalid path or is not readable.\n",
@@ -310,23 +319,30 @@ static void da_haproxy_checkinst(void)
             fclose(jsonp);
             if (status == DA_OK) {
                 if (da_atlas_open(&inst, extraprops, cnew, atlassz) == DA_OK) {
+                    size_t hi, maxhdrlen = 16;
+
                     inst.config.cache_size = global_deviceatlas.cachesize;
+                    for (hi = 0; hi < inst.header_evidence_count; hi++) {
+                        size_t nl = strlen(inst.header_priorities[hi].name);
+                        if (nl > maxhdrlen)
+                            maxhdrlen = nl;
+                    }
+#ifdef USE_THREAD
+                    HA_SPIN_UNLOCK(OTHER_LOCK, &dadwsch_lock);
+#endif
+                    thread_isolate();
                     da_atlas_close(&global_deviceatlas.atlas);
-                    free(global_deviceatlas.atlasimgptr);
+                    cold = global_deviceatlas.atlasimgptr;
                     global_deviceatlas.atlasimgptr = cnew;
                     global_deviceatlas.atlas = inst;
-                    {
-                        size_t hi;
-                        global_deviceatlas.maxhdrlen = 16;
-                        for (hi = 0; hi < inst.header_evidence_count; hi++) {
-                            size_t nl = strlen(inst.header_priorities[hi].name);
-                            if (nl > global_deviceatlas.maxhdrlen)
-                                global_deviceatlas.maxhdrlen = nl;
-                        }
-                    }
-                    base[0] = 0;
+                    global_deviceatlas.useragentid = da_atlas_header_evidence_id(&global_deviceatlas.atlas,
+                        "user-agent");
+                    global_deviceatlas.maxhdrlen = maxhdrlen;
+                    thread_release();
+                    free(cold);
                     ha_notice("deviceatlas : new instance, data file date `%s`.\n",
                         da_getdatacreationiso8601(&global_deviceatlas.atlas));
+                    return;
                 } else {
                     ha_alert("deviceatlas : instance update failed.\n");
                     free(cnew);
@@ -364,7 +380,7 @@ static int da_haproxy(const struct arg *args, struct sample *smp, da_deviceinfo_
 			chunk_appendf(tmp, "%c", global_deviceatlas.separator);
 			continue;
 		}
-		if (unlikely(da_atlas_getproptype(&global_deviceatlas.atlas, prop, &proptype) != DA_OK)) {
+		if (unlikely(da_getproptype(devinfo, prop, &proptype) != DA_OK)) {
 			chunk_appendf(tmp, "%c", global_deviceatlas.separator);
 			continue;
 		}

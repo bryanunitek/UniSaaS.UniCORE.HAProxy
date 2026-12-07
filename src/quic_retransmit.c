@@ -21,6 +21,7 @@ int qc_stream_frm_is_acked(struct quic_conn *qc, struct quic_frame *f)
 {
 	const struct qf_stream *frm = &f->stream;
 	const struct qc_stream_desc *s = frm->stream;
+	const uint64_t frm_end = frm->offset + frm->len;
 	const int frm_fin = f->type & QUIC_STREAM_FRAME_TYPE_FIN_BIT;
 
 	if (!eb64_lookup(&qc->streams_by_id, frm->id)) {
@@ -29,17 +30,17 @@ int qc_stream_frm_is_acked(struct quic_conn *qc, struct quic_frame *f)
 	}
 
 	/* Frame cannot advertise FIN for a smaller data range. */
-	BUG_ON(frm_fin && frm->offset + frm->len < s->ack_offset);
+	BUG_ON(frm_fin && frm_end < s->ack_offset);
 
-	if (frm->offset + frm->len < s->ack_offset ||
-	    (frm->offset + frm->len == s->ack_offset &&
+	if (frm_end < s->ack_offset ||
+	    (frm_end == s->ack_offset &&
 	     (!frm_fin || !(s->flags & QC_SD_FL_WAIT_FOR_FIN)))) {
 		TRACE_DEVEL("STREAM frame already acked : fully acked range", QUIC_EV_CONN_PRSAFRM, qc, f);
 		return 1;
 	}
 
 	if (frm->offset < s->ack_offset &&
-	    frm->offset + frm->len > s->ack_offset) {
+	    frm_end > s->ack_offset) {
 		/* Data range partially acked, remove it from STREAM frame. */
 		const uint64_t diff = s->ack_offset - frm->offset;
 		TRACE_DEVEL("updated partially acked frame", QUIC_EV_CONN_PRSAFRM, qc, f);
@@ -105,6 +106,9 @@ static void qc_dup_pkt_frms(struct quic_conn *qc,
 			TRACE_DEVEL("duplicated from lost packet", QUIC_EV_CONN_PRSAFRM, qc);
 		}
 
+		/* Append to <tmp> so that the duplicated frames are prepended
+		 * to <out_frm_list> below, ahead of the frames already pending.
+		 */
 		LIST_APPEND(&tmp, &dup_frm->list);
 	}
 
@@ -113,8 +117,8 @@ static void qc_dup_pkt_frms(struct quic_conn *qc,
 	TRACE_LEAVE(QUIC_EV_CONN_PRSAFRM, qc);
 }
 
-/* Boolean function which returns 1 if <pkt> TX packet is only made of
- * already acknowledged frames.
+/* Boolean function which returns 1 if <pkt> TX packet has no retransmittable
+ * frame, that is if it is empty or only made of already acknowledged frames.
  */
 static inline int qc_pkt_with_only_acked_frms(struct quic_tx_packet *pkt)
 {
@@ -127,12 +131,14 @@ static inline int qc_pkt_with_only_acked_frms(struct quic_tx_packet *pkt)
 	return 1;
 }
 
-/* Prepare a fast retransmission from <qel> encryption level */
+/* Prepare a fast retransmission for the packets of <pktns> packet number space.
+ * The frames to be retransmitted are duplicated into <frms1>, then into <frms2>
+ * if not NULL, so that they may be sent in two distinct datagrams.
+ */
 void qc_prep_fast_retrans(struct quic_conn *qc,
                           struct quic_pktns *pktns,
                           struct list *frms1, struct list *frms2)
 {
-	struct eb_root *pkts = &pktns->tx.pkts;
 	struct list *frms = frms1;
 	struct eb64_node *node;
 	struct quic_tx_packet *pkt;
@@ -141,20 +147,26 @@ void qc_prep_fast_retrans(struct quic_conn *qc,
 
 	BUG_ON(frms1 == frms2);
 
+	/* <pkt> is deliberately not reset at the <start> label: if no other
+	 * packet may be retransmitted, the frames of <pkt> are duplicated
+	 * again into <frms2> so that a second probe datagram is sent.
+	 */
 	pkt = NULL;
-	node = eb64_first(pkts);
+	node = eb64_first(&pktns->tx.pkts);
  start:
 	while (node) {
 		struct quic_tx_packet *p;
 
 		p = eb64_entry(node, struct quic_tx_packet, pn_node);
 		node = eb64_next(node);
-		/* Skip the empty and coalesced packets */
+		/* Skip the empty packets and those made only of already
+		 * acknowledged frames. Coalesced packets are kept here.
+		 */
 		TRACE_PRINTF(TRACE_LEVEL_PROTO, QUIC_EV_CONN_SPPKTS, qc, 0, 0, 0,
 		             "--> pn=%llu (%d %d %d)", (ull)p->pn_node.key,
 		             LIST_ISEMPTY(&p->frms), !!(p->flags & QUIC_FL_TX_PACKET_COALESCED),
 		             qc_pkt_with_only_acked_frms(p));
-		if (!LIST_ISEMPTY(&p->frms) && !qc_pkt_with_only_acked_frms(p)) {
+		if (!qc_pkt_with_only_acked_frms(p)) {
 			pkt = p;
 			break;
 		}
@@ -167,7 +179,7 @@ void qc_prep_fast_retrans(struct quic_conn *qc,
 	 * packet size is the packet number. And the maximum increase is 4 bytes.
 	 */
 	if (!quic_peer_validated_addr(qc) && !qc_is_back(qc) &&
-	    pkt->len + 4 > quic_may_send_bytes(qc)) {
+	    pkt->len + QUIC_PACKET_PN_MAXLEN > quic_may_send_bytes(qc)) {
 		qc->flags |= QUIC_FL_CONN_ANTI_AMPLIFICATION_REACHED;
 		TRACE_PROTO("anti-amplification limit would be reached", QUIC_EV_CONN_SPPKTS, qc, pkt);
 		goto leave;
@@ -196,17 +208,14 @@ void qc_prep_hdshk_fast_retrans(struct quic_conn *qc,
 
 	struct quic_enc_level *iqel = qc->iel;
 	struct quic_enc_level *hqel = qc->hel;
-	struct quic_enc_level *qel = iqel;
-	struct eb_root *pkts;
 	struct eb64_node *node;
 	struct quic_tx_packet *pkt;
 	struct list *tmp = &itmp;
 
 	TRACE_ENTER(QUIC_EV_CONN_SPPKTS, qc);
- start:
+
 	pkt = NULL;
-	pkts = &qel->pktns->tx.pkts;
-	node = eb64_first(pkts);
+	node = eb64_first(&iqel->pktns->tx.pkts);
 	/* Skip the empty packet (they have already been retransmitted) */
 	while (node) {
 		struct quic_tx_packet *p;
@@ -215,7 +224,7 @@ void qc_prep_hdshk_fast_retrans(struct quic_conn *qc,
 		TRACE_PRINTF(TRACE_LEVEL_PROTO, QUIC_EV_CONN_SPPKTS, qc, 0, 0, 0,
 		             "--> pn=%llu (%d %d)", (ull)p->pn_node.key,
 		             LIST_ISEMPTY(&p->frms), !!(p->flags & QUIC_FL_TX_PACKET_COALESCED));
-		if (!LIST_ISEMPTY(&p->frms) && !(p->flags & QUIC_FL_TX_PACKET_COALESCED) &&
+		if (!(p->flags & QUIC_FL_TX_PACKET_COALESCED) &&
 		    !qc_pkt_with_only_acked_frms(p)) {
 			pkt = p;
 			break;
@@ -231,37 +240,38 @@ void qc_prep_hdshk_fast_retrans(struct quic_conn *qc,
 	 * packet size is the packet number. And the maximum increase is 4 bytes.
 	 */
 	if (!quic_peer_validated_addr(qc) && !qc_is_back(qc)) {
-		size_t dglen = pkt->len + 4;
+		size_t dglen = pkt->len + QUIC_PACKET_PN_MAXLEN;
 		size_t may_send;
 
 		may_send = quic_may_send_bytes(qc);
-		dglen += pkt->next ? pkt->next->len + 4 : 0;
+		dglen += pkt->next ? pkt->next->len + QUIC_PACKET_PN_MAXLEN : 0;
 		if (dglen > may_send) {
 			qc->flags |= QUIC_FL_CONN_ANTI_AMPLIFICATION_REACHED;
 			TRACE_PROTO("anti-amplification limit would be reached", QUIC_EV_CONN_SPPKTS, qc, pkt);
 			if (pkt->next)
 				TRACE_PROTO("anti-amplification limit would be reached", QUIC_EV_CONN_SPPKTS, qc, pkt->next);
-			if (qel == iqel && may_send >= QUIC_INITIAL_PACKET_MINLEN)
-				TRACE_PROTO("will probe Initial packet number space", QUIC_EV_CONN_SPPKTS, qc);
-			else
+			/* The Initial packet number space may still be probed
+			 * with a PING frame if a full-size datagram fits in what
+			 * the anti-amplification limit allows to send.
+			 */
+			if (may_send < QUIC_INITIAL_PACKET_MINLEN)
 				goto end;
+			TRACE_PROTO("will probe Initial packet number space", QUIC_EV_CONN_SPPKTS, qc);
 		}
 	}
 
-	qel->pktns->tx.pto_probe += 1;
+	iqel->pktns->tx.pto_probe++;
 
 	/* No risk to loop here, #packets per datagram is bounded */
  requeue:
 	TRACE_PROTO("duplicating packet", QUIC_EV_CONN_PRSAFRM, qc, NULL, &pkt->pn_node.key);
 	qc_dup_pkt_frms(qc, &pkt->frms, tmp);
-	if (qel == iqel) {
-		if (pkt->next && pkt->next->type == QUIC_PACKET_TYPE_HANDSHAKE) {
-			pkt = pkt->next;
-			tmp = &htmp;
-			hqel->pktns->tx.pto_probe += 1;
-			TRACE_DEVEL("looping for next packet", QUIC_EV_CONN_SPPKTS, qc);
-			goto requeue;
-		}
+	if (pkt->next && pkt->next->type == QUIC_PACKET_TYPE_HANDSHAKE) {
+		pkt = pkt->next;
+		tmp = &htmp;
+		hqel->pktns->tx.pto_probe++;
+		TRACE_DEVEL("looping for next packet", QUIC_EV_CONN_SPPKTS, qc);
+		goto requeue;
 	}
 
  end:

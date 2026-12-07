@@ -36,7 +36,6 @@
 #include <haproxy/sample.h>
 #include <haproxy/sc_strm.h>
 #include <haproxy/stconn.h>
-#include <haproxy/tools.h>
 #include <haproxy/uri_auth-t.h>
 #include <haproxy/uri_normalizer.h>
 #include <haproxy/version.h>
@@ -437,14 +436,14 @@ static enum act_parse_ret parse_http_normalize_uri(const char **args, int *orig_
 	else if (strcmp(args[cur_arg], "path-strip-dotdot") == 0) {
 		cur_arg++;
 
+		rule->action = ACT_NORMALIZE_URI_PATH_STRIP_DOTDOT;
+
 		if (strcmp(args[cur_arg], "full") == 0) {
 			cur_arg++;
 			rule->action = ACT_NORMALIZE_URI_PATH_STRIP_DOTDOT_FULL;
 		}
-		else if (!*args[cur_arg]) {
-			rule->action = ACT_NORMALIZE_URI_PATH_STRIP_DOTDOT;
-		}
-		else if (strcmp(args[cur_arg], "if") != 0 && strcmp(args[cur_arg], "unless") != 0) {
+		else if (*args[cur_arg] &&
+		         strcmp(args[cur_arg], "if") != 0 && strcmp(args[cur_arg], "unless") != 0) {
 			memprintf(err, "unknown argument '%s' for 'path-strip-dotdot' normalizer", args[cur_arg]);
 			return ACT_RET_PRS_ERR;
 		}
@@ -457,14 +456,14 @@ static enum act_parse_ret parse_http_normalize_uri(const char **args, int *orig_
 	else if (strcmp(args[cur_arg], "percent-to-uppercase") == 0) {
 		cur_arg++;
 
+		rule->action = ACT_NORMALIZE_URI_PERCENT_TO_UPPERCASE;
+
 		if (strcmp(args[cur_arg], "strict") == 0) {
 			cur_arg++;
 			rule->action = ACT_NORMALIZE_URI_PERCENT_TO_UPPERCASE_STRICT;
 		}
-		else if (!*args[cur_arg]) {
-			rule->action = ACT_NORMALIZE_URI_PERCENT_TO_UPPERCASE;
-		}
-		else if (strcmp(args[cur_arg], "if") != 0 && strcmp(args[cur_arg], "unless") != 0) {
+		else if (*args[cur_arg] &&
+		         strcmp(args[cur_arg], "if") != 0 && strcmp(args[cur_arg], "unless") != 0) {
 			memprintf(err, "unknown argument '%s' for 'percent-to-uppercase' normalizer", args[cur_arg]);
 			return ACT_RET_PRS_ERR;
 		}
@@ -472,14 +471,14 @@ static enum act_parse_ret parse_http_normalize_uri(const char **args, int *orig_
 	else if (strcmp(args[cur_arg], "percent-decode-unreserved") == 0) {
 		cur_arg++;
 
+		rule->action = ACT_NORMALIZE_URI_PERCENT_DECODE_UNRESERVED;
+
 		if (strcmp(args[cur_arg], "strict") == 0) {
 			cur_arg++;
 			rule->action = ACT_NORMALIZE_URI_PERCENT_DECODE_UNRESERVED_STRICT;
 		}
-		else if (!*args[cur_arg]) {
-			rule->action = ACT_NORMALIZE_URI_PERCENT_DECODE_UNRESERVED;
-		}
-		else if (strcmp(args[cur_arg], "if") != 0 && strcmp(args[cur_arg], "unless") != 0) {
+		else if (*args[cur_arg] &&
+		         strcmp(args[cur_arg], "if") != 0 && strcmp(args[cur_arg], "unless") != 0) {
 			memprintf(err, "unknown argument '%s' for 'percent-decode-unreserved' normalizer", args[cur_arg]);
 			return ACT_RET_PRS_ERR;
 		}
@@ -635,6 +634,7 @@ static enum act_parse_ret parse_replace_uri(const char **args, int *orig_arg, st
 		cap |= SMP_VAL_BE_HRQ_HDR;
 	if (!parse_logformat_string(args[cur_arg + 1], px, &rule->arg.http.fmt, LOG_OPT_HTTP, cap, err)) {
 		regex_free(rule->arg.http.re);
+		rule->arg.http.re = NULL; /* release_http_action() would free it again */
 		return ACT_RET_PRS_ERR;
 	}
 
@@ -792,6 +792,14 @@ static enum act_return http_action_req_capture(struct act_rule *rule, struct pro
 	struct cap_hdr *h = rule->arg.cap.hdr;
 	char **cap = s->req_cap;
 	int len;
+
+	/* The capture slot was declared in the proxy holding the rule, but the
+	 * slots of the stream are those of its frontend. When the rule is
+	 * evaluated from a listen section used as a backend, the slot does not
+	 * exist, so the rule is ignored.
+	 */
+	if (px != strm_fe(s))
+		return ACT_RET_CONT;
 
 	key = sample_fetch_as_type(s->be, sess, s, SMP_OPT_DIR_REQ|SMP_OPT_FINAL, rule->arg.cap.expr, SMP_T_STR);
 	if (!key)
@@ -993,7 +1001,7 @@ static enum act_parse_ret parse_http_req_capture(const char **args, int *orig_ar
 		}
 
 		id = strtol(args[cur_arg], &error, 10);
-		if (*error != '\0') {
+		if (*error != '\0' || id < 0) {
 			memprintf(err, "cannot parse id '%s'", args[cur_arg]);
 			release_sample_expr(expr);
 			return ACT_RET_PRS_ERR;
@@ -1140,7 +1148,7 @@ static enum act_parse_ret parse_http_res_capture(const char **args, int *orig_ar
 	}
 
 	id = strtol(args[cur_arg], &error, 10);
-	if (*error != '\0') {
+	if (*error != '\0' || id < 0) {
 		memprintf(err, "cannot parse id '%s'", args[cur_arg]);
 		release_sample_expr(expr);
 		return ACT_RET_PRS_ERR;
@@ -1370,21 +1378,8 @@ static enum act_return http_action_early_hint(struct act_rule *rule, struct prox
 		goto error;
 	}
 
-	/* if there is no pending 103 response, start a new response. Otherwise,
-	 * continue to add link to a previously started response
-         */
-	if (s->txn.http->status != 103) {
-		struct htx_sl *sl;
-		unsigned int flags = (HTX_SL_F_IS_RESP|HTX_SL_F_VER_11|
-				      HTX_SL_F_XFER_LEN|HTX_SL_F_BODYLESS);
-
-		sl = htx_add_stline(htx, HTX_BLK_RES_SL, flags,
-				    ist("HTTP/1.1"), ist("103"), ist("Early Hints"));
-		if (!sl)
-			goto error;
-		sl->info.res.status = 103;
-		s->txn.http->status = 103;
-	}
+	if (!http_early_hint_start(s))
+		goto error;
 
 	/* Add the HTTP Early Hint HTTP 103 response header */
 	value->data = build_logline(s, b_tail(value), b_room(value), &rule->arg.http.fmt);
@@ -1396,14 +1391,16 @@ static enum act_return http_action_early_hint(struct act_rule *rule, struct prox
 	 */
 	next_rule = LIST_NEXT(&rule->list, typeof(rule), list);
 	if (&next_rule->list == s->current_rule_list || next_rule->action_ptr != http_action_early_hint || next_rule->cond) {
-		if (!htx_add_endof(htx, HTX_BLK_EOH))
+		if (!http_early_hint_end(s))
 			goto error;
-		if (!http_forward_proxy_resp(s, 0))
-			goto error;
-		s->txn.http->status = 0;
 	}
 
   leave:
+	/* the buffer was marked as full by htx_from_buf() above, it must be
+	 * updated back, especially on the HTTP/1.0 path where the HTX message
+	 * was left untouched and empty.
+	 */
+	htx_to_buf(htx, &res->buf);
 	free_trash_chunk(value);
 	return ret;
 
@@ -1412,7 +1409,7 @@ static enum act_return http_action_early_hint(struct act_rule *rule, struct prox
 	 * HTTP 103 response from the buffer */
 	channel_htx_truncate(res, htx);
 	ret = ACT_RET_ERR;
-	s->txn.http->status = 0;
+	s->txn.http->status = -1;
 	goto leave;
 }
 
@@ -1490,6 +1487,7 @@ static enum act_return http_action_set_headers_bin(struct act_rule *rule, struct
 	struct http_msg *msg = ((rule->from == ACT_F_HTTP_REQ) ? &s->txn.http->req : &s->txn.http->rsp);
 	struct htx *htx = htxbuf(&msg->chn->buf);
 	struct sample *hdrs_bin;
+        struct buffer *copy = NULL;
 	char *p, *end;
 	enum act_return ret = ACT_RET_CONT;
 	struct http_hdr_ctx ctx;
@@ -1500,8 +1498,19 @@ static enum act_return http_action_set_headers_bin(struct act_rule *rule, struct
 	if (!hdrs_bin)
 		return ACT_RET_CONT;
 
-	p = b_orig(&hdrs_bin->data.u.str);
-	end = b_tail(&hdrs_bin->data.u.str);
+	/* The sample may point into the very HTX message we're about to modify
+         * (e.g. req.body) or into a rotating trash chunk that http_add_header()
+         * reuses internally; either way a defrag/realloc would leave our p/end/
+         * n/v pointers dangling. Work on a private copy to stay safe.
+         */
+        copy = alloc_trash_chunk();
+        if (!copy || b_data(&hdrs_bin->data.u.str) > b_size(copy))
+                goto fail_rewrite;
+        memcpy(b_orig(copy), b_orig(&hdrs_bin->data.u.str), b_data(&hdrs_bin->data.u.str));
+	b_set_data(copy, b_data(&hdrs_bin->data.u.str));
+
+	p = b_orig(copy);
+	end = b_tail(copy);
 	while (p < end) {
 		if (decode_varint(&p, end, &sz) == -1)
 			goto fail_rewrite;
@@ -1546,6 +1555,7 @@ static enum act_return http_action_set_headers_bin(struct act_rule *rule, struct
 	ret = ACT_RET_ERR;
 
   leave:
+	free_trash_chunk(copy);
 	return ret;
 
   fail_rewrite:
@@ -1806,6 +1816,7 @@ static enum act_parse_ret parse_http_replace_header(const char **args, int *orig
 	if (!parse_logformat_string(args[cur_arg], px, &rule->arg.http.fmt, LOG_OPT_HTTP, cap, err)) {
 		istfree(&rule->arg.http.str);
 		regex_free(rule->arg.http.re);
+		rule->arg.http.re = NULL; /* release_http_action() would free it again */
 		return ACT_RET_PRS_ERR;
 	}
 
@@ -1923,6 +1934,7 @@ static enum act_return http_action_del_headers_bin(struct act_rule *rule, struct
 	struct http_msg *msg = ((rule->from == ACT_F_HTTP_REQ) ? &s->txn.http->req : &s->txn.http->rsp);
 	struct htx *htx = htxbuf(&msg->chn->buf);
 	struct sample *hdrs_bin;
+	struct buffer *copy = NULL;
 	char *p, *end;
 	enum act_return ret = ACT_RET_CONT;
 	struct ist n;
@@ -1932,8 +1944,19 @@ static enum act_return http_action_del_headers_bin(struct act_rule *rule, struct
 	if (!hdrs_bin)
 		return ACT_RET_CONT;
 
-	p = b_orig(&hdrs_bin->data.u.str);
-	end = b_tail(&hdrs_bin->data.u.str);
+	/* The sample may point into the very HTX message we're about to modify
+	 * (e.g. a header value), and http_remove_header() moves its payload
+	 * around, which would leave our p/end/n pointers dangling. Work on a
+	 * private copy to stay safe.
+	 */
+	copy = alloc_trash_chunk();
+	if (!copy || b_data(&hdrs_bin->data.u.str) > b_size(copy))
+		goto fail_rewrite;
+	memcpy(b_orig(copy), b_orig(&hdrs_bin->data.u.str), b_data(&hdrs_bin->data.u.str));
+	b_set_data(copy, b_data(&hdrs_bin->data.u.str));
+
+	p = b_orig(copy);
+	end = b_tail(copy);
 	while (p < end) {
 		if (decode_varint(&p, end, &sz) == -1)
 			goto fail_rewrite;
@@ -1976,6 +1999,7 @@ static enum act_return http_action_del_headers_bin(struct act_rule *rule, struct
 	ret = ACT_RET_ERR;
 
   leave:
+	free_trash_chunk(copy);
 	return ret;
 
   fail_rewrite:
@@ -2357,9 +2381,11 @@ static enum act_parse_ret parse_http_set_map(const char **args, int *orig_arg, s
 			cap |= SMP_VAL_BE_HRS_HDR;
 	}
 
-	/* key pattern */
+	/* key pattern. Note that <arg.map.ref> must be reset once released,
+	 * otherwise release_http_map() would free it a second time.
+	 */
 	if (!parse_logformat_string(args[cur_arg], px, &rule->arg.map.key, LOG_OPT_NONE, cap, err)) {
-		free(rule->arg.map.ref);
+		ha_free(&rule->arg.map.ref);
 		return ACT_RET_PRS_ERR;
 	}
 
@@ -2367,7 +2393,7 @@ static enum act_parse_ret parse_http_set_map(const char **args, int *orig_arg, s
 		/* value pattern for set-map only */
 		cur_arg++;
 		if (!parse_logformat_string(args[cur_arg], px, &rule->arg.map.value, LOG_OPT_NONE, cap, err)) {
-			free(rule->arg.map.ref);
+			ha_free(&rule->arg.map.ref);
 			return ACT_RET_PRS_ERR;
 		}
 	}
@@ -2681,7 +2707,8 @@ static enum act_parse_ret parse_http_return(const char **args, int *orig_arg, st
  * Otherwise ACT_RET_YIELD is returned to wait for more data. ACT_RET_INV is
  * returned if a parsing error is raised by lower level and ACT_RET_ERR if an
  * internal error occurred. Finally ACT_RET_ABRT is returned when a timeout
- * occurred.
+ * occurred, unless the 'no-fail' option is set, in which case ACT_RET_CONT is
+ * returned to continue the analysis.
  */
 static enum act_return http_action_wait_for_body(struct act_rule *rule, struct proxy *px,
 						 struct session *sess, struct stream *s, int flags)
@@ -2690,8 +2717,9 @@ static enum act_return http_action_wait_for_body(struct act_rule *rule, struct p
 	unsigned int time = (uintptr_t)rule->arg.act.p[0];
 	unsigned int bytes = (uintptr_t)rule->arg.act.p[1];
 	unsigned int large_buffer = (uintptr_t)rule->arg.act.p[2];
+	unsigned int no_fail = (uintptr_t)rule->arg.act.p[3];
 
-	switch (http_wait_for_msg_body(s, chn, time, bytes, large_buffer)) {
+	switch (http_wait_for_msg_body(s, chn, time, bytes, large_buffer, no_fail)) {
 	case HTTP_RULE_RES_CONT:
 		return ACT_RET_CONT;
 	case HTTP_RULE_RES_YIELD:
@@ -2729,18 +2757,19 @@ static enum act_parse_ret parse_http_wait_for_body(const char **args, int *orig_
 						   struct act_rule *rule, char **err)
 {
 	int cur_arg;
-	unsigned int time, bytes, large_buffer;
+	unsigned int time, bytes, large_buffer, no_fail;
 	const char *res;
 
 	cur_arg = *orig_arg;
 	if (!*args[cur_arg]) {
-		memprintf(err, "expects time <time> [ at-least <bytes> ]");
+		memprintf(err, "expects time <time> [ at-least <bytes> ] [use-large-buffer] [no-fail]");
 		return ACT_RET_PRS_ERR;
 	}
 
 	time = UINT_MAX; /* To be sure it is set */
 	bytes = 0; /* Default value, wait all the body */
 	large_buffer = 0; /* Don't use large buffers by default */
+	no_fail = 0; /* Report an error on timeout by default */
 	while (*(args[cur_arg])) {
 		if (strcmp(args[cur_arg], "time") == 0) {
 			if (!*args[cur_arg + 1]) {
@@ -2776,19 +2805,22 @@ static enum act_parse_ret parse_http_wait_for_body(const char **args, int *orig_
 		}
 		else if (strcmp(args[cur_arg], "use-large-buffer") == 0)
 			large_buffer = 1;
+		else if (strcmp(args[cur_arg], "no-fail") == 0)
+			no_fail = 1;
 		else
 			break;
 		cur_arg++;
 	}
 
 	if (time == UINT_MAX) {
-		memprintf(err, "expects time <time> [ at-least <bytes> ]");
+		memprintf(err, "expects time <time> [ at-least <bytes> ] [use-large-buffer] [no-fail]");
 		return ACT_RET_PRS_ERR;
 	}
 
 	rule->arg.act.p[0] = (void *)(uintptr_t)time;
 	rule->arg.act.p[1] = (void *)(uintptr_t)bytes;
 	rule->arg.act.p[2] = (void *)(uintptr_t)large_buffer;
+	rule->arg.act.p[3] = (void *)(uintptr_t)no_fail;
 
 	*orig_arg = cur_arg;
 
@@ -2842,20 +2874,20 @@ static struct action_kw_list http_req_actions = {
 		{ "add-header",       parse_http_set_header,           0 },
 		{ "add-headers-bin",  parse_http_set_headers_bin,      0 },
 		{ "allow",            parse_http_allow,                0 },
-		{ "auth",             parse_http_auth,                 0 },
+		{ "auth",             parse_http_auth,                 KWF_ACCESS_CTRL },
 		{ "capture",          parse_http_req_capture,          0 },
 		{ "del-acl",          parse_http_set_map,              KWF_MATCH_PREFIX },
 		{ "del-header",       parse_http_del_header,           0 },
 		{ "del-headers-bin",  parse_http_del_headers_bin,      0 },
 		{ "del-map",          parse_http_set_map,              KWF_MATCH_PREFIX },
-		{ "deny",             parse_http_deny,                 0 },
+		{ "deny",             parse_http_deny,                 KWF_ACCESS_CTRL },
 		{ "disable-l7-retry", parse_http_req_disable_l7_retry, 0 },
 		{ "do-log",           parse_http_req_do_log,           0 },
 		{ "early-hint",       parse_http_set_header,           0 },
 		{ "normalize-uri",    parse_http_normalize_uri,        KWF_EXPERIMENTAL },
 		{ "pause",            parse_http_pause,                0 },
 		{ "redirect",         parse_http_redirect,             0 },
-		{ "reject",           parse_http_action_reject,        0 },
+		{ "reject",           parse_http_action_reject,        KWF_ACCESS_CTRL },
 		{ "replace-header",   parse_http_replace_header,       0 },
 		{ "replace-path",     parse_replace_uri,               0 },
 		{ "replace-pathq",    parse_replace_uri,               0 },
@@ -2871,7 +2903,7 @@ static struct action_kw_list http_req_actions = {
 		{ "set-query",        parse_set_req_line,              0 },
 		{ "set-uri",          parse_set_req_line,              0 },
 		{ "strict-mode",      parse_http_strict_mode,          0 },
-		{ "tarpit",           parse_http_deny,                 0 },
+		{ "tarpit",           parse_http_deny,                 KWF_ACCESS_CTRL },
 		{ "track-sc",         parse_http_track_sc,             KWF_MATCH_PREFIX },
 		{ "set-timeout",      parse_http_set_timeout,          0 },
 		{ "wait-for-body",    parse_http_wait_for_body,        0 },

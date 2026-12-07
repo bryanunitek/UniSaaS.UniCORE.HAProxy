@@ -32,7 +32,6 @@
 
 struct buffer *qc_txb_alloc(struct quic_conn *qc);
 void qc_txb_release(struct quic_conn *qc);
-int qc_purge_txbuf(struct quic_conn *qc, struct buffer *buf);
 struct buffer *qc_get_txb(struct quic_conn *qc);
 
 enum quic_tx_err qc_send_mux(struct quic_conn *qc, struct list *frms,
@@ -45,13 +44,14 @@ int qc_send(struct quic_conn *qc, int old_data, struct list *send_list,
             int max_dgrams);
 
 int qc_dgrams_retransmit(struct quic_conn *qc);
-void qc_prep_hdshk_fast_retrans(struct quic_conn *qc,
-                                struct list *ifrms, struct list *hfrms);
-int send_retry(int fd, struct sockaddr_storage *addr,
+int send_retry(struct listener *l, struct sockaddr_storage *src,
+               struct sockaddr_storage *dst,
                struct quic_rx_packet *pkt, const struct quic_version *qv);
-int send_stateless_reset(struct listener *l, struct sockaddr_storage *dstaddr,
+int send_stateless_reset(struct listener *l, struct sockaddr_storage *srcaddr,
+                         struct sockaddr_storage *dstaddr,
                          struct quic_rx_packet *rxpkt);
-int send_version_negotiation(int fd, struct sockaddr_storage *addr,
+int send_version_negotiation(struct listener *l, struct sockaddr_storage *src,
+                             struct sockaddr_storage *dst,
                              struct quic_rx_packet *pkt);
 
 /* The TX packets sent in the same datagram are linked to each others in

@@ -1,5 +1,6 @@
 #include <haproxy/stats-html.h>
 
+#include <stdio.h>
 #include <string.h>
 
 #include <import/ist.h>
@@ -19,13 +20,13 @@
 #include <haproxy/pipe.h>
 #include <haproxy/proxy.h>
 #include <haproxy/stats.h>
+#include <haproxy/stats-proxy.h>
 #include <haproxy/stconn.h>
 #include <haproxy/server.h>
 #include <haproxy/task.h>
 #include <haproxy/thread.h>
 #include <haproxy/time.h>
 #include <haproxy/tinfo.h>
-#include <haproxy/tools.h>
 #include <haproxy/uri_auth-t.h>
 #include <haproxy/version.h>
 
@@ -231,6 +232,8 @@ void stats_dump_html_info(struct stconn *sc)
 	const char *scope_ptr = stats_scope_ptr(appctx);
 	struct uri_auth *uri;
 	unsigned long long bps;
+	/* large enough for two forced GUID_MAX_LEN identifiers and the tags */
+	char proc_ids[384] = "";
 	int thr;
 
 	BUG_ON(!ctx->http_px);
@@ -249,6 +252,21 @@ void stats_dump_html_info(struct stconn *sc)
 	 */
 	bps = bps * 8 * 1538 / 1448;
 
+	/* The process' unique identifiers are reported along with the node
+	 * name, as they're complementary. The master comes first so that the
+	 * creation chain reads naturally, and it is absent when not running in
+	 * master-worker mode. These identifiers are only made of characters
+	 * which are valid in a GUID so they never need to be escaped.
+	 */
+	if ((ctx->flags & STAT_F_SHNODE) && global.worker_id) {
+		snprintf(proc_ids, sizeof(proc_ids),
+		         "%s%s%s<b>worker-id = </b> %s<br>\n",
+		         global.master_id ? "<b>master-id = </b> " : "",
+		         global.master_id ? global.master_id : "",
+		         global.master_id ? "; " : "",
+		         global.worker_id);
+	}
+
 	/* WARNING! this has to fit the first packet too.
 	 * We are around 3.5 kB, add adding entries will
 	 * become tricky if we want to support 4kB buffers !
@@ -261,6 +279,7 @@ void stats_dump_html_info(struct stconn *sc)
 	              "<h3>&gt; General process information</h3>\n"
 	              "<table border=0><tr><td align=\"left\" nowrap width=\"1%%\">\n"
 	              "<p><b>pid = </b> %d (process #%d, nbproc = %d, nbthread = %d)<br>\n"
+	              "%s"
 	              "<b>uptime = </b> %dd %dh%02dm%02ds; warnings = %u<br>\n"
 	              "<b>system limits:</b> memmax = %s%s; ulimit-n = %d<br>\n"
 	              "<b>maxsock = </b> %d; <b>maxconn = </b> %d; <b>reached = </b> %llu; <b>maxpipes = </b> %d<br>\n"
@@ -295,6 +314,7 @@ void stats_dump_html_info(struct stconn *sc)
 	              (ctx->flags & STAT_F_SHDESC) ? ": " : "",
 		      (ctx->flags & STAT_F_SHDESC) ? (uri->desc ? uri->desc : global.desc) : "",
 	              pid, 1, 1, global.nbthread,
+	              proc_ids,
 	              up / 86400, (up % 86400) / 3600,
 	              (up % 3600) / 60, (up % 60),
 	              HA_ATOMIC_LOAD(&tot_warnings),
@@ -610,6 +630,7 @@ int stats_dump_fields_html(struct buffer *out,
 			              "<tr><th>Intercepted requests:</th><td>%s</td></tr>"
 			              "<tr><th>Cache lookups:</th><td>%s</td></tr>"
 			              "<tr><th>Cache hits:</th><td>%s</td><td>(%d%%)</td></tr>"
+			              "<tr><th>Cache hint hits:</th><td>%s</td></tr>"
 			              "<tr><th>Failed hdr rewrites:</th><td>%s</td></tr>"
 			              "<tr><th>Internal errors:</th><td>%s</td></tr>"
 			              "",
@@ -618,6 +639,7 @@ int stats_dump_fields_html(struct buffer *out,
 			              U2H(stats[ST_I_PX_CACHE_HITS].u.u64),
 			              stats[ST_I_PX_CACHE_LOOKUPS].u.u64 ?
 			              (int)(100 * stats[ST_I_PX_CACHE_HITS].u.u64 / stats[ST_I_PX_CACHE_LOOKUPS].u.u64) : 0,
+			              U2H(stats[ST_I_PX_CACHE_HINT_HITS].u.u64),
 			              U2H(stats[ST_I_PX_WREW].u.u64),
 			              U2H(stats[ST_I_PX_EINT].u.u64));
 		}
@@ -1215,6 +1237,7 @@ int stats_dump_fields_html(struct buffer *out,
 			              "<tr><th>- other responses:</th><td>%s</td></tr>"
 			              "<tr><th>Cache lookups:</th><td>%s</td></tr>"
 			              "<tr><th>Cache hits:</th><td>%s</td><td>(%d%%)</td></tr>"
+			              "<tr><th>Cache hint hits:</th><td>%s</td></tr>"
 			              "<tr><th>Failed hdr rewrites:</th><td>%s</td></tr>"
 			              "<tr><th>Internal errors:</th><td>%s</td></tr>"
 				      "",
@@ -1236,6 +1259,7 @@ int stats_dump_fields_html(struct buffer *out,
 			              U2H(stats[ST_I_PX_CACHE_HITS].u.u64),
 			              stats[ST_I_PX_CACHE_LOOKUPS].u.u64 ?
 			              (int)(100 * stats[ST_I_PX_CACHE_HITS].u.u64 / stats[ST_I_PX_CACHE_LOOKUPS].u.u64) : 0,
+			              U2H(stats[ST_I_PX_CACHE_HINT_HITS].u.u64),
 			              U2H(stats[ST_I_PX_WREW].u.u64),
 			              U2H(stats[ST_I_PX_EINT].u.u64));
 		}
@@ -1369,7 +1393,7 @@ void stats_dump_html_px_hdr(struct stconn *sc, struct proxy *px)
 	struct stats_module *mod;
 	int stats_module_len = 0;
 
-	if (px->cap & PR_CAP_BE && px->srv && (ctx->flags & STAT_F_ADMIN)) {
+	if (px->cap & PR_CAP_BE && !LIST_ISEMPTY(&px->servers) && (ctx->flags & STAT_F_ADMIN)) {
 		/* A form to enable/disable this proxy servers */
 
 		/* scope_txt = search pattern + search query, ctx->scope_len is always <= STAT_SCOPE_TXT_MAXLEN */
@@ -1419,7 +1443,7 @@ void stats_dump_html_px_hdr(struct stconn *sc, struct proxy *px)
 
 	if (ctx->flags & STAT_F_ADMIN) {
 		/* Column heading for Enable or Disable server */
-		if ((px->cap & PR_CAP_BE) && px->srv)
+		if ((px->cap & PR_CAP_BE) && !LIST_ISEMPTY(&px->servers))
 			chunk_appendf(chk,
 				      "<th rowspan=2 width=1><input type=\"checkbox\" "
 				      "onclick=\"for(c in document.getElementsByClassName('%s-checkbox')) "
@@ -1480,7 +1504,7 @@ void stats_dump_html_px_end(struct stconn *sc, struct proxy *px)
 
 	chunk_appendf(chk, "</table>");
 
-	if ((px->cap & PR_CAP_BE) && px->srv && (ctx->flags & STAT_F_ADMIN)) {
+	if ((px->cap & PR_CAP_BE) && !LIST_ISEMPTY(&px->servers) && (ctx->flags & STAT_F_ADMIN)) {
 		/* close the form used to enable/disable this proxy servers */
 		chunk_appendf(chk,
 			      "Choose the action to perform on the checked servers : "
@@ -1663,7 +1687,8 @@ static int stats_process_http_post(struct stconn *sc)
 	struct htx_blk *blk;
 
 	/*  we need more data */
-	if (!(htx->flags & HTX_FL_EOM)) {
+	blk = ASSUME_NONNULL(htx_get_tail_blk(htx));
+	if (!(blk->flags & HTX_BLK_FL_EOM)) {
 		/* check if we can receive more */
 		if (applet_fl_test(appctx, APPCTX_FL_INBLK_FULL)) {
 			ctx->st_code = STAT_STATUS_EXCD;
@@ -1734,7 +1759,29 @@ static int stats_process_http_post(struct stconn *sc)
 
 			/* Now we can check the key to see what to do */
 			if (!px && (strcmp(key, "b") == 0)) {
-				if ((px = proxy_be_by_name(value)) == NULL) {
+				/* we need to lookup the proxy because its name
+				 * may be a real name ("pub") or numeric ("#4").
+				 */
+				px = proxy_be_by_name(value);
+
+				/* now we have two possibilities:
+				 *   - if the are "stats scope" rules, a non-existing
+				 *     proxy or a forbidden one are the same, we return
+				 *     a deny because a non-existing name cannot match
+				 *     a scope rule and we don't want to disclose the
+				 *     existence of a given name.
+				 *   - without "stats scope" rules, we just return
+				 *     not found.
+				 */
+				if (ctx->http_px->uri_auth && ctx->http_px->uri_auth->scope) {
+					if (!px || !stats_proxy_in_scope(px, ctx->http_px->uri_auth, ctx->http_px)) {
+						/* "stats scope" rules do not permit to access this proxy name */
+						ctx->st_code = STAT_STATUS_DENY;
+						goto out;
+					}
+				}
+
+				if (!px) {
 					/* the backend name is unknown or ambiguous (duplicate names) */
 					ctx->st_code = STAT_STATUS_ERRP;
 					goto out;
@@ -2044,18 +2091,11 @@ static void http_stats_io_handler(struct appctx *appctx)
 	}
 
 	if (appctx->st0 == STAT_HTTP_DONE) {
-		/* no more data are expected. If the response buffer is empty,
-		 * be sure to add something (EOT block in this case) to have
-		 * something to send. It is important to be sure the EOM flags
-		 * will be handled by the endpoint.
-		 */
-		if (htx_is_empty(res_htx)) {
-			if (!htx_add_endof(res_htx, HTX_BLK_EOT)) {
-				applet_fl_set(appctx, APPCTX_FL_OUTBLK_FULL);
-				goto out;
-			}
+		/* no more data are expected */
+		if (!htx_set_eom(res_htx)) {
+			applet_fl_set(appctx, APPCTX_FL_OUTBLK_FULL);
+			goto out;
 		}
-		res_htx->flags |= HTX_FL_EOM;
 		applet_set_eoi(appctx);
 		se_fl_clr(appctx->sedesc, SE_FL_MAY_FASTFWD_PROD);
 		applet_fl_clr(appctx, APPCTX_FL_FASTFWD);

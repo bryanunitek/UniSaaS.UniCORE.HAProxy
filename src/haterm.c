@@ -83,23 +83,7 @@ size_t master_pipesize = 0;
 static size_t hstream_add_ff_data(struct hstream *hs, struct sedesc *sd, unsigned long long len);
 static size_t hstream_add_htx_data(struct hstream *hs, struct htx *htx, unsigned long long len);
 
-#define TRACE_SOURCE &trace_haterm
-struct trace_source trace_haterm;
-static void hterm_trace(enum trace_level level, uint64_t mask, const struct trace_source *src,
-                        const struct ist where, const struct ist func,
-                        const void *a1, const void *a2, const void *a3, const void *a4);
-
-static const struct  name_desc hterm_trace_logon_args[4] = {
-	/* arg1 */ { /* already used by the haterm stream */ },
-	/* arg2 */ {
-		.name="haterm",
-		.desc="haterm server",
-	},
-	/* arg3 */ { },
-	/* arg4 */ { }
-};
-
-static const struct trace_event hterm_trace_events[] = {
+static const struct trace_event hterm_trace_events[] __maybe_unused = {
 #define HS_EV_HSTRM_NEW      (1ULL << 0)
 	{ .mask = HS_EV_HSTRM_NEW,      .name = "hstrm_new",      .desc = "new haterm stream" },
 #define HS_EV_PROCESS_HSTRM  (1ULL << 1)
@@ -114,6 +98,24 @@ static const struct trace_event hterm_trace_events[] = {
 	{ .mask = HS_EV_HSTRM_RESP,     .name = "hstrm_resp",     .desc = "build a HTTP response" },
 #define HS_EV_HSTRM_ADD_DATA (1ULL << 6)
 	{ .mask = HS_EV_HSTRM_ADD_DATA, .name = "hstrm_add_data", .desc = "add data to HTX haterm stream" },
+};
+
+#if defined(USE_TRACE)
+
+#define TRACE_SOURCE &trace_haterm
+struct trace_source trace_haterm;
+static void hterm_trace(enum trace_level level, uint64_t mask, const struct trace_source *src,
+                        const struct ist where, const struct ist func,
+                        const void *a1, const void *a2, const void *a3, const void *a4);
+
+static const struct  name_desc hterm_trace_logon_args[4] = {
+	/* arg1 */ { /* already used by the haterm stream */ },
+	/* arg2 */ {
+		.name="haterm",
+		.desc="haterm server",
+	},
+	/* arg3 */ { },
+	/* arg4 */ { }
 };
 
 static const struct name_desc hterm_trace_decoding[] = {
@@ -149,6 +151,8 @@ static void hterm_trace(enum trace_level level, uint64_t mask, const struct trac
 	}
 
 }
+
+#endif /* USE_TRACE */
 
 int hstream_buf_available(void *target)
 {
@@ -478,7 +482,7 @@ static int hstream_build_http_help_resp(struct hstream *hs)
 		goto err;
 	}
 
-	htx->flags |= HTX_FL_EOM;
+	htx_set_eom(htx);
 	hs->flags |= HS_ST_HTTP_EOM_SENT;
 	htx_to_buf(htx, buf);
 	sl->info.res.status = 200;
@@ -559,7 +563,7 @@ static size_t hstream_add_ff_data(struct hstream *hs, struct sedesc *sd, unsigne
 		modulo = HS_COMMON_RESPONSE_LINE_SZ;
 	}
 
-	offset = (hs->req_size - len) % modulo;
+	offset = (hs->req_size - hs->to_write) % modulo;
 	data_ptr = buffer + offset;
 	if (len > (unsigned long long)(buffer_len - offset))
 		len = (unsigned long long)(buffer_len - offset);
@@ -724,7 +728,7 @@ static int hstream_build_http_resp(struct hstream *hs)
 	if (hs->to_write > 0)
 		hs->to_write -= hstream_add_htx_data(hs, htx, hs->to_write);
 	if (hs->to_write <= 0) {
-		htx->flags |= HTX_FL_EOM;
+		htx_set_eom(htx);
 		hs->flags |= HS_ST_HTTP_EOM_SENT;
 	}
 	htx_to_buf(htx, buf);
@@ -1056,7 +1060,7 @@ static struct task *process_hstream(struct task *t, void *context, unsigned int 
 		if (hs->to_write > 0)
 			hs->to_write -= hstream_add_htx_data(hs, htx, hs->to_write);
 		if (hs->to_write <= 0) {
-			htx->flags |= HTX_FL_EOM;
+			htx_set_eom(htx);
 			hs->flags |= HS_ST_HTTP_EOM_SENT;
 		}
 		htx_to_buf(htx, &hs->res);
@@ -1230,7 +1234,7 @@ static void hstream_init_splicing(void)
 	if (!(global.tune.options & GTUNE_USE_SPLICE) || !global.maxpipes)
 		return;
 
-	for (px = proxies_list; px; px = px->next) {
+	list_for_each_entry(px, &main_proxies, el) {
 		if ((px->cap & PR_CAP_FE) && !(px->flags & PR_FL_DISABLED) && px->stream_new_from_sc == hstream_new) {
 			haterm_used = 1;
 			break;

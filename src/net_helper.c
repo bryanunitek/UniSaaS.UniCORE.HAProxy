@@ -23,8 +23,10 @@ static int sample_conv_eth_data(const struct arg *arg_p, struct sample *smp, voi
 {
 	size_t idx;
 
-	for (idx = 12; idx + 2 < smp->data.u.str.data; idx += 4) {
+	for (idx = 12; idx + 2 <= smp->data.u.str.data; idx += 4) {
 		if (read_n16(smp->data.u.str.area + idx) != 0x8100) {
+			if (smp->data.u.str.size)
+				smp->data.u.str.size -= idx + 2;
 			smp->data.u.str.area += idx + 2;
 			smp->data.u.str.data -= idx + 2;
 			return 1;
@@ -52,7 +54,7 @@ static int sample_conv_eth_hdr(const struct arg *arg_p, struct sample *smp, void
 {
 	size_t idx;
 
-	for (idx = 12; idx + 2 < smp->data.u.str.data; idx += 4) {
+	for (idx = 12; idx + 2 <= smp->data.u.str.data; idx += 4) {
 		if (read_n16(smp->data.u.str.area + idx) != 0x8100) {
 			smp->data.u.str.data = idx + 2;
 			return 1;
@@ -70,7 +72,7 @@ static int sample_conv_eth_proto(const struct arg *arg_p, struct sample *smp, vo
 	ushort proto;
 	size_t idx;
 
-	for (idx = 12; idx + 2 < smp->data.u.str.data; idx += 4) {
+	for (idx = 12; idx + 2 <= smp->data.u.str.data; idx += 4) {
 		proto = read_n16(smp->data.u.str.area + idx);
 		if (proto != 0x8100) {
 			smp->data.u.sint = proto;
@@ -90,6 +92,8 @@ static int sample_conv_eth_src(const struct arg *arg_p, struct sample *smp, void
 	if (smp->data.u.str.data < 12)
 		return 0;
 
+	if (smp->data.u.str.size)
+		smp->data.u.str.size -= 6;
 	smp->data.u.str.area += 6; // src is at address 6
 	smp->data.u.str.data  = 6; // output length is 6
 	return 1;
@@ -103,7 +107,7 @@ static int sample_conv_eth_vlan(const struct arg *arg_p, struct sample *smp, voi
 	ushort vlan = 0;
 	size_t idx;
 
-	for (idx = 12; idx + 2 < smp->data.u.str.data; idx += 4) {
+	for (idx = 12; idx + 2 <= smp->data.u.str.data; idx += 4) {
 		if (read_n16(smp->data.u.str.area + idx) != 0x8100) {
 			smp->data.u.sint = vlan;
 			smp->data.type = SMP_T_SINT;
@@ -178,6 +182,8 @@ static int sample_conv_ip_data(const struct arg *arg_p, struct sample *smp, void
 		return 0;
 
 	/* advance buffer by <len> */
+	if (smp->data.u.str.size)
+		smp->data.u.str.size -= len;
 	smp->data.u.str.area += len;
 	smp->data.u.str.data -= len;
 	return 1;
@@ -493,6 +499,10 @@ static int sample_conv_tcp_options_mss(const struct arg *arg_p, struct sample *s
 	if (!len)
 		return 0;
 
+	/* the MSS option is always 4 bytes long */
+	if (ofs && (uchar)smp->data.u.str.area[ofs + 1] != 4)
+		ofs = 0;
+
 	smp->data.u.sint = ofs ? read_n16(smp->data.u.str.area + ofs + 2) : 0;
 	smp->data.type = SMP_T_SINT;
 	smp->flags &= ~SMP_F_CONST;
@@ -545,6 +555,10 @@ static int sample_conv_tcp_options_tsval(const struct arg *arg_p, struct sample 
 	if (!len)
 		return 0;
 
+	/* the TimeStamp option is always 10 bytes long */
+	if (ofs && (uchar)smp->data.u.str.area[ofs + 1] != 10)
+		ofs = 0;
+
 	smp->data.u.sint = ofs ? read_n32(smp->data.u.str.area + ofs + 2) : 0;
 	smp->data.type = SMP_T_SINT;
 	smp->flags &= ~SMP_F_CONST;
@@ -562,6 +576,10 @@ static int sample_conv_tcp_options_wscale(const struct arg *arg_p, struct sample
 
 	if (!len)
 		return 0;
+
+	/* the Window Scale option is always 3 bytes long */
+	if (ofs && (uchar)smp->data.u.str.area[ofs + 1] != 3)
+		ofs = 0;
 
 	smp->data.u.sint = ofs ? (uchar)smp->data.u.str.area[ofs + 2] : 0;
 	smp->data.type = SMP_T_SINT;

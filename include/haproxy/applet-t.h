@@ -99,6 +99,10 @@ struct applet {
 	size_t (*fastfwd)(struct appctx *appctx, struct buffer *buf, size_t count, unsigned int flags); /* Callback to fast-forward data */
 	void (*shut)(struct appctx *appctx, unsigned int mode, struct se_abort_info *reason); /* shutdown function */
 	void (*release)(struct appctx *);  /* callback to release resources, may be NULL */
+	void (*destroy)(struct appctx *);  /* callback called when the appctx is destroyed,
+	                                      may be NULL. Called by __appctx_free(),
+	                                      after the last stream using this applet was
+	                                      released. */
 	unsigned int timeout;              /* execution timeout. */
 };
 
@@ -125,12 +129,15 @@ struct appctx {
 		int severity_output;    /* used within the cli_io_handler to format severity output of informational feedback */
 		int level;              /* the level of CLI which can be lowered dynamically */
 		char *payload_pat;      /* Pointer to the payload pattern. NULL if no payload */
+		char *payload_line;        /* Beginning of the incomplete current payload line, NULL if none */
 		uint32_t max_payload_sz;/* Max size allowed for dynamic payload. 0 if not allowed */
 		uint32_t anon_key;      /* the key to anonymise with the hash in cli */
 		int (*io_handler)(struct appctx *appctx);  /* used within the cli_io_handler when st0 = CLI_ST_CALLBACK */
 		void (*io_release)(struct appctx *appctx); /* used within the cli_io_handler when st0 = CLI_ST_CALLBACK,
 							      if the command is terminated or the session released */
 		struct cli_kw *kw;      /* the keyword being processed */
+		struct mt_list sess_el; /* attach point in global <cli_session_list> */
+		uint cmd_flags;         /* flags for the active command */
 	} cli_ctx; /* context dedicated to the CLI applet */
 
 	struct buffer_wait buffer_wait; /* position in the list of objects waiting for a buffer */

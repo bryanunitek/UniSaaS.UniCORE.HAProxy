@@ -23,6 +23,18 @@
 #define _HAPROXY_INTOPS_H
 
 #include <haproxy/api.h>
+#include <haproxy/intops-t.h>
+
+/* if a > max, then bound <a> to <max>. The macro returns the new <a> */
+#define UBOUND(a, max)	({ typeof(a) b = (max); if ((a) > b) (a) = b; (a); })
+
+/* if a < min, then bound <a> to <min>. The macro returns the new <a> */
+#define LBOUND(a, min)	({ typeof(a) b = (min); if ((a) < b) (a) = b; (a); })
+
+#define SWAP(a, b) do { typeof(a) t; t = a; a = b; b = t; } while(0)
+
+extern THREAD_LOCAL int itoa_idx; /* index of next itoa_str to use */
+extern THREAD_LOCAL char itoa_str[][171];
 
 /* exported functions, mostly integer parsing */
 /* rounds <i> down to the closest value having max 2 digits */
@@ -36,6 +48,12 @@ unsigned int str2ui(const char *s);
 unsigned int str2uic(const char *s);
 unsigned int strl2ui(const char *s, int len);
 unsigned int strl2uic(const char *s, int len);
+int str2irc(const char *str, int *ret);
+int str2uirc(const char *str, uint *ret);
+int str2lrc(const char *str, long *ret);
+int str2ulrc(const char *str, ulong *ret);
+int str2llrc(const char *str, llong *ret);
+int str2ullrc(const char *str, ullong *ret);
 int strl2ic(const char *s, int len);
 int strl2irc(const char *s, int len, int *ret);
 int strl2llrc(const char *s, int len, long long *ret);
@@ -48,6 +66,15 @@ void mask_prep_rank_map(unsigned long m,
                         unsigned long *a, unsigned long *b,
                         unsigned long *c, unsigned long *d);
 int one_among_mask(unsigned long v, int bit);
+char *ultoa_r(unsigned long n, char *buffer, int size);
+char *lltoa_r(long long int n, char *buffer, int size);
+char *sltoa_r(long n, char *buffer, int size);
+const char *ulltoh_r(unsigned long long n, char *buffer, int size);
+char *ulltoa(unsigned long long n, char *dst, size_t size);
+char *ultoa_o(unsigned long n, char *dst, size_t size);
+char *ltoa_o(long int n, char *dst, size_t size);
+char *lltoa(long long n, char *dst, size_t size);
+char *utoa_pad(unsigned int n, char *dst, size_t size);
 
 
 /* Multiply the two 32-bit operands and shift the 64-bit result right 32 bits.
@@ -637,6 +664,8 @@ static inline int encode_varint(uint64_t i, char **buf, char *end)
 static inline int decode_varint(char **buf, char *end, uint64_t *i)
 {
 	unsigned char *p = (unsigned char *)*buf;
+	unsigned char *stop;
+	uint64_t v;
 	int r;
 
 	if (p >= (unsigned char *)end)
@@ -649,9 +678,27 @@ static inline int decode_varint(char **buf, char *end, uint64_t *i)
 	}
 
 	r = 4;
+
+	/* r=4,11,18,25,32,39,46,53,60; only the 9th from here (r=60) can
+	 * overflow so let's stop reading before p+8 to avoid checks in the
+	 * common loop, and deal with the last byte at the end.
+	 */
+	stop = (unsigned char *)end;
+	if (p + 8 < stop)
+		stop = p + 8;
+
 	do {
-		if (p >= (unsigned char *)end)
-			return -1;
+		if (p >= stop) {
+			/* last byte (r=60): must exist, be final, and not overflow */
+			if (p >= (unsigned char *)end || *p > 0xf)
+				return -1;
+
+			v = ((uint64_t)*p++ << 60);
+			if (*i + v < *i)
+				return -1;
+			*i += v;
+			break;
+		}
 		*i += (uint64_t)*p << r;
 		r  += 7;
 	} while (*p++ >= 128);
@@ -659,6 +706,67 @@ static inline int decode_varint(char **buf, char *end, uint64_t *i)
 	r    = ((char *)p - *buf);
 	*buf = (char *)p;
 	return r;
+}
+
+
+/*****************************************************************************
+ * Here are a number of integer-to-string converters, with different types,
+ * ranges, signedness, paddings etc.
+ *****************************************************************************/
+
+
+static inline const char *ultoa(unsigned long n)
+{
+	return ultoa_r(n, itoa_str[0], sizeof(itoa_str[0]));
+}
+
+/*
+ * This function simply returns a locally allocated string containing the ascii
+ * representation for number 'n' in decimal, unless n is 0 in which case it
+ * returns the alternate string (or an empty string if the alternate string is
+ * NULL). It use is intended for limits reported in reports, where it's
+ * desirable not to display anything if there is no limit. Warning! it shares
+ * the same vector as ultoa_r().
+ */
+extern const char *limit_r(unsigned long n, char *buffer, int size, const char *alt);
+
+/* returns a locally allocated string containing the ASCII representation of
+ * the number 'n' in decimal. Up to NB_ITOA_STR calls may be used in the same
+ * function call (eg: printf), shared with the other similar functions making
+ * use of itoa_str[].
+ */
+static inline const char *U2A(unsigned long n)
+{
+	const char *ret = ultoa_r(n, itoa_str[itoa_idx], sizeof(itoa_str[0]));
+	if (++itoa_idx >= NB_ITOA_STR)
+		itoa_idx = 0;
+	return ret;
+}
+
+/* returns a locally allocated string containing the HTML representation of
+ * the number 'n' in decimal. Up to NB_ITOA_STR calls may be used in the same
+ * function call (eg: printf), shared with the other similar functions making
+ * use of itoa_str[].
+ */
+static inline const char *U2H(unsigned long long n)
+{
+	const char *ret = ulltoh_r(n, itoa_str[itoa_idx], sizeof(itoa_str[0]));
+	if (++itoa_idx >= NB_ITOA_STR)
+		itoa_idx = 0;
+	return ret;
+}
+
+/* returns a locally allocated string containing the ASCII representation of
+ * the number 'n' in decimal. Up to NB_ITOA_STR calls may be used in the same
+ * function call (eg: printf), shared with the other similar functions making
+ * use of itoa_str[].
+ */
+static inline const char *LIM2A(unsigned long n, const char *alt)
+{
+	const char *ret = limit_r(n, itoa_str[itoa_idx], sizeof(itoa_str[0]), alt);
+	if (++itoa_idx >= NB_ITOA_STR)
+		itoa_idx = 0;
+	return ret;
 }
 
 #endif /* _HAPROXY_INTOPS_H */

@@ -49,14 +49,13 @@
 #include <haproxy/action.h>
 #include <haproxy/time.h>
 #include <haproxy/hash.h>
-#include <haproxy/tools.h>
 #include <haproxy/vecpair.h>
 
 /* global recv logs counter */
 int cum_log_messages;
 
 /* log forward proxy list */
-struct proxy *cfg_log_forward;
+struct list cfg_log_forward = LIST_HEAD_INIT(cfg_log_forward);
 
 struct log_fmt_st {
 	char *name;
@@ -428,12 +427,14 @@ struct logformat_node_args node_args_list[] = {
 	{ "X", LOG_OPT_HEXA },
 	{ "E", LOG_OPT_ESC },
 	{ "bin", LOG_OPT_BIN },
+	{ "utf8", LOG_OPT_UTF8 },
 	{ "json", LOG_OPT_ENCODE_JSON },
 	{ "cbor", LOG_OPT_ENCODE_CBOR },
 	{  0,  0 }
 };
 
 static struct list log_profile_list = LIST_HEAD_INIT(log_profile_list);
+static struct list log_loggers_list = LIST_HEAD_INIT(log_loggers_list);
 
 /*
  * callback used to configure addr source retrieval
@@ -1447,8 +1448,7 @@ static int postcheck_log_backend(struct proxy *be)
 	}
 
 	/* finish the initialization of proxy's servers */
-	srv = be->srv;
-	while (srv) {
+	list_for_each_entry(srv, &be->servers, el_px) {
 		BUG_ON(srv->log_target);
 		BUG_ON(srv->addr_type.proto_type != PROTO_TYPE_DGRAM &&
 		       srv->addr_type.proto_type != PROTO_TYPE_STREAM);
@@ -1497,7 +1497,6 @@ static int postcheck_log_backend(struct proxy *be)
 			goto end;
 		}
 		srv->log_target->flags |= LOG_TARGET_FL_RESOLVED;
-		srv = srv->next;
 	}
  end:
 	if (err_code & ERR_CODE) {
@@ -1714,6 +1713,87 @@ static int parse_log_target(char *raw, struct log_target *target, char **err)
 }
 
 /*
+ * Parse list (comma separated) of loggers sections names and update
+ * <loggers> list accordingly.
+ *
+ * The function returns 1 in success case, otherwise, it returns 0 and err is
+ * filled.
+ */
+int parse_loggers_list(char *names, struct list *loggers, const char *file, int linenum, char **err)
+{
+	size_t cur_sep;
+
+	if (names == NULL) {
+		memprintf(err, "invalid arguments, a list of loggers names "
+		               "separated by commas.");
+		return 0;
+	}
+
+	/* iterate over comma separated list of loggers name */
+
+	while (names[0]) {
+		struct logger *logger;
+		struct log_loggers *current;
+		struct log_loggers *match = NULL;
+
+		cur_sep = strcspn(names, ",");
+
+
+		list_for_each_entry(current, &log_loggers_list, list) {
+			if (strncmp(current->id, names, cur_sep) == 0 &&
+			    cur_sep == strlen(current->id)) {
+				match = current;
+				break;
+			}
+		}
+
+		if (!match) {
+			memprintf(err, "no valid loggers section with '%.*s' name found.\n", (int)cur_sep, names);
+			return 0;
+		}
+
+		list_for_each_entry(logger, &match->loggers, list) {
+			struct logger *node;
+
+			list_for_each_entry(node, loggers, list) {
+				if (node->ref == logger)
+					goto skip_logger;
+			}
+
+			/* duplicate logger from ref_loggers list to store in loggers */
+			node = dup_logger(logger);
+			if (!node) {
+				memprintf(err, "out of memory error");
+				goto error;
+			}
+
+			/* manually override some values */
+			ha_free(&node->conf.file);
+			node->conf.file = strdup(file);
+			node->conf.line = linenum;
+
+			/* add to list */
+			LIST_APPEND(loggers, &node->list);
+
+		  skip_logger:
+			continue;
+		}
+
+
+ next:
+		if (names[cur_sep])
+			names += cur_sep + 1;
+		else
+			names += cur_sep;
+	}
+
+	return 1;
+
+ error:
+	return 0;
+}
+
+/*
  * Parse "log" keyword and update <loggers> list accordingly.
  *
  * When <do_del> is set, it means the "no log" line was parsed, so all log
@@ -1748,6 +1828,20 @@ int parse_logger(char **args, struct list *loggers, int do_del, const char *file
 			LIST_DEL_INIT(&logger->list);
 			free_logger(logger);
 		}
+		return 1;
+	}
+
+	/* "log to 'loggers list': inherit from one or multiple ('loggers list' is
+	 * comma separated list of 'loggers' section names) "loggers" sections.
+	 */
+	if (*(args[1]) && *(args[2]) && strcmp(args[1], "to") == 0) {
+		if (*args[3]) {
+			memprintf(err, "invalid arguments, a list of loggers names "
+			               "separated by commas.");
+			goto error;
+		}
+		if (!parse_loggers_list(args[2], loggers, file, linenum, err))
+			goto error;
 		return 1;
 	}
 
@@ -1968,10 +2062,11 @@ int parse_logger(char **args, struct list *loggers, int do_del, const char *file
 
   error:
 	free(smp_rgs);
+	if (logger && logger->lb.smp_rgs == smp_rgs)
+		logger->lb.smp_rgs = NULL;
 	free_logger(logger);
 	return 0;
 }
-
 
 /*
  * returns log format, LOG_FORMAT_UNSPEC is return if not found.
@@ -2021,44 +2116,31 @@ struct lf_buildctx {
 	int options;   /* LOG_OPT_* options */
 	int typecast;  /* same as logformat_node->typecast */
 	int in_text;   /* inside variable-length text */
-	union {
-		struct cbor_encode_ctx cbor; /* cbor-encode specific ctx */
-	} encode;
+	int utf8_skip; /* JSON: continuation bytes of an already emitted UTF-8 sequence */
 };
 
 static THREAD_LOCAL char lf_buildbuf[256]; /* fixed size buffer for building small strings */
 
 /* helper to encode a single byte in hex form
  *
- * Returns the position of the last written byte on success and NULL on
- * error.
+ * Returns the address of the byte immediately after the last written byte
+ * on success, or NULL on error. It will not append terminating NULL byte.
  */
-static char *_encode_byte_hex(char *start, char *stop, unsigned char byte)
+static inline char *_encode_byte_hex(char *start, char *stop, unsigned char byte)
 {
 	/* hex form requires 2 bytes */
 	if ((stop - start) < 2)
 		return NULL;
 	*start++ = hextab[(byte >> 4) & 15];
 	*start++ = hextab[byte & 15];
-	return start;
+
+       return start;
 }
 
-/* lf cbor function ptr used to encode a single byte according to RFC8949
- *
- * The function may only be called under CBOR context (that is when
- * LOG_OPT_ENCODE_CBOR option is set).
- *
- * Returns the position of the last written byte on success and NULL on
- * error.
- */
-static char *_lf_cbor_encode_byte(struct cbor_encode_ctx *cbor_ctx,
-                                  char *start, char *stop, unsigned char byte)
+/* lf_cbor helper to write a single byte according to CBOR options */
+static inline char *_lf_cbor_encode_byte(struct lf_buildctx *ctx,
+                                         char *start, char *stop, unsigned char byte)
 {
-	struct lf_buildctx *ctx;
-
-	BUG_ON(!cbor_ctx || !cbor_ctx->e_fct_ctx);
-	ctx = cbor_ctx->e_fct_ctx;
-
 	if (ctx->options & LOG_OPT_BIN) {
 		/* raw output */
 		if ((stop - start) < 1)
@@ -2085,16 +2167,13 @@ static inline void lf_buildctx_prepare(struct lf_buildctx *ctx,
 		ctx->options = g_options;
 		ctx->typecast = SMP_T_SAME; /* default */
 	}
-
-	if (ctx->options & LOG_OPT_ENCODE_CBOR) {
-		/* prepare cbor-specific encode ctx */
-		ctx->encode.cbor.e_fct_byte = _lf_cbor_encode_byte;
-		ctx->encode.cbor.e_fct_ctx = ctx;
-	}
 }
 
 /* helper function for _lf_encode_bytes() to escape a single byte
  * with <escape>
+ *
+ * Returns the address of the byte immediately after the last written byte
+ * on success, or NULL on error. It will not append terminating NULL byte.
  */
 static inline char *_lf_escape_byte(char *start, char *stop,
                                     char byte, const char escape)
@@ -2110,6 +2189,9 @@ static inline char *_lf_escape_byte(char *start, char *stop,
 
 /* helper function for _lf_encode_bytes() to escape a single byte
  * with <escape> and deal with cbor-specific encoding logic
+ *
+ * Returns the address of the byte immediately after the last written byte
+ * on success, or NULL on error. It will not append terminating NULL byte.
  */
 static inline char *_lf_cbor_escape_byte(char *start, char *stop,
                                          char byte, const char escape,
@@ -2122,9 +2204,14 @@ static inline char *_lf_cbor_escape_byte(char *start, char *stop,
 	escaped_byte[1] = hextab[(byte >> 4) & 15];
 	escaped_byte[2] = hextab[byte & 15];
 
-	start = cbor_encode_bytes_prefix(&ctx->encode.cbor, start, stop,
-	                                 escaped_byte, 3,
-	                                 cbor_string_prefix);
+	if (ctx->options & LOG_OPT_BIN)
+		start = cbor_encode_bytes_prefix_bin(start, stop,
+		                                     escaped_byte, 3,
+			                             cbor_string_prefix);
+	else
+		start = cbor_encode_bytes_prefix_hex(start, stop,
+		                                     escaped_byte, 3,
+			                             cbor_string_prefix);
 
 	return start;
 }
@@ -2132,13 +2219,16 @@ static inline char *_lf_cbor_escape_byte(char *start, char *stop,
 /* helper function for _lf_encode_bytes() to encode a single byte
  * and escape it with <escape> if found in <map>
  *
+ * All these helpers receive the current byte in <byte> and the end of the
+ * input in <end>, which is NULL when the input is NUL-terminated.
+ *
  * The function assumes that at least 1 byte is available for writing
  *
- * Returns the address of the last written byte on success, or NULL
- * on error
+ * Returns the address of the byte immediately after the last written byte
+ * on success, or NULL on error. It will not append terminating NULL byte.
  */
 static inline char *_lf_map_escape_byte(char *start, char *stop,
-                                        const char *byte,
+                                        const char *byte, const char *end,
                                         const char escape, const long *map,
                                         const char **pending, uint8_t cbor_string_prefix,
                                         struct lf_buildctx *ctx)
@@ -2157,11 +2247,11 @@ static inline char *_lf_map_escape_byte(char *start, char *stop,
  *
  * The function assumes that at least 1 byte is available for writing
  *
- * Returns the address of the last written byte on success, or NULL
- * on error
+ * Returns the address of the byte immediately after the last written byte
+ * on success, or NULL on error. It will not append terminating NULL byte.
  */
 static inline char *_lf_cbor_map_escape_byte(char *start, char *stop,
-                                             const char *byte,
+                                             const char *byte, const char *end,
                                              const char escape, const long *map,
                                              const char **pending, uint8_t cbor_string_prefix,
                                              struct lf_buildctx *ctx)
@@ -2178,9 +2268,14 @@ static inline char *_lf_cbor_map_escape_byte(char *start, char *stop,
 		 */
 	} else {
 		/* first, flush pending unescaped bytes */
-		start = cbor_encode_bytes_prefix(&ctx->encode.cbor, start, stop,
-		                                 *pending, (byte - *pending),
-		                                 cbor_string_prefix);
+		if (ctx->options & LOG_OPT_BIN)
+			start = cbor_encode_bytes_prefix_bin(start, stop,
+			                                     *pending, (byte - *pending),
+			                                     cbor_string_prefix);
+		else
+			start = cbor_encode_bytes_prefix_hex(start, stop,
+			                                     *pending, (byte - *pending),
+			                                     cbor_string_prefix);
 		if (start == NULL)
 			return NULL;
 
@@ -2201,11 +2296,11 @@ static inline char *_lf_cbor_map_escape_byte(char *start, char *stop,
  *
  * The function assumes that at least 1 byte is available for writing
  *
- * Returns the address of the last written byte on success, or NULL
- * on error
+ * Returns the address of the byte immediately after the last written byte
+ * on success, or NULL on error. It will not append terminating NULL byte.
  */
 static inline char *_lf_rfc5424_escape_byte(char *start, char *stop,
-                                            const char *byte,
+                                            const char *byte, const char *end,
                                             const char escape, const long *map,
                                             const char **pending, uint8_t cbor_string_prefix,
                                             struct lf_buildctx *ctx)
@@ -2226,30 +2321,131 @@ static inline char *_lf_rfc5424_escape_byte(char *start, char *stop,
 	return start;
 }
 
+/* Writes at <start> the JSON escape sequence for byte <byte>, which is assumed
+ * to require escaping (i.e. to be tagged in json_escape_map). The two-character
+ * form is used for the characters which have one, and the six-character \u00XX
+ * form for the others.
+ *
+ * The function returns the address of the byte immediately after the last
+ * written byte, or NULL if the sequence does not fit before <stop>. It will not
+ * append a terminating NULL byte.
+ */
+static inline char *_lf_json_escape_seq(char *start, char *stop, unsigned char byte)
+{
+	char shortcut = 0;
+
+	switch (byte) {
+	case '"':  shortcut = '"';  break;
+	case '\\': shortcut = '\\'; break;
+	case '\b': shortcut = 'b';  break;
+	case '\f': shortcut = 'f';  break;
+	case '\n': shortcut = 'n';  break;
+	case '\r': shortcut = 'r';  break;
+	case '\t': shortcut = 't';  break;
+	}
+
+	if (shortcut) {
+		if (start + 2 >= stop)
+			return NULL;
+		*start++ = '\\';
+		*start++ = shortcut;
+		return start;
+	}
+
+	if (start + 6 >= stop)
+		return NULL;
+	*start++ = '\\';
+	*start++ = 'u';
+	*start++ = '0';
+	*start++ = '0';
+	*start++ = hextab[(byte >> 4) & 15];
+	*start++ = hextab[byte & 15];
+	return start;
+}
+
+/* Checks whether <s> starts with a multi-byte UTF-8 sequence which is valid as
+ * per RFC 3629 and does not span more than <len> bytes: no overlong form, no
+ * surrogate (U+D800..U+Dfff), nothing beyond U+10FFFF (U+FFFE and U+FFFF,
+ * which utf8_next() rejects as well, are simply escaped). The sequence may be
+ * terminated by a NUL byte before <len> bytes, since it is not a continuation
+ * byte. On success the code point is stored into <c> and the sequence length
+ * (2 to 4) is returned, otherwise zero is returned.
+ */
+static inline int _lf_json_utf8_len(const char *s, size_t len, unsigned int *c)
+{
+	unsigned char ret;
+
+	ret = utf8_next(s, MIN(len, 4), c);
+	if (utf8_return_code(ret) != UTF8_CODE_OK)
+		return 0;
+
+	ret = utf8_return_length(ret);
+	if (ret < 2 || ret > 4 || *c > 0x10FFFF)
+		return 0;
+
+	return ret;
+}
+
+/* Writes at <start> the valid UTF-8 sequence of <len> bytes found at <seq> and
+ * representing code point <c>, as reported by _lf_json_utf8_len(). It is
+ * copied as-is, except for the C1 control characters (U+0080 .. U+009F) which,
+ * just like the C0 ones (U+0000 .. U+001F), could be interpreted by a
+ * terminal, and which are written as their \u00XX escape sequence instead.
+ *
+ * The function returns the address of the byte immediately after the last
+ * written byte, or NULL if the whole sequence does not fit before <stop>, so
+ * that a sequence is never truncated. It will not append a terminating NULL
+ * byte.
+ */
+static inline char *_lf_json_utf8_seq(char *start, char *stop,
+                                      const char *seq, int len, unsigned int c)
+{
+	if (c < 0xa0)
+		return _lf_json_escape_seq(start, stop, c);
+
+	if (start + len > stop)
+		return NULL;
+	memcpy(start, seq, len);
+	return start + len;
+}
+
 /* helper function for _lf_encode_bytes() to encode a single byte
  * and escape it with <escape> if found in <map> or escape it with
- * '\' if found in json_escape_map
+ * '\' if found in json_escape_map. With LOG_OPT_UTF8, valid multi-byte
+ * UTF-8 sequences are emitted at once when their first byte is met
+ * instead, the following ones being skipped.
  *
  * The function assumes that at least 1 byte is available for writing
  *
- * Returns the address of the last written byte on success, or NULL
- * on error
+ * Returns the address of the byte immediately after the last written byte
+ * on success, or NULL on error. It will not append terminating NULL byte.
  */
 static inline char *_lf_json_escape_byte(char *start, char *stop,
-                                         const char *byte,
+                                         const char *byte, const char *end,
                                          const char escape, const long *map,
                                          const char **pending, uint8_t cbor_string_prefix,
                                          struct lf_buildctx *ctx)
 {
+	unsigned int c;
+	int len;
+
+	if (ctx->utf8_skip) {
+		/* already emitted with the sequence's first byte */
+		ctx->utf8_skip--;
+		return start;
+	}
+
 	if (!ha_bit_test((unsigned char)(*byte), map)) {
 		if (!ha_bit_test((unsigned char)(*byte), json_escape_map))
 			*start++ = *byte;
-		else {
-			if (start + 2 >= stop)
-				return NULL;
-			*start++ = '\\';
-			*start++ = *byte;
+		else if ((ctx->options & LOG_OPT_UTF8) &&
+		         (len = _lf_json_utf8_len(byte, end ? end - byte : 4, &c))) {
+			start = _lf_json_utf8_seq(start, stop, byte, len, c);
+			if (start)
+				ctx->utf8_skip = len - 1;
 		}
+		else
+			start = _lf_json_escape_seq(start, stop, *byte);
 	}
 	else
 		start = _lf_escape_byte(start, stop, *byte, escape);
@@ -2284,13 +2480,15 @@ static char *_lf_encode_bytes(char *start, char *stop,
 	const char *pending;
 	uint8_t cbor_string_prefix = 0;
 	char *(*encode_byte)(char *start, char *stop,
-	                     const char *byte,
+	                     const char *byte, const char *bytes_stop,
 	                     const char escape, const long *map,
 	                     const char **pending, uint8_t cbor_string_prefix,
 	                     struct lf_buildctx *ctx);
 
-	if (ctx->options & LOG_OPT_ENCODE_JSON)
+	if (ctx->options & LOG_OPT_ENCODE_JSON) {
 		encode_byte = _lf_json_escape_byte;
+		ctx->utf8_skip = 0;
+	}
 	else if (ctx->options & LOG_OPT_ENCODE_CBOR)
 		encode_byte = _lf_cbor_map_escape_byte;
 	else if (ctx->options & LOG_OPT_ESC)
@@ -2310,11 +2508,13 @@ static char *_lf_encode_bytes(char *start, char *stop,
 	}
 
 	if (start < stop) {
-		stop--; /* reserve one byte for the final '\0' */
+		stop--; /* reserve one byte for the final '\0' as encoding functions
+			 * will try to use all available space
+			 */
 
 		if ((ctx->options & LOG_OPT_ENCODE_CBOR) && !ctx->in_text) {
 			/* start indefinite-length cbor byte string or text */
-			start = _lf_cbor_encode_byte(&ctx->encode.cbor, start, stop,
+			start = _lf_cbor_encode_byte(ctx, start, stop,
 			                             (cbor_string_prefix | 0x1F));
 			if (start == NULL)
 				return NULL;
@@ -2326,7 +2526,8 @@ static char *_lf_encode_bytes(char *start, char *stop,
 		 */
 		if (bytes && !bytes_stop) {
 			while (start < stop && *bytes != '\0') {
-				ret = encode_byte(start, stop, bytes, escape, map,
+				ret = encode_byte(start, stop, bytes, bytes_stop,
+				                  escape, map,
 				                  &pending, cbor_string_prefix,
 				                  ctx);
 				if (ret == NULL)
@@ -2336,7 +2537,8 @@ static char *_lf_encode_bytes(char *start, char *stop,
 			}
 		} else if (bytes) {
 			while (start < stop && bytes < bytes_stop) {
-				ret = encode_byte(start, stop, bytes, escape, map,
+				ret = encode_byte(start, stop, bytes, bytes_stop,
+				                  escape, map,
 				                  &pending, cbor_string_prefix,
 				                  ctx);
 				if (ret == NULL)
@@ -2349,15 +2551,20 @@ static char *_lf_encode_bytes(char *start, char *stop,
 		if (ctx->options & LOG_OPT_ENCODE_CBOR) {
 			if (pending != bytes) {
 				/* flush pending unescaped bytes */
-				start = cbor_encode_bytes_prefix(&ctx->encode.cbor, start, stop,
-				                                 pending, (bytes - pending),
-				                                 cbor_string_prefix);
+				if (ctx->options & LOG_OPT_BIN)
+					start = cbor_encode_bytes_prefix_bin(start, stop,
+					                                     pending, (bytes - pending),
+					                                     cbor_string_prefix);
+				else
+					start = cbor_encode_bytes_prefix_hex(start, stop,
+					                                     pending, (bytes - pending),
+					                                     cbor_string_prefix);
 				if (start == NULL)
 					return NULL;
 			}
 			if (!ctx->in_text) {
 				/* cbor break (to end indefinite-length text or byte string) */
-				start = _lf_cbor_encode_byte(&ctx->encode.cbor, start, stop, 0xFF);
+				start = _lf_cbor_encode_byte(ctx, start, stop, 0xFF);
 				if (start == NULL)
 					return NULL;
 			}
@@ -2395,6 +2602,49 @@ static char *lf_encode_chunk(char *start, char *stop,
 	                        ctx);
 }
 
+/* Same as escape_string() but for a JSON string content: the bytes tagged in
+ * json_escape_map cannot all be expressed with the two-character form that
+ * escape_string() emits, the others need the \u00XX one. When <raw> is set,
+ * valid multi-byte UTF-8 sequences are emitted as-is instead (see
+ * _lf_json_utf8_seq()).
+ *
+ * Return the address of the \0 character, or NULL on error
+ */
+static char *_lf_json_escape_string(char *start, char *stop,
+                                    const char *string, const char *string_stop,
+                                    int raw)
+{
+	if (start < stop) {
+		stop--; /* reserve one byte for the final '\0' */
+		while (start < stop && string < string_stop && *string != '\0') {
+			unsigned int c;
+			char *next;
+			int len;
+
+			if (!ha_bit_test((unsigned char)(*string), json_escape_map)) {
+				*start++ = *string++;
+				continue;
+			}
+
+			len = raw ? _lf_json_utf8_len(string, string_stop - string, &c) : 0;
+			if (len)
+				next = _lf_json_utf8_seq(start, stop, string, len, c);
+			else {
+				len = 1;
+				next = _lf_json_escape_seq(start, stop, *string);
+			}
+
+			if (!next)
+				break; /* does not fit, truncate here */
+			start = next;
+			string += len;
+		}
+		*start = '\0';
+		return start;
+	}
+	return NULL;
+}
+
 /*
  * Write a raw string in the log string
  * Take care of escape option
@@ -2412,9 +2662,7 @@ static inline char *_lf_text_len(char *dst, const char *src,
 	const long *escape_map = NULL;
 	char *ret;
 
-	if (ctx->options & LOG_OPT_ENCODE_JSON)
-		escape_map = json_escape_map;
-	else if (ctx->options & LOG_OPT_ESC)
+	if (ctx->options & LOG_OPT_ESC)
 		escape_map = rfc5424_escape_map;
 
 	if (src && len) {
@@ -2426,7 +2674,13 @@ static inline char *_lf_text_len(char *dst, const char *src,
 			 */
 			len = strnlen2(src, len);
 
-			ret = cbor_encode_text(&ctx->encode.cbor, dst, dst + size, src, len);
+			/* cbor_encode_text() doesn't append terminating NULL
+			 * byte, we must reserve 1 byte for that.
+			 */
+			if (ctx->options & LOG_OPT_BIN)
+				ret = cbor_encode_text_bin(dst, dst + size - 1, src, len);
+			else
+				ret = cbor_encode_text_hex(dst, dst + size - 1, src, len);
 			if (ret == NULL)
 				return NULL;
 			len = ret - dst;
@@ -2435,6 +2689,15 @@ static inline char *_lf_text_len(char *dst, const char *src,
 		/* escape_string and strlcpy2 will both try to add terminating NULL-byte
 		 * to dst
 		 */
+		else if (ctx->options & LOG_OPT_ENCODE_JSON) {
+			char *ret;
+
+			ret = _lf_json_escape_string(dst, dst + size, src, src + len,
+			                             !!(ctx->options & LOG_OPT_UTF8));
+			if (ret == NULL)
+				return NULL;
+			len = ret - dst;
+		}
 		else if (escape_map) {
 			char *ret;
 
@@ -2442,6 +2705,15 @@ static inline char *_lf_text_len(char *dst, const char *src,
 			if (ret == NULL)
 				return NULL;
 			len = ret - dst;
+		}
+		else if (ctx->options & LOG_OPT_BIN) {
+			/* binary-safe copy: a string may embed NULL bytes (e.g.
+			 * fc_pp_tlv), they must be preserved like for binary
+			 * samples.
+			 */
+			if (len >= size)
+				len = size ? size - 1 : 0;
+			memcpy(dst, src, len);
 		}
 		else {
 			if (++len > size)
@@ -2528,16 +2800,24 @@ static char *lf_rawtext_len(char *dst, const char *src, size_t len, size_t size,
 	return _lf_text_len(dst, src, len, size, ctx);
 }
 
-/* lf_text_len() helper when <src> is null-byte terminated */
+/* lf_text_len() helper when <src> is null-byte terminated. With the "bin"
+ * option, the length is trusted by _lf_text_len(), so the real one is passed.
+ */
 static inline char *lf_text(char *dst, const char *src, size_t size, struct lf_buildctx *ctx)
 {
-	return lf_text_len(dst, src, size, size, ctx);
+	size_t len = (src && (ctx->options & LOG_OPT_BIN)) ? strnlen(src, size) : size;
+
+	return lf_text_len(dst, src, len, size, ctx);
 }
 
-/* lf_rawtext_len() helper when <src> is null-byte terminated */
+/* lf_rawtext_len() helper when <src> is null-byte terminated. With the "bin"
+ * option, the length is trusted by _lf_text_len(), so the real one is passed.
+ */
 static inline char *lf_rawtext(char *dst, const char *src, size_t size, struct lf_buildctx *ctx)
 {
-	return lf_rawtext_len(dst, src, size, size, ctx);
+	size_t len = (src && (ctx->options & LOG_OPT_BIN)) ? strnlen(src, size) : size;
+
+	return lf_rawtext_len(dst, src, len, size, ctx);
 }
 
 /*
@@ -2612,9 +2892,12 @@ static char *lf_bool_encode(char *dst, size_t size, uint8_t value,
 		return ret;
 	}
 	if (ctx->options & LOG_OPT_ENCODE_CBOR) {
+		/* the cbor encoder doesn't append terminating NULL byte, we
+		 * must reserve 1 byte for that.
+		 */
 		if (value)
-			return _lf_cbor_encode_byte(&ctx->encode.cbor, dst, dst + size, 0xF5);
-		return _lf_cbor_encode_byte(&ctx->encode.cbor, dst, dst + size, 0xF4);
+			return _lf_cbor_encode_byte(ctx, dst, dst + size - 1, 0xF5);
+		return _lf_cbor_encode_byte(ctx, dst, dst + size - 1, 0xF4);
 	}
 
 	return NULL; /* not supported */
@@ -2655,9 +2938,13 @@ static char *lf_int_encode(char *dst, size_t size, int64_t value,
 	}
 	else if (ctx->options & LOG_OPT_ENCODE_CBOR) {
 		/* Always print as a regular int64 number (STR typecast isn't
-		 * supported)
+		 * supported). The cbor encoder doesn't append terminating NULL
+		 * byte, we must reserve 1 byte for that.
 		 */
-		return cbor_encode_int64(&ctx->encode.cbor, dst, dst + size, value);
+		if (ctx->options & LOG_OPT_BIN)
+			return cbor_encode_int64_bin(dst, dst + size - 1, value);
+		else
+			return cbor_encode_int64_hex(dst, dst + size - 1, value);
 	}
 
 	return NULL; /* not supported */
@@ -3209,6 +3496,23 @@ void send_log(struct proxy *p, int level, const char *format, ...)
 }
 
 /*
+ * Same as send_log() but emits the pre-built message <msg> of <len> bytes
+ * as-is (no vsnprintf), so embedded NUL bytes are preserved, which makes
+ * it usable for binary payloads. The send path still strips trailing '\n'
+ * / NUL bytes, so <msg> must be self-terminating by its own encoding and
+ * not carry a meaningful trailing '\n' or NUL.
+ */
+void send_log_raw(struct proxy *p, int level, char *msg, size_t len)
+{
+	if (level < 0 || msg == NULL)
+		return;
+
+	__send_log(NULL, (p ? &p->loggers : NULL),
+	           (p ? &p->log_tag : NULL), level,
+		   msg, len, default_rfc5424_sd_log_format, 2);
+}
+
+/*
  * This function builds a log header according to <hdr> settings.
  *
  * If hdr.format is set to LOG_FORMAT_UNSPEC, it tries to determine
@@ -3523,9 +3827,9 @@ const char sess_set_cookie[] = "NPDIRU67";	/* No set-cookie, Set-cookie found an
  * try to write a cbor byte if there is enough space, or goto out
  */
 #define LOG_CBOR_BYTE(x) do {                                          \
-			ret = _lf_cbor_encode_byte(&ctx->encode.cbor,  \
+			ret = _lf_cbor_encode_byte(ctx,                \
 			                           tmplog,             \
-			                           dst + maxsize,      \
+			                           dst + maxsize - 1,  \
 			                           (x));               \
 			if (ret == NULL)                               \
 				goto out;                              \
@@ -3544,10 +3848,14 @@ const char sess_set_cookie[] = "NPDIRU67";	/* No set-cookie, Set-cookie found an
 				 * cbor decoder to know how to handle them     \
 				 */                                            \
 				_x[0] = (x);                                   \
-				ret = cbor_encode_text(&ctx->encode.cbor,      \
-				                       tmplog,                 \
-				                       dst + maxsize,          \
-				                       _x, sizeof(_x));        \
+				if (ctx->options & LOG_OPT_BIN)                \
+					ret = cbor_encode_text_bin(tmplog,           \
+					                           dst + maxsize - 1,\
+					                           _x, sizeof(_x));  \
+				else                                           \
+					ret = cbor_encode_text_hex(tmplog,           \
+					                           dst + maxsize - 1,\
+					                           _x, sizeof(_x));  \
 				if (ret == NULL)                               \
 					goto out;                              \
 				tmplog = ret;                                  \
@@ -3668,7 +3976,17 @@ static void init_log()
 		tmp++;
 	}
 
-	/* Initialize the escape map for JSON strings : '"\' */
+	/* Initialize the escape map for JSON strings. Section 8.6 states that
+	 * only the characters from 32 to 126 are emitted as-is in the logs, all
+	 * the others being encoded, and there is no reason for the JSON encoding
+	 * to be more permissive than the plain one: escaping them all also
+	 * spares us from having to care about the UTF-8 validity that RFC 8259
+	 * #8.1 demands, since a header value is made of arbitrary bytes and not
+	 * of text. On top of that, RFC 8259 #7 mandates escaping the double
+	 * quote, the backslash and everything below 0x20. The raw JSON encoding
+	 * is the only exception: its encoders detect the valid multi-byte UTF-8
+	 * sequences by themselves and emit them as-is.
+	 */
 	memset(json_escape_map, 0, sizeof(json_escape_map));
 
 	tmp = "\"\\";
@@ -3676,6 +3994,11 @@ static void init_log()
 		ha_bit_set(*tmp, json_escape_map);
 		tmp++;
 	}
+
+	for (i = 0; i < 0x20; i++)
+		ha_bit_set(i, json_escape_map);
+	for (i = 0x7f; i < 256; i++)
+		ha_bit_set(i, json_escape_map);
 
 	/* initialize the log header encoding map : '{|}"#' should be encoded with
 	 * '#' as prefix, as well as non-printable characters ( <32 or >= 127 ).
@@ -3768,12 +4091,10 @@ void deinit_log_forward()
 {
 	struct proxy *p, *p0;
 
-	p = cfg_log_forward;
 	/* we need to manually clean cfg_log_forward proxy list */
-	while (p) {
-		p0 = p;
-		p = p->next;
-		proxy_drop(p0);
+	list_for_each_entry_safe(p, p0, &cfg_log_forward, el) {
+		LIST_DEL_INIT(&p->el);
+		proxy_drop(p);
 	}
 }
 
@@ -4119,9 +4440,12 @@ size_t sess_build_logline_orig(struct session *sess, struct stream *s,
 				LOGCHAR(' ');
 			}
 			else if (ctx->options & LOG_OPT_ENCODE_CBOR) {
-				ret = cbor_encode_text(&ctx->encode.cbor, tmplog,
-				                       dst + maxsize, tmp->name,
-				                       strlen(tmp->name));
+				if (ctx->options & LOG_OPT_BIN)
+					ret = cbor_encode_text_bin(tmplog, dst + maxsize -1,
+					                           tmp->name, strlen(tmp->name));
+				else
+					ret = cbor_encode_text_hex(tmplog, dst + maxsize - 1,
+					                           tmp->name, strlen(tmp->name));
 				if (ret == NULL)
 					goto out;
 				tmplog = ret;
@@ -5256,7 +5580,7 @@ out:
 
 }
 
-static void do_log_ctx(struct process_send_log_ctx *ctx)
+static void do_log_ctx(struct process_send_log_ctx *ctx, struct list *loggers)
 {
 	struct stream *s = ctx->stream;
 	struct session *sess = ctx->sess;
@@ -5265,7 +5589,10 @@ static void do_log_ctx(struct process_send_log_ctx *ctx)
 	size_t sd_size = 0;
 	int level = -1;
 
-	if (LIST_ISEMPTY(&sess->fe->loggers))
+	if (loggers == NULL)
+		loggers = &sess->fe->loggers;
+
+	if (LIST_ISEMPTY(loggers))
 		return;
 
 	if (s) {
@@ -5292,7 +5619,7 @@ static void do_log_ctx(struct process_send_log_ctx *ctx)
 
 	size = sess_build_logline_orig(sess, s, logline, global.max_syslog_len, &sess->fe->logformat, origin);
 
-	__send_log(ctx, &sess->fe->loggers, &sess->fe->log_tag, level,
+	__send_log(ctx, loggers, &sess->fe->log_tag, level,
 		   logline, size, logline_rfc5424, sd_size);
 }
 
@@ -5312,7 +5639,7 @@ void do_log(struct session *sess, struct stream *s, struct log_orig origin)
 	ctx.sess = sess;
 	ctx.stream = s;
 	ctx.profile = NULL;
-	do_log_ctx(&ctx);
+	do_log_ctx(&ctx, NULL);
 }
 
 /*
@@ -5454,6 +5781,21 @@ void app_log(struct list *loggers, struct buffer *tag, int level, const char *fo
 	va_end(argp);
 
 	__send_log(NULL, loggers, tag, level, logline, data_len, default_rfc5424_sd_log_format, 2);
+}
+
+/*
+ * Same as app_log() but emits the pre-built message <msg> of <len> bytes
+ * as-is (no vsnprintf), so embedded NUL bytes are preserved, which makes
+ * it usable for binary payloads. The send path still strips trailing '\n'
+ * / NUL bytes, so <msg> must be self-terminating by its own encoding and
+ * not carry a meaningful trailing '\n' or NUL.
+ */
+void app_log_raw(struct list *loggers, struct buffer *tag, int level, char *msg, size_t len)
+{
+	if (level < 0 || msg == NULL)
+		return;
+
+	__send_log(NULL, loggers, tag, level, msg, len, default_rfc5424_sd_log_format, 2);
 }
 
 /*
@@ -5791,6 +6133,24 @@ bad_format:
 	return;
 }
 
+/* Replace CR and LF with a space, except the trailing ones (already
+ * dropped by the send path), so a received message cannot create extra
+ * events on the outputs.
+ */
+static void syslog_flatten_message(struct buffer *buf)
+{
+	size_t len = buf->data;
+	size_t i;
+
+	while (len && (buf->area[len - 1] == '\n' || buf->area[len - 1] == 0))
+		len--;
+
+	for (i = 0; i < len; i++) {
+		if (buf->area[i] == '\n' || buf->area[i] == '\r')
+			buf->area[i] = ' ';
+	}
+}
+
 /* helper function for syslog handlers: process input message sent by
  * <saddr> and stored in <buf> according to <frontend> options, and send
  * it to frontend loggers
@@ -5811,6 +6171,8 @@ static void syslog_process_message(struct proxy *frontend, struct listener *l,
 	/* update counters */
 	_HA_ATOMIC_INC(&cum_log_messages);
 	proxy_inc_fe_req_ctr(l, frontend, 0);
+
+	syslog_flatten_message(buf);
 
 	prepare_log_message(buf->area, buf->data, &level, &facility, metadata, &message, &size);
 
@@ -5921,10 +6283,13 @@ static void syslog_io_handler(struct appctx *appctx)
 		goto out;
 	}
 
+	/* Only leave early when no input buffer is available. An empty buffer
+	 * must still reach applet_getchar() below, because it is what reports
+	 * the client's shutdown.
+	 */
 	inbuf = applet_get_inbuf(appctx);
-	if (inbuf == NULL || !applet_input_data(appctx)) {
+	if (inbuf == NULL)
 		goto missing_data;
-	}
 
 	max_accept = l->bind_conf->maxaccept ? l->bind_conf->maxaccept : 1;
 	while (1) {
@@ -6093,7 +6458,6 @@ ssize_t syslog_applet_append_event(void *ctx, struct ist v1, struct ist v2, size
 int cfg_parse_log_forward(const char *file, int linenum, char **args, int kwm)
 {
 	int err_code = ERR_NONE;
-	struct proxy *px;
 	char *errmsg = NULL;
 	const char *err = NULL;
 
@@ -6115,53 +6479,52 @@ int cfg_parse_log_forward(const char *file, int linenum, char **args, int kwm)
 			goto out;
 		}
 
-		px = log_forward_by_name(args[1]);
-		if (px) {
+		curproxy = log_forward_by_name(args[1]);
+		if (curproxy) {
 			ha_alert("Parsing [%s:%d]: log-forward section '%s' has the same name as another log-forward section declared at %s:%d.\n",
-				 file, linenum, args[1], px->conf.file, px->conf.line);
+				 file, linenum, args[1], curproxy->conf.file, curproxy->conf.line);
 			err_code |= ERR_ALERT | ERR_FATAL;
 			goto out;
 		}
 
-		px = proxy_find_by_name(args[1], 0, 0);
-		if (px) {
+		curproxy = proxy_find_by_name(args[1], 0, 0);
+		if (curproxy) {
 			ha_alert("Parsing [%s:%d]: log forward section '%s' has the same name as %s '%s' declared at %s:%d.\n",
-			         file, linenum, args[1], proxy_type_str(px),
-			         px->id, px->conf.file, px->conf.line);
+			         file, linenum, args[1], proxy_type_str(curproxy),
+			         curproxy->id, curproxy->conf.file, curproxy->conf.line);
 			err_code |= ERR_ALERT | ERR_FATAL;
 			goto out;
 		}
 
-		px = proxy_find_by_name(args[1], PR_CAP_DEF, 0);
-		if (px) {
+		curproxy = proxy_find_by_name(args[1], PR_CAP_DEF, 0);
+		if (curproxy) {
 			/* collision with a "defaults" section */
 			ha_warning("Parsing [%s:%d]: log-forward section '%s' has the same name as %s '%s' declared at %s:%d."
 				   " This is dangerous and will not be supported anymore in version 3.3.\n",
-				   file, linenum, args[1], proxy_type_str(px),
-				   px->id, px->conf.file, px->conf.line);
+				   file, linenum, args[1], proxy_type_str(curproxy),
+				   curproxy->id, curproxy->conf.file, curproxy->conf.line);
 			err_code |= ERR_WARN;
 		}
 
-		px = alloc_new_proxy(args[1], PR_CAP_FE, &errmsg);
-		if (!px) {
+		curproxy = alloc_new_proxy(args[1], PR_CAP_FE, &errmsg);
+		if (!curproxy) {
 			ha_alert("Parsing [%s:%d]: %s\n", file, linenum, errmsg);
 			err_code |= ERR_ALERT | ERR_FATAL;
 			goto out;
 		}
 
-		px->next = cfg_log_forward;
-		cfg_log_forward = px;
-		px->conf.file = copy_file_name(file);
-		px->conf.line = linenum;
-		px->mode = PR_MODE_SYSLOG;
-		px->maxconn = 10;
-		px->timeout.client = TICK_ETERNITY;
-		px->accept = frontend_accept;
-		px->default_target = &syslog_applet.obj_type;
-		px->options3 |= PR_O3_LOGF_HOST_FILL;
+		LIST_INSERT(&cfg_log_forward, &curproxy->el);
+		curproxy->conf.file = copy_file_name(file);
+		curproxy->conf.line = linenum;
+		curproxy->mode = PR_MODE_SYSLOG;
+		curproxy->maxconn = 10;
+		curproxy->timeout.client = TICK_ETERNITY;
+		curproxy->accept = frontend_accept;
+		curproxy->default_target = &syslog_applet.obj_type;
+		curproxy->options3 |= PR_O3_LOGF_HOST_FILL;
 	}
 	else if (strcmp(args[0], "maxconn") == 0) {  /* maxconn */
-		if (warnifnotcap(cfg_log_forward, PR_CAP_FE, file, linenum, args[0], " Maybe you want 'fullconn' instead ?"))
+		if (warnifnotcap(curproxy, PR_CAP_FE, file, linenum, args[0], " Maybe you want 'fullconn' instead ?"))
 			err_code |= ERR_WARN;
 
 		if (*(args[1]) == 0) {
@@ -6169,12 +6532,12 @@ int cfg_parse_log_forward(const char *file, int linenum, char **args, int kwm)
 			err_code |= ERR_ALERT | ERR_FATAL;
 			goto out;
 		}
-		cfg_log_forward->maxconn = atol(args[1]);
+		curproxy->maxconn = atol(args[1]);
 		if (alertif_too_many_args(1, file, linenum, args, &err_code))
 			goto out;
 	}
 	else if (strcmp(args[0], "backlog") == 0) {  /* backlog */
-		if (warnifnotcap(cfg_log_forward, PR_CAP_FE, file, linenum, args[0], NULL))
+		if (warnifnotcap(curproxy, PR_CAP_FE, file, linenum, args[0], NULL))
 			err_code |= ERR_WARN;
 
 		if (*(args[1]) == 0) {
@@ -6182,7 +6545,7 @@ int cfg_parse_log_forward(const char *file, int linenum, char **args, int kwm)
 			err_code |= ERR_ALERT | ERR_FATAL;
 			goto out;
 		}
-		cfg_log_forward->backlog = atol(args[1]);
+		curproxy->backlog = atol(args[1]);
 		if (alertif_too_many_args(1, file, linenum, args, &err_code))
 			goto out;
 	}
@@ -6194,8 +6557,8 @@ int cfg_parse_log_forward(const char *file, int linenum, char **args, int kwm)
 
 		cur_arg = 1;
 
-		bind_conf = bind_conf_alloc(cfg_log_forward, file, linenum,
-					    NULL, xprt_get(XPRT_RAW));
+		bind_conf = bind_conf_alloc(curproxy, file, linenum,
+		                            NULL, xprt_get(XPRT_RAW));
 		if (!bind_conf) {
 			ha_alert("parsing [%s:%d] : out of memory error.", file, linenum);
 			err_code |= ERR_ALERT | ERR_FATAL;
@@ -6205,7 +6568,7 @@ int cfg_parse_log_forward(const char *file, int linenum, char **args, int kwm)
 		bind_conf->maxaccept = global.tune.maxaccept ? global.tune.maxaccept : MAX_ACCEPT;
 		bind_conf->accept = session_accept_fd;
 
-		if (!str2listener(args[1], cfg_log_forward, bind_conf, file, linenum, &errmsg)) {
+		if (!str2listener(args[1], curproxy, bind_conf, file, linenum, &errmsg)) {
 			if (errmsg) {
 				indent_msg(&errmsg, 2);
 				ha_alert("parsing [%s:%d] : '%s %s' : %s\n", file, linenum, args[0], args[1], errmsg);
@@ -6237,7 +6600,7 @@ int cfg_parse_log_forward(const char *file, int linenum, char **args, int kwm)
 
 		cur_arg = 1;
 
-		bind_conf = bind_conf_alloc(cfg_log_forward, file, linenum,
+		bind_conf = bind_conf_alloc(curproxy, file, linenum,
 		                            NULL, xprt_get(XPRT_RAW));
 		if (!bind_conf) {
 			ha_alert("parsing [%s:%d] : out of memory error.", file, linenum);
@@ -6247,7 +6610,7 @@ int cfg_parse_log_forward(const char *file, int linenum, char **args, int kwm)
 
 		bind_conf->maxaccept = global.tune.maxaccept ? global.tune.maxaccept : MAX_ACCEPT;
 
-		if (!str2receiver(args[1], cfg_log_forward, bind_conf, file, linenum, &errmsg)) {
+		if (!str2receiver(args[1], curproxy, bind_conf, file, linenum, &errmsg)) {
 			if (errmsg) {
 				indent_msg(&errmsg, 2);
 				ha_alert("parsing [%s:%d] : '%s %s' : %s\n", file, linenum, args[0], args[1], errmsg);
@@ -6269,7 +6632,7 @@ int cfg_parse_log_forward(const char *file, int linenum, char **args, int kwm)
 		while (*args[cur_arg] && (kw = bind_find_kw(args[cur_arg]))) {
 			int ret;
 
-			ret = kw->parse(args, cur_arg, cfg_log_forward, bind_conf, &errmsg);
+			ret = kw->parse(args, cur_arg, curproxy, bind_conf, &errmsg);
 			err_code |= ret;
 			if (ret) {
 				if (errmsg) {
@@ -6297,7 +6660,7 @@ int cfg_parse_log_forward(const char *file, int linenum, char **args, int kwm)
 		}
 	}
 	else if (strcmp(args[0], "log") == 0) {
-		if (!parse_logger(args, &cfg_log_forward->loggers, (kwm == KWM_NO), file, linenum, &errmsg)) {
+		if (!parse_logger(args, &curproxy->loggers, (kwm == KWM_NO), file, linenum, &errmsg)) {
 			ha_alert("parsing [%s:%d] : %s : %s\n", file, linenum, args[0], errmsg);
 			         err_code |= ERR_ALERT | ERR_FATAL;
 			goto out;
@@ -6334,7 +6697,7 @@ int cfg_parse_log_forward(const char *file, int linenum, char **args, int kwm)
 			err_code |= ERR_ALERT | ERR_FATAL;
 			goto out;
 		}
-		cfg_log_forward->timeout.client = MS_TO_TICKS(timeout);
+		curproxy->timeout.client = MS_TO_TICKS(timeout);
 	}
 	else if (strcmp(args[0], "option") == 0) {
 		if (*(args[1]) == '\0') {
@@ -6349,10 +6712,10 @@ int cfg_parse_log_forward(const char *file, int linenum, char **args, int kwm)
 		 * also, cfg_parse_listen_match_option() assumes global curproxy variable points to
 		 * currently evaluated proxy
 		 */
-		curproxy = cfg_log_forward;
+		curproxy = LIST_NEXT(&cfg_log_forward, struct proxy *, el);
 		if (cfg_parse_listen_match_option(file, linenum, kwm, cfg_opts3, &err_code, args,
 		                                  PR_MODE_SYSLOG, PR_CAP_FE,
-		                                  &cfg_log_forward->options3, &cfg_log_forward->no_options3))
+		                                  &curproxy->options3, &curproxy->no_options3))
 			goto out;
 
 		if (err_code & ERR_CODE)
@@ -6377,15 +6740,15 @@ int cfg_parse_log_forward(const char *file, int linenum, char **args, int kwm)
 				goto out;
 			}
 
-			cfg_log_forward->options3 &= ~PR_O3_LOGF_HOST;
-			cfg_log_forward->no_options3 &= ~PR_O3_LOGF_HOST;
+			curproxy->options3 &= ~PR_O3_LOGF_HOST;
+			curproxy->no_options3 &= ~PR_O3_LOGF_HOST;
 
 			switch (kwm) {
 				case KWM_STD:
-					cfg_log_forward->options3 |= value;
+					curproxy->options3 |= value;
 					break;
 				case KWM_NO:
-					cfg_log_forward->no_options3 |= value;
+					curproxy->no_options3 |= value;
 					break;
 				case KWM_DEF: /* already cleared */
 					break;
@@ -6767,6 +7130,107 @@ out:
 	return err_code;
 }
 
+static void log_loggers_free(struct log_loggers *loggers)
+{
+	struct logger *logger, *back;
+
+	list_for_each_entry_safe(logger, back, &loggers->loggers, list) {
+		LIST_DEL_INIT(&logger->list);
+		free_logger(logger);
+	}
+}
+
+/* Deinitialize all known loggers sections */
+static void deinit_log_loggers()
+{
+	struct log_loggers *loggers, *back;
+
+	list_for_each_entry_safe(loggers, back, &log_loggers_list, list) {
+		LIST_DEL_INIT(&loggers->list);
+		log_loggers_free(loggers);
+	}
+}
+
+struct log_loggers *log_loggers_find_by_name(const char *name)
+{
+	struct log_loggers *current;
+
+	list_for_each_entry(current, &log_loggers_list, list) {
+		if (strcmp(current->id, name) == 0)
+			return current;
+	}
+	return NULL;
+}
+
+/*
+ * Parse "loggers" section and save the related loggers information.
+ *
+ * The function returns 0 in success case, otherwise, it returns error
+ * flags.
+ */
+int cfg_parse_log_loggers(const char *file, int linenum, char **args, int kwm)
+{
+	int err_code = ERR_NONE;
+	static struct log_loggers *loggers = NULL;
+	char *errmsg = NULL;
+	const char *err = NULL;
+
+	if (strcmp(args[0], "loggers") == 0) {
+		if (!*args[1]) {
+			ha_alert("parsing [%s:%d] : missing name for loggers section.\n", file, linenum);
+			err_code |= ERR_ALERT | ERR_ABORT;
+			goto out;
+		}
+
+		if (alertif_too_many_args(1, file, linenum, args, &err_code))
+			goto out;
+
+		err = invalid_char(args[1]);
+		if (err) {
+			ha_alert("parsing [%s:%d] : character '%c' is not permitted in '%s' name '%s'.\n",
+			         file, linenum, *err, args[0], args[1]);
+			err_code |= ERR_ALERT | ERR_ABORT;
+			goto out;
+		}
+
+		loggers = log_loggers_find_by_name(args[1]);
+		if (loggers) {
+			ha_alert("Parsing [%s:%d]: loggers section '%s' has the same name as another loggers section declared at %s:%d.\n",
+				 file, linenum, args[1], loggers->conf.file, loggers->conf.line);
+			err_code |= ERR_ALERT | ERR_FATAL;
+			goto out;
+		}
+		loggers = calloc(1, sizeof(*loggers));
+		if (loggers == NULL || !(loggers->id = strdup(args[1]))) {
+			ha_alert("Parsing [%s:%d]: cannot allocate memory for loggers section '%s'.\n",
+				 file, linenum, args[1]);
+			err_code |= ERR_ALERT | ERR_FATAL;
+			goto out;
+		}
+		LIST_INIT(&loggers->loggers);
+		loggers->conf.file = strdup(file);
+		loggers->conf.line = linenum;
+
+		/* add to list */
+		LIST_APPEND(&log_loggers_list, &loggers->list);
+	}
+	else if (strcmp(args[0], "log") == 0) {  /* parse log directive */
+		if (!parse_logger(args, &loggers->loggers, (kwm == KWM_NO), file, linenum, &errmsg)) {
+			ha_alert("parsing [%s:%d] : %s : %s\n", file, linenum, args[0], errmsg);
+			 err_code |= ERR_ALERT | ERR_FATAL;
+			goto out;
+		}
+	}
+	else {
+		ha_alert("parsing [%s:%d] : unknown keyword '%s' in loggers section.\n", file, linenum, args[0]);
+		err_code |= ERR_ALERT | ERR_ABORT;
+		goto out;
+	}
+out:
+	ha_free(&errmsg);
+	return err_code;
+}
+
 /* suitable for use with INITCALL0(STG_PREPARE), may not be used anymore
  * once config parsing has started since it will depend on this.
  *
@@ -6872,16 +7336,21 @@ int postresolve_logger_list(struct proxy *px, struct list *loggers,
 static int postresolve_loggers()
 {
 	struct proxy *px;
+	struct log_loggers *loggers;
 	int err_code = ERR_NONE;
 
 	/* global log directives */
 	err_code |= postresolve_logger_list(NULL, &global.loggers, NULL, NULL);
 	/* proxy log directives */
-	for (px = proxies_list; px; px = px->next)
+	list_for_each_entry(px, &main_proxies, el)
 		err_code |= postresolve_logger_list(px, &px->loggers, "proxy", px->id);
 	/* log-forward log directives */
-	for (px = cfg_log_forward; px; px = px->next)
+	list_for_each_entry(px, &cfg_log_forward, el)
 		err_code |= postresolve_logger_list(NULL, &px->loggers, "log-forward", px->id);
+
+	/* loggers from "loggers" sections */
+	list_for_each_entry(loggers, &log_loggers_list, list)
+		err_code |= postresolve_logger_list(NULL, &loggers->loggers, "loggers", loggers->id);
 
 	return err_code;
 }
@@ -6890,6 +7359,7 @@ static int postresolve_loggers()
 /* config parsers for this section */
 REGISTER_CONFIG_SECTION("log-forward", cfg_parse_log_forward, NULL);
 REGISTER_CONFIG_SECTION("log-profile", cfg_parse_log_profile, NULL);
+REGISTER_CONFIG_SECTION("loggers", cfg_parse_log_loggers, NULL);
 
 static int px_parse_log_steps(char **args, int section_type, struct proxy *curpx,
                               const struct proxy *defpx, const char *file, int line,
@@ -6908,7 +7378,7 @@ static int px_parse_log_steps(char **args, int section_type, struct proxy *curpx
 
 	if (args[1] == NULL) {
 		memprintf(err, "%s: invalid arguments, expects 'all' or a composition of logging"
-		               "steps separated by spaces.",
+		               "steps separated by commas.",
 		          args[0]);
 		goto end;
 	}
@@ -6991,7 +7461,8 @@ static enum act_return do_log_action(struct act_rule *rule, struct proxy *px,
 	ctx.stream = s;
 	ctx.profile = rule->arg.do_log.profile;
 
-	do_log_ctx(&ctx);
+	do_log_ctx(&ctx, rule->arg.do_log.loggers);
+
 	return ACT_RET_CONT;
 }
 
@@ -7015,12 +7486,45 @@ static int do_log_action_check(struct act_rule *rule, struct proxy *px, char **e
 		}
 		rule->arg.do_log.profile = prof;
 	}
+	if (rule->arg.do_log.loggers_names) {
+		rule->arg.do_log.loggers = calloc(1, sizeof(*rule->arg.do_log.loggers));
+
+		if (rule->arg.do_log.loggers == NULL) {
+			memprintf(err, "memory error while parsing loggers for do-log action on %s %s",
+			          proxy_type_str(px), px->id);
+			ha_free(&rule->arg.do_log.loggers_names);
+			return 0;
+		}
+
+		LIST_INIT(rule->arg.do_log.loggers);
+
+		if (!parse_loggers_list(rule->arg.do_log.loggers_names, rule->arg.do_log.loggers, rule->conf.file, rule->conf.line, err)) {
+			memprintf(err, "error while parsing loggers for do-log action on %s %s : %s",
+			          proxy_type_str(px), px->id, *err);
+			ha_free(&rule->arg.do_log.loggers_names);
+			return 0;
+		}
+
+		ha_free(&rule->arg.do_log.loggers_names);
+	}
+
 	return 1; // success
 }
 
 static void do_log_action_release(struct act_rule *rule)
 {
+	struct logger *logger, *back;
+
 	ha_free(&rule->arg.do_log.profile_name);
+	ha_free(&rule->arg.do_log.loggers_names);
+
+	if (rule->arg.do_log.loggers) {
+		list_for_each_entry_safe(logger, back, rule->arg.do_log.loggers, list) {
+			LIST_DEL_INIT(&logger->list);
+			free_logger(logger);
+		}
+		ha_free(&rule->arg.do_log.loggers);
+	}
 }
 
 
@@ -7058,6 +7562,22 @@ enum act_parse_ret do_log_parse_act(enum log_orig_id id,
 			}
 			*orig_arg += 2;
 		}
+		else if (strcmp(args[*orig_arg], "to") == 0) {
+			if (!*args[*orig_arg + 1]) {
+				memprintf(err,
+					  "action '%s': 'to' expects comma separated list of loggers section names.",
+					  args[cur_arg-1]);
+				return ACT_RET_PRS_ERR;
+			}
+			rule->arg.do_log.loggers_names = strdup(args[*orig_arg + 1]);
+			if (!rule->arg.do_log.loggers_names) {
+				memprintf(err,
+					  "action '%s': memory error when setting 'to'",
+				           args[cur_arg-1]);
+				return ACT_RET_PRS_ERR;
+			}
+			*orig_arg += 2;
+		}
 		else
 			break;
 	}
@@ -7081,6 +7601,7 @@ REGISTER_PER_THREAD_FREE(deinit_log_buffers);
 
 REGISTER_POST_DEINIT(deinit_log_forward);
 REGISTER_POST_DEINIT(deinit_log_profiles);
+REGISTER_POST_DEINIT(deinit_log_loggers);
 REGISTER_POST_DEINIT(deinit_log_origins);
 
 /*

@@ -39,7 +39,6 @@
 #include <haproxy/server.h>
 #include <haproxy/session.h>
 #include <haproxy/tcp_rules.h>
-#include <haproxy/tools.h>
 
 static enum act_return tcp_action_attach_srv(struct act_rule *rule, struct proxy *px,
                                              struct session *sess, struct stream *s, int flags)
@@ -908,7 +907,7 @@ static struct action_kw_list http_req_actions = {ILH, {
 	{ "set-src",      tcp_parse_set_src_dst },
 	{ "set-src-port", tcp_parse_set_src_dst },
 	{ "set-tos",      tcp_parse_set_tos     }, // DEPRECATED, see set-fc-tos
-	{ "silent-drop",  tcp_parse_silent_drop },
+	{ "silent-drop",  tcp_parse_silent_drop, KWF_ACCESS_CTRL },
 	{ /* END */ }
 }};
 

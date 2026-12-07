@@ -1,7 +1,7 @@
                 -----------------------------------------------
                                    HTX API
-                                  Version 1.1
-                          ( Last update: 2021-02-24 )
+                                  Version 1.3
+                          ( Last update: 2026-09-15 )
                 -----------------------------------------------
                           Author : Christopher Faulet
                       Contact : cfaulet at haproxy dot com
@@ -157,18 +157,26 @@ continuous again.
 
 An HTX block can be as well a start-line as a header, a body part or a
 trailer. For all these types of block, a payload is attached to the block. It
-can also be a marker, the end-of-headers or end-of-trailers. For these blocks,
-there is no payload but it counts for a byte. It is important to not skip it
-when data are forwarded.
+can also be a marker, the end-of-headers, the end-of-trailers, or a no-op
+block. For these blocks, there is no payload but it counts for a byte. It is
+important to not skip it when data are forwarded.
 
 As already said, a block is composed of metadata and a payload. Metadata are
-stored in the blocks part and are composed of 2 fields :
+stored in the blocks part and are composed of 3 fields :
 
     - info : It a 32 bits field containing the block's type on 4 bits followed
              by the payload length. See below for details.
 
     - addr : The payload's address, if any, relatively to the beginning the
-             array used to store part of the HTTP message itself.
+             array used to store part of the HTTP message itself. It is a 28
+             bits field, so the payloads part cannot exceed 256 MB. This is
+             enforced at configuration parsing time by limiting the buffer size
+             when HTTP is used.
+
+    - flags: A 4 bits field containing flags about the block itself
+             (HTX_BLK_FL_*). For now, only HTX_BLK_FL_EOM is defined. See
+             below for details. HTX_BLK_FL_NONE may be used to state no flag is
+             set.
 
 
   * Block's info representation :
@@ -190,6 +198,8 @@ Supported types are :
     - 0100  (4) : A data block
     - 0101  (5) : A trailer block
     - 0110  (6) : The end-of-trailers marker
+    - 0111  (7) : A raw data block (tunneled data)
+    - 1000  (8) : A no-op block
     - 1111 (15) : An unused block
 
 Other types are unused for now and reserved for futur extensions.
@@ -203,6 +213,10 @@ An HTX message is typically composed of following blocks, in this order :
     - zero or more trailer blocks (optional)
     - an end-of-trailers marker (optional but always set if there is at least
       one trailer block)
+    - zero or more no-op blocks (allowed anywhere in the message, but in
+      practice only added to carry the EOM flag on an otherwise empty message)
+    - zero or more raw data blocks (only for tunneled messages, always after
+      the end of the message)
 
 Only one HTTP request at a time can be stored in an HTX message. For HTTP
 response, it is more complicated. Only one "final" response can be stored in an
@@ -210,13 +224,30 @@ HTX message. It is a response with status-code 101 or greater or equal to
 200. But it may be preceded by several 1xx informational responses. Such
 responses are part of the same HTX message.
 
-When the end of the message is reached a special flag is set on the message
-(HTX_FL_EOM). It means no more data are expected for this message, except
-tunneled data. But tunneled data will never be mixed with message data to avoid
-ambiguities. Thus once the flag marking the end of the message is set, it is
-easy to know the message ends. The end is reached if the HTX message is empty or
-on the tail HTX block in the HTX message. Once all blocks of the HTX message are
-consumed, tunneled data, if any, may be transferred.
+When the end of the message is reached, the HTX_BLK_FL_EOM flag is set on the
+last block of the message. It means no more data are expected for this message,
+except tunneled data. Only an EOH, an EOT, a DATA or a NOOP block may carry this
+flag, because only these blocks may end a message. If the message is empty, a
+NOOP block is added to carry the flag.
+
+Nothing must ever be added in a message already ended, except tunneled data. A
+dedicated block type, RAW_DATA, is used for them. This way, HTTP data and
+tunneled data are never mixed and remain distinguishable. Any other addition in
+a message already ended is a bug, and the HTX API will crash on such attempt.
+The only exception is the insertion of a header or a trailer, which are moved at
+the right place, before the corresponding end-of marker (see section 4.3).
+
+Because RAW_DATA blocks may only be found after the end of the message, testing
+the tail block is enough to know whether a message is finished or not. Either it
+carries the EOM flag, or it is a RAW_DATA block, in which case the end of the
+message was necessarily seen before. Beware, in this last case, the block
+carrying the flag may have already been consumed. An HTX message is a partial
+and stateless representation of an HTTP message: producers and consumers must
+keep their own state to remember what they already saw.
+
+htx_set_eom() must always be used to report the end of the message and
+htx_msg_ended() to test it. The flag must never be set by hand, except by the
+HTX API itself.
 
 
 3.1. The start-line
@@ -266,12 +297,18 @@ The payload body of an HTTP message is stored as DATA blocks in the HTX
 message. For HTTP/1 messages, it is the message body without the chunks
 formatting, if any. For HTTP/2, it is the payload of DATA frames.
 
-The DATA blocks are the only HTX blocks that may be partially processed (copied
-or removed). All other types of block must be entirely processed. This means
-DATA blocks can be resized.
+Tunneled data are not part of the HTTP message. They are stored in RAW_DATA
+blocks, to never be mixed with the message data. From the HTX point of view,
+both are handled the same way. Only the type differs, so that consumers are able
+to make the difference. htx_is_data_type() may be used for the operations that
+apply to both.
+
+The DATA and RAW_DATA blocks are the only HTX blocks that may be partially
+processed (copied or removed). All other types of block must be entirely
+processed. This means these blocks can be resized.
 
 
-3.4. The end-of markers
+3.4. The end-of markers and the no-op block
 
 These blocks are used to delimit parts of an HTX message. It exists two
 markers :
@@ -279,7 +316,22 @@ markers :
     - end-of-headers (EOH)
     - end-of-trailers (EOT)
 
-EOH is always present in an HTX message. EOT is optional.
+EOH is always present in an HTX message. EOT is optional. However, an EOT block
+is always set if there is at least one trailer block.
+
+The no-op block (NOOP) is a special marker. It carries no data and nothing is
+emitted when a consumer encounters it. But, like the EOH and EOT blocks, its
+size is 1, to be able to wake the endpoint up when it is emitted alone. It may
+carry the EOM flag and it is allowed anywhere in the message. In practice, a
+NOOP block carrying the EOM flag is added by htx_set_eom() to report the end of
+an empty message, because the flag marking the end of the message must be
+carried by a block. It is thus a carrier for "nothing to send but the message
+is over".
+
+As a consequence, an EOT block without the EOM flag is a valid state. It means
+the end of the trailers was reached but the message is not finished and more
+data may follow. Consumers must not rely on an EOT block alone to decide a
+message is ended; they must check the EOM flag instead.
 
 
 4. The HTX API
@@ -322,7 +374,9 @@ Once with an HTX message, following functions may help to process it :
     - htx_free_space() and htx_free_data_space() return, respectively, the total
       free space in an HTX message and the free space available for the payload
       if a new HTX block is stored (so it is the total free space minus the size
-      of an HTX block).
+      of an HTX block). Note htx_free_data_space() returns 0 when there is not
+      even enough room left for a block's metadata. So it cannot be used alone
+      to know whether a zero-sized block may be added.
 
     - htx_is_empty() and htx_is_not_empty() are boolean functions to know if an
       HTX message is empty or not.
@@ -344,13 +398,18 @@ allocated in an HTX message. Then, there is an add function per block's type :
       flags of the start-line must be provided, as well as its three parts
       (method,uri,version or version,status-code,reason).
 
-    - htx_add_header() and htx_add_trailers() are similar. The name and the
+    - htx_add_header() and htx_add_trailer() are similar. The name and the
       value must be provided. The inserted HTX block is returned on success or
-      NULL if an error occurred.
+      NULL if an error occurred. Both functions take care to move the new block
+      at the right place, just before the corresponding end-of marker, so that
+      blocks remain ordered. It means a header or a trailer may be added in a
+      message already ended, the flag marking the end of the message being
+      preserved.
 
-    - htx_add_endof() must be used to add any end-of marker. The block's type
-      (EOH or EOT) must be specified. The inserted HTX block is returned on
-      success or NULL if an error occurred.
+    - htx_add_endof() must be used to add any end-of marker or a no-op block.
+      The block's type (EOH, EOT or NOOP) must be specified. The inserted HTX
+      block is returned on success or NULL if an error occurred. Alternatively,
+      htx_add_noop() is a shortcut to add a NOOP block.
 
     - htx_add_all_headers() and htx_add_all_trailers() add, respectively, a list
       of headers and a list of trailers, followed by the appropriate end-of
@@ -370,17 +429,33 @@ allocated in an HTX message. Then, there is an add function per block's type :
       It tries to insert all the payload, this function returns the inserted
       block on success.  Otherwise it returns NULL.
 
+    - htx_add_raw_data() is the counterpart of htx_add_data() for tunneled
+      data. It adds a RAW_DATA block instead of a DATA one.
+
+    - htx_add_data_type() and htx_add_data_type_atonce() are the generic
+      versions of the three functions above. They take the block type as extra
+      argument, so they are able to add HTTP data as well as tunneled data. The
+      functions above are only thin wrappers on them. Tunneled data are the
+      only data that may be added in a message already ended.
+
+Except for headers, trailers and tunneled data, nothing must be added in a
+message already ended. All these functions will crash on such attempt. The
+message must be fully consumed first. Internally, the HTX API uses unsafe
+versions of some of these functions (prefixed with a double underscore) to
+temporarily add a block after the one carrying the end of the message, before
+moving it at the right place. These versions must never be used outside of the
+HTX API itself.
+
 When an HTX block is added, it is always the last one (the tail). But, if a
 block must be added at a specific place, it is not really handy. 2 functions may
 help (others could be added) :
 
     - htx_add_last_data() adds a DATA block just after all other DATA blocks and
-      before any trailers and EOT marker. It relies on htx_add_data_atonce(), so
-      a defragmentation may be performed.
-
-    - htx_move_blk_before() moves a specific block just after another one. Both
-      blocks must already be in the HTX message and the block to move must
-      always be placed after the "pivot".
+      before any trailers and EOT marker. A defragmentation may be performed.
+      Data may be added this way in a message already ended. In this case, the
+      flag marking the end of the message is transferred on the new block or
+      remains on the last block of the message. This function is dedicated to
+      regular DATA blocks, it must not be used for tunneled data.
 
 Once added, there are three functions to update the block's payload :
 
@@ -421,11 +496,10 @@ Once added, there are three functions to update the block's payload :
       size.
 
     - htx_remove_blk() removes a block from an HTX message. It returns the
-      following block or NULL if it is the tail block.
-
-Finally, a block may be removed using the function htx_remove_blk(). This
-function returns the block following the one removed or NULL if it is the tail
-block.
+      following used block or NULL if it was the tail block. Unused blocks are
+      skipped. In addition, the function takes care to never leave an unused
+      block on the head or on the tail of the message. This is important because
+      the tail block is tested to know whether the message is finished or not.
 
 
 4.4. The HTX start-line
@@ -486,15 +560,21 @@ good candidates to start a loop :
 For all these functions, if the HTX message is empty, -1 is returned for the
 block's position, NULL instead of a block and HTX_BLK_UNUSED for its type.
 
+The head block and the tail block are never unused blocks. htx_remove_blk()
+takes care of that. htx_get_first_blk() skips the unused blocks, if any.
+
 Then to iterate on blocks, foreword or backward :
 
     - htx_get_prev() and htx_get_next() return, respectively, the position of
       the previous block or the next block, given a specific position. Or -1 if
-      an edge is reached.
+      an edge is reached. These functions work on positions only, so an unused
+      block may be returned.
 
     - htx_get_prev_blk() and htx_get_next_blk() return, respectively, the
       previous block or the next one, given a specific block. Or NULL if an edge
-      is reached.
+      is reached. Unlike the functions above, these ones skip the unused blocks.
+      So a used block or NULL is always returned and there is no need to test
+      the block's type against HTX_BLK_UNUSED when looping on an HTX message.
 
 4.6. Access block content and info
 
@@ -515,13 +595,18 @@ block :
 
     - htx_get_blk_value() returns the value of a block, depending on its
       type. For header and trailer blocks, it is the value field. For markers
-      (EOH or EOT), an empty string is returned. For other blocks an ist
+      (EOH, EOT or NOOP), an empty string is returned. For other blocks an ist
       pointing on the block payload is returned.
 
-    - htx_is_unique_blk() may be used to know if a block is the only one
-      remaining inside an HTX message, excluding unused blocks. This function is
-      pretty useful to determine the end of a HTX message, in conjunction with
-      HTX_FL_EOM flag.
+    - htx_msg_ended() may be used to know if the end of the message was
+      reached. It tests the tail block: it must carry the HTX_BLK_FL_EOM flag or
+      be a RAW_DATA block. htx_expect_more() is the opposite function. Note the
+      block carrying the flag may already have been consumed, so this function
+      does not tell whether the flag is still in the HTX message. The sample
+      fetch "internal.htx.has_eom" does.
+
+    - htx_is_data_type() may be used to know if a block type carries a payload
+      that may be partially consumed, i.e. a DATA or a RAW_DATA block.
 
 4.7. Advanced functions
 
@@ -551,20 +636,15 @@ message. These functions are used by HTX analyzers or by multiplexers.
             part can be xferred
           - HTX_XFER_HDRS_ONLY: Only the headers part is xferred
 
-    - htx_xfer_blks() [DEPRECATED] transfers HTX blocks from an HTX message to
-      another, stopping after the first block of a specified type is transferred
-      or when a specific amount of bytes, including meta-data, was moved. If the
-      tail block is a DATA block, it may be partially moved. All other block are
-      transferred at once or kept. This function returns a mixed value, with the
-      last block moved, or NULL if nothing was moved, and the amount of data
-      transferred. When HEADERS or TRAILERS blocks must be transferred, this
-      function transfers all of them. Otherwise, if it is not possible, it
-      triggers an error. It is the caller responsibility to transfer all headers
-      or trailers at once.
+      The destination HTX message must not be a message already ended. Blocks'
+      flags are transferred with the blocks, but only for the blocks that were
+      fully copied.
 
     - htx_append_msg() append an HTX message to another one. All the message is
       copied or nothing. So, if an error occurred, a rollback is performed. This
-      function returns 1 on success and 0 on error.
+      function returns 1 on success and 0 on error. The destination HTX message
+      must not be a message already ended. It remains the caller responsibility
+      to take care the result is still valid.
 
     - htx_reserve_max_data() Reserves the maximum possible size for an HTX data
       block, by extending an existing one or by creating a new one. It returns a
@@ -580,4 +660,11 @@ message. These functions are used by HTX analyzers or by multiplexers.
     - htx_defrag() defragments an HTX message. It removes unused blocks and
       unwraps the payloads part. A temporary buffer is used to do so. This
       function never fails. A referenced block may be provided. If so, the
-      corresponding new block is returned. Otherwise, NULL is returned.
+      corresponding new block is returned. Otherwise, NULL is returned. Note
+      consecutive DATA blocks, as well as consecutive RAW_DATA blocks, are
+      merged during the operation, except the referenced block if any.
+
+    - htx_skip_msg_payload() removes all blocks except the headers part. The
+      trailers are removed too. If the removed part was carrying the end of the
+      message, it is reported again on the remaining part, possibly by adding a
+      NOOP block if the message becomes empty.

@@ -18,6 +18,7 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  */
 
+#include <ctype.h>
 #include <stdlib.h>
 #include <haproxy/api.h>
 #include <haproxy/applet.h>
@@ -587,15 +588,30 @@ int ring_dispatch_messages(struct ring *ring, void *ctx, size_t *ofs_ptr, size_t
 	 * and keep it while being scheduled. Thus instead let's take it the
 	 * first time we enter here so that we have a chance to pass many
 	 * existing messages before grabbing a reference to a location. This
-	 * value cannot be produced after initialization. The first offset
-	 * needs to be taken under isolation as it must not move while we're
-	 * trying to catch it.
+	 * value cannot be produced after initialization. The head must not move
+	 * while we're trying to catch it, and since only a writer holding the
+	 * tail lock may move it, taking that same lock is sufficient here. We
+	 * must not use thread_isolate() for this, as some callers may hold a
+	 * lock (e.g. the sink forward applet holds the sft lock), and isolating
+	 * while holding a lock deadlocks against any thread spinning on it,
+	 * since a spinning thread never becomes harmless.
 	 */
 	if (unlikely(*ofs_ptr == ~0)) {
-		thread_isolate();
+		size_t *tail_ptr = &ring->storage->tail;
+
+		/* grab the tail lock, i.e. atomically set the lock bit on the
+		 * tail offset only if it's not already set, exactly like a
+		 * writer does before recycling the oldest messages.
+		 */
+		tail_ofs = HA_ATOMIC_LOAD(tail_ptr);
+		while (1) {
+			tail_ofs &= ~RING_TAIL_LOCK;
+			if (HA_ATOMIC_CAS(tail_ptr, &tail_ofs, tail_ofs | RING_TAIL_LOCK))
+				break;
+			__ha_cpu_relax();
+		}
 
 		head_ofs = HA_ATOMIC_LOAD(&ring->storage->head);
-		tail_ofs = ring_tail(ring);
 
 		if (flags & RING_WF_SEEK_NEW) {
 			/* going to the end means looking at tail-1 */
@@ -604,13 +620,18 @@ int ring_dispatch_messages(struct ring *ring, void *ctx, size_t *ofs_ptr, size_t
 				head_ofs -= ring_size;
 		}
 
-		/* reserve our slot here (inc readers count) */
+		/* reserve our slot here (inc readers count). The byte may still
+		 * be seen as RING_WRITING_SIZE by a writer which released the
+		 * tail lock and is still copying its payload, hence the retry
+		 * on values above RING_MAX_READERS.
+		 */
 		do {
 			readers = _HA_ATOMIC_LOAD(ring_area + head_ofs);
 		} while ((readers > RING_MAX_READERS ||
 			  !_HA_ATOMIC_CAS(ring_area + head_ofs, &readers, readers + 1)) && __ha_cpu_relax());
 
-		thread_release();
+		/* release the tail lock */
+		HA_ATOMIC_STORE(tail_ptr, tail_ofs);
 
 		/* store this precious offset in our context, and we're done */
 		*ofs_ptr = head_ofs;
@@ -697,6 +718,48 @@ int ring_dispatch_messages(struct ring *ring, void *ctx, size_t *ofs_ptr, size_t
 	return ret;
 }
 
+/* Same as applet_append_line() but sanitises each event before appending it,
+ * so that dumping a ring cannot inject control chars (CR, LF, BS, NUL, ANSI
+ * escapes etc) nor non-ASCII into the operator's terminal, as rings may hold
+ * contents from untrusted sources (forwarded syslog lines, log-format output
+ * emitted without "+E"). For every input byte, control chars are replaced
+ * with '?', and everything else verbatim. This function is selected via
+ * RING_WF_SANITIZE in <ctx->flags>.
+ */
+static ssize_t show_ring_append_sanitized(void *ctx, struct ist v1, struct ist v2, size_t ofs, size_t len, char delim)
+{
+	struct appctx *appctx = ctx;
+	char *p;
+	size_t i;
+
+	if (unlikely(len + 1 > b_size(&trash))) {
+		/* too large a message to ever fit, let's skip it */
+		return -2;
+	}
+
+	chunk_reset(&trash);
+	vp_peek_ofs(v1, v2, ofs, trash.area, len);
+	for (i = 0, p = trash.area; i < len; i++, p++) {
+		if (isblank((unsigned char)*p))
+			*p = ' ';
+		else if (iscntrl((unsigned char)*p) || (unsigned char)*p >= 0x80)
+			*p = '?';
+	}
+	/* the delimiter is always emitted, including when it is a NUL byte
+	 * (option "-0"), otherwise records would be glued together.
+	 */
+	trash.data += len;
+	trash.area[trash.data++] = delim;
+
+	if (applet_putchk(appctx, &trash) == -1) {
+		if (applet_output_data(appctx) > 0)
+			return -1; // buffer is full
+		else
+			return -2; // buffer empty, output will never fit
+	}
+	return len;
+}
+
 /* This function dumps all events from the ring whose pointer is in <p0> into
  * the appctx's output buffer, and takes from <o0> the seek offset into the
  * buffer's history (0 for oldest known event). It looks at <i0> for boolean
@@ -710,20 +773,37 @@ int cli_io_handler_show_ring(struct appctx *appctx)
 {
 	struct show_ring_ctx *ctx = appctx->svcctx;
 	struct ring *ring = ctx->ring;
+	const struct stream *s = appctx_strm(appctx);
+	const int timeout = s->sess->fe->timeout.client;
 	size_t last_ofs;
-	size_t ofs;
+	size_t ofs, processed;
 	int ret;
 
 	MT_LIST_DELETE(&appctx->wait_entry);
 
-	ret = ring_dispatch_messages(ring, appctx, &ctx->ofs, &last_ofs, ctx->flags, applet_append_line,
-				     (ctx->flags & RING_WF_END_ZERO) ? 0 : '\n', NULL);
+	ret = ring_dispatch_messages(ring, appctx, &ctx->ofs, &last_ofs, ctx->flags,
+				     (ctx->flags & RING_WF_SANITIZE) ? show_ring_append_sanitized : applet_append_line,
+				     (ctx->flags & RING_WF_END_ZERO) ? 0 : '\n', &processed);
 
 	if (ret && (ctx->flags & RING_WF_WAIT_MODE)) {
-		/* we've drained everything and are configured to wait for more
-		 * data or an event (keypress, close)
+		if (appctx->cli_ctx.cmd_flags & CLI_CMD_FL_UNINTR) {
+			/* for uninterruptible CLI mode, set inactivity timeout when
+			 * peer is disconnected, or refresh it when new events have
+			 * been retrieved. Note that this requires a non null timeout
+			 * value, otherwise uninterruptible mode won't be activated.
+			 */
+			if (se_fl_test(appctx->sedesc, SE_FL_SHW) && !tick_isset(appctx->t->expire))
+				appctx->t->expire = tick_add_ifset(now_ms, timeout);
+			else if (tick_isset(appctx->t->expire) && processed)
+				appctx->t->expire = tick_add_ifset(now_ms, timeout);
+		}
+
+		/* Everything is drained but wait mode is active. Register on
+		 * new events if peer still connected or if an inactivity
+		 * timeout is set and not yet expired.
 		 */
-		if (!b_data(&appctx->inbuf) && !se_fl_test(appctx->sedesc, SE_FL_SHW)) {
+		if ((!b_data(&appctx->inbuf) && !se_fl_test(appctx->sedesc, SE_FL_SHW)) ||
+		    (tick_isset(appctx->t->expire) && !tick_is_expired(appctx->t->expire, now_ms))) {
 			/* let's be woken up once new data arrive */
 			MT_LIST_APPEND(&ring->waiters, &appctx->wait_entry);
 			ofs = ring_tail(ring);
@@ -741,6 +821,9 @@ int cli_io_handler_show_ring(struct appctx *appctx)
 		b_reset(&appctx->inbuf);
 		applet_fl_clr(appctx, APPCTX_FL_INBLK_FULL);
 	}
+	else {
+		appctx->t->expire = TICK_ETERNITY;
+	}
 
 	applet_will_consume(appctx);
 	applet_expect_no_data(appctx);
@@ -755,6 +838,7 @@ void cli_io_release_show_ring(struct appctx *appctx)
 	size_t ofs = ctx->ofs;
 
 	ring_detach_appctx(ring, appctx, ofs);
+	cli_dec_unintr(appctx);
 }
 
 /* Returns the MAXIMUM payload len that could theoretically fit into the ring

@@ -24,17 +24,16 @@
 #include <haproxy/session.h>
 #include <haproxy/tcp_rules.h>
 #include <haproxy/thread.h>
-#include <haproxy/tools.h>
 #include <haproxy/trace.h>
 #include <haproxy/vars.h>
 
 
 DECLARE_TYPED_POOL(pool_head_session, "session", struct session);
-DECLARE_TYPED_POOL(pool_head_sess_priv_conns, "session priv conns list", struct sess_priv_conns);
+DECLARE_TYPED_POOL(pool_head_sess_priv_conns, "sess_priv_conns", struct sess_priv_conns);
 
 int conn_complete_session(struct connection *conn);
 
-static const struct trace_event sess_trace_events[] = {
+static const struct trace_event sess_trace_events[] __maybe_unused = {
 #define           SESS_EV_NEW       (1ULL <<  0)
 	{ .mask = SESS_EV_NEW,      .name = "sess_new",     .desc = "new session creation" },
 #define           SESS_EV_END       (1ULL <<  1)
@@ -43,6 +42,8 @@ static const struct trace_event sess_trace_events[] = {
 	{ .mask = SESS_EV_ERR,      .name = "sess_err",     .desc = "session error" },
 	{ }
 };
+
+#if defined(USE_TRACE)
 
 static const struct name_desc sess_trace_lockon_args[4] = {
 	/* arg1 */ { /* already used by the session */ },
@@ -62,6 +63,8 @@ static struct trace_source trace_sess __read_mostly = {
 
 #define TRACE_SOURCE &trace_sess
 INITCALL1(STG_REGISTER, trace_register_source, TRACE_SOURCE);
+
+#endif /* USE_TRACE */
 
 /* Create a a new session and assign it to frontend <fe>, listener <li>,
  * origin <origin>, set the current date and clear the stick counters pointers.
@@ -394,6 +397,15 @@ int session_accept_fd(struct connection *cli_conn)
 	/* SESS_FL_RELEASE_LI must not be set here as listener_release() is
 	 * called manually for all errors.
 	 */
+	if (cli_conn->mux) {
+		/* This is a reverse connection; session_free() will destroy it
+		 * and release cli_conn as well, that's why we cannot factor
+		 * the session_free() call and exit early.
+		 */
+		session_free(sess);
+		goto out_release_listener;
+	}
+
 	session_free(sess);
 
  out_free_conn:
@@ -407,6 +419,7 @@ int session_accept_fd(struct connection *cli_conn)
 
 	/* Mux is already initialized for active reversed connection. */
 	conn_release(cli_conn);
+ out_release_listener:
 	listener_release(l);
 	return ret;
 }

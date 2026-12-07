@@ -24,9 +24,11 @@
 #include <haproxy/stream.h>
 #include <haproxy/tcp_rules.h>
 #include <haproxy/time.h>
-#include <haproxy/tools.h>
 
-const char *bwlim_flt_id = "bandwidth limitation filter";
+const char *bwlim_in_flt_id = "input bandwidth limitation filter";
+const char *bwlim_out_flt_id = "output bandwidth limitation filter";
+const char *bwlim_in_filter_cls_name = "bwlim-in";
+const char *bwlim_out_filter_cls_name = "bwlim-out";
 
 struct flt_ops bwlim_ops;
 
@@ -157,9 +159,8 @@ static int bwlim_apply_limit(struct filter *filter, struct channel *chn, unsigne
 		 */
 		ret = tokens;
 		if (tokens < conf->min_size) {
-			ret = (chn_prod(chn)->flags & (SC_FL_EOI|SC_FL_EOS|SC_FL_ABRT_DONE))
-				? MIN(len, conf->min_size)
-				: conf->min_size;
+			/* The burst must never exceed the amount of pending data (<len>) */
+			ret = MIN(len, conf->min_size);
 
 			if (ret <= remain)
 				wait = div64_32((uint64_t)(ret - tokens) * period * users + limit * factor - 1, limit * factor);
@@ -374,7 +375,11 @@ static enum act_return bwlim_set_limit(struct act_rule *rule, struct proxy *px,
 	int opt;
 
 	list_for_each_entry(filter, &s->strm_flt.filters, list) {
-		if (FLT_ID(filter) == bwlim_flt_id && FLT_CONF(filter) == conf) {
+		if (FLT_ID(filter) == bwlim_in_flt_id && FLT_CONF(filter) == conf) {
+			st = filter->ctx;
+			break;
+		}
+		if (FLT_ID(filter) == bwlim_out_flt_id && FLT_CONF(filter) == conf) {
 			st = filter->ctx;
 			break;
 		}
@@ -402,6 +407,11 @@ static enum act_return bwlim_set_limit(struct act_rule *rule, struct proxy *px,
 		if (!ts)
 			goto end;
 
+		/* release any entry held by a previous execution of the action
+		 * on the same stream, otherwise its reference would be leaked.
+		 */
+		if (st->ts)
+			stktable_touch_local(t, st->ts, 1);
 		st->ts = ts;
 		st->rule = rule;
 	}
@@ -437,6 +447,20 @@ static enum act_return bwlim_set_limit(struct act_rule *rule, struct proxy *px,
 	return ACT_RET_CONT;
 }
 
+/* Match callback for flt_find_conf() in check_bwlim_action(): matches the
+ * bwlim filter configurations with the name <data>.
+ */
+static int bwlim_find_flt(struct flt_conf *fconf, void *data)
+{
+	struct bwlim_config *conf;
+	const char *name = data;
+
+	if (fconf->id != bwlim_in_flt_id && fconf->id != bwlim_out_flt_id)
+		return 0;
+	conf = fconf->conf;
+	return (conf && strcmp(name, conf->name) == 0);
+}
+
 /* Check function for "set-bandwidth-limit" action. It returns 1 on
  * success. Otherwise, it returns 0 and <err> is filled.
  */
@@ -446,19 +470,13 @@ int check_bwlim_action(struct act_rule *rule, struct proxy *px, char **err)
 	struct bwlim_config *conf = NULL;
 	unsigned int where;
 
-	list_for_each_entry(fconf, &px->filter_configs, list) {
-		conf = NULL;
-		if (fconf->id == bwlim_flt_id) {
-			conf = fconf->conf;
-			if (strcmp(rule->arg.act.p[0], conf->name) == 0)
-				break;
-		}
-	}
-	if (!conf) {
+	fconf = flt_find_conf(px, NULL, FLT_SIDE_GLOBAL, bwlim_find_flt, rule->arg.act.p[0]);
+	if (!fconf) {
 		memprintf(err, "unable to find bwlim filter '%s' referenced by set-bandwidth-limit rule",
 			  (char *)rule->arg.act.p[0]);
 		return 0;
 	}
+	conf = fconf->conf;
 
 	if ((conf->flags & BWLIM_FL_SHARED) && rule->arg.act.p[1]) {
 		memprintf(err, "set-bandwidth-limit rule cannot define a limit for a shared bwlim filter");
@@ -731,6 +749,16 @@ INITCALL1(STG_REGISTER, tcp_res_cont_keywords_register, &tcp_res_cont_actions);
 INITCALL1(STG_REGISTER, http_req_keywords_register, &http_req_actions);
 INITCALL1(STG_REGISTER, http_res_keywords_register, &http_res_actions);
 
+static int bwlim_find_flt_by_name(struct flt_conf *fconf, void *data)
+{
+	if (fconf->id == bwlim_in_flt_id || fconf->id == bwlim_out_flt_id) {
+		struct bwlim_config *conf = fconf->conf;
+		const char *name = data;
+
+		return (strcmp(name, conf->name) == 0);
+	}
+	return 0;
+}
 
 /* Generic function to parse bandwidth limitation filter configurartion. It
  * Returns -1 on error and 0 on success. It handles configuration for per-stream
@@ -739,7 +767,6 @@ INITCALL1(STG_REGISTER, http_res_keywords_register, &http_res_actions);
 static int parse_bwlim_flt(char **args, int *cur_arg, struct proxy *px, struct flt_conf *fconf,
 			   char **err, void *private)
 {
-	struct flt_conf *fc;
 	struct bwlim_config *conf;
 	int shared, per_stream;
 	int pos = *cur_arg + 1;
@@ -755,24 +782,19 @@ static int parse_bwlim_flt(char **args, int *cur_arg, struct proxy *px, struct f
 		memprintf(err, "'%s' : a name is expected as first argument ", args[*cur_arg]);
 		goto error;
 	}
-	conf->flags = BWLIM_FL_NONE;
+	conf->flags = ((fconf->id == bwlim_in_flt_id) ? BWLIM_FL_IN : BWLIM_FL_OUT);
 	conf->name = strdup(args[pos]);
 	if (!conf->name) {
 		memprintf(err, "%s: out of memory", args[*cur_arg]);
 		goto error;
 	}
 
-	list_for_each_entry(fc, &px->filter_configs, list) {
-		if (fc->id == bwlim_flt_id) {
-			struct bwlim_config *c = fc->conf;
-
-			if (strcmp(conf->name, c->name) == 0) {
-				memprintf(err, "bwlim filter '%s' already declared for proxy '%s'\n",
-					  conf->name, px->id);
-				goto error;
-			}
-		}
+	if (flt_find_conf(px, NULL, FLT_SIDE_GLOBAL, bwlim_find_flt_by_name, conf->name)) {
+		memprintf(err, "bwlim filter '%s' already declared for proxy '%s'\n",
+			  conf->name, px->id);
+		goto error;
 	}
+
 	shared = per_stream = 0;
 	pos++;
 	while (*args[pos]) {
@@ -911,8 +933,6 @@ static int parse_bwlim_flt(char **args, int *cur_arg, struct proxy *px, struct f
 		}
 	}
 	else {
-		/* Per-stream: limit downloads only for now */
-		conf->flags |= BWLIM_FL_OUT;
 		if (!conf->period) {
 			memprintf(err, "'%s' : <default-period> option is missing", args[*cur_arg]);
 			goto error;
@@ -924,7 +944,7 @@ static int parse_bwlim_flt(char **args, int *cur_arg, struct proxy *px, struct f
 	}
 
 	*cur_arg = pos;
-	fconf->id   = bwlim_flt_id;
+	fconf->name = conf->name;
 	fconf->ops  = &bwlim_ops;
 	fconf->conf = conf;
 	return 0;
@@ -946,30 +966,65 @@ static int parse_bwlim_flt(char **args, int *cur_arg, struct proxy *px, struct f
 static int parse_bwlim_in_flt(char **args, int *cur_arg, struct proxy *px, struct flt_conf *fconf,
 			      char **err, void *private)
 {
-	int ret;
-
-	ret = parse_bwlim_flt(args, cur_arg, px, fconf, err, private);
-	if (!ret) {
-		struct bwlim_config *conf = fconf->conf;
-
-		conf->flags |= BWLIM_FL_IN;
-	}
-
-	return ret;
+	fconf->id = bwlim_in_flt_id;
+	return parse_bwlim_flt(args, cur_arg, px, fconf, err, private);
 }
 
 static int parse_bwlim_out_flt(char **args, int *cur_arg, struct proxy *px, struct flt_conf *fconf,
 			       char **err, void *private)
 {
-	int ret;
+	fconf->id = bwlim_out_flt_id;
+	return parse_bwlim_flt(args, cur_arg, px, fconf, err, private);
+}
 
-	ret = parse_bwlim_flt(args, cur_arg, px, fconf, err, private);
-	if (!ret) {
-		struct bwlim_config *conf = fconf->conf;
+static int bwlim_flt_parse_instance(const char *kw, char **args, struct proxy *px, struct filter_instance *inst, char **err)
+{
+	char *fargs[MAX_LINE_ARGS+1];
+	int i, ret, cur_arg;
 
-		conf->flags |= BWLIM_FL_OUT;
+	fargs[0] = (char *)kw;
+	fargs[1] = (char *)inst->id;
+	for (i = 0; args[i] && *args[i]; i++)
+		fargs[i+2] = args[i];
+	fargs[i+2] = "";
+
+	cur_arg = 0;
+	ret = parse_bwlim_flt(fargs, &cur_arg, px, inst->fconf, err, NULL);
+	if (ret == 0 && *fargs[cur_arg]) {
+		memprintf(err, "'filter-config %s' : unknown keyword '%s'", inst->class->name, fargs[cur_arg]);
+		ret = -1;
 	}
 	return ret;
+}
+
+/* Parse the arguments of a "bwlim-in" filter instance. the bandwith limitation
+ * name is the instance id. It relies on bwlim_flt_parse_instance().
+ * Returns 0 on success, < 0 on error.
+ */
+int bwlim_in_flt_parse_instance(char **args, struct proxy *px, struct filter_instance *inst, char **err)
+{
+	if (flt_find_instance(px, &flt_bwlim_out_cls, inst->id)) {
+		memprintf(err, "bwlim filter '%s' already declared for proxy '%s'\n", inst->id, px->id);
+		return -1;
+	}
+
+	inst->fconf->id = bwlim_in_flt_id;
+	return bwlim_flt_parse_instance("bwlim-in", args, px, inst, err);
+}
+
+/* Parse the arguments of a "bwlim-out" filter instance. the bandwith limitation
+ * name is the instance id. It relies on bwlim_flt_parse_instance().
+ * Returns 0 on success, < 0 on error.
+ */
+int bwlim_out_flt_parse_instance(char **args, struct proxy *px, struct filter_instance *inst, char **err)
+{
+	if (flt_find_instance(px, &flt_bwlim_in_cls, inst->id)) {
+		memprintf(err, "bwlim filter '%s' already declared for proxy '%s'\n", inst->id, px->id);
+		return -1;
+	}
+
+	inst->fconf->id = bwlim_out_flt_id;
+	return bwlim_flt_parse_instance("bwlim-out", args, px, inst, err);
 }
 
 /* Declare the filter parser for "trace" keyword */

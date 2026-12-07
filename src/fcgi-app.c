@@ -26,7 +26,6 @@
 #include <haproxy/server-t.h>
 #include <haproxy/session.h>
 #include <haproxy/sink.h>
-#include <haproxy/tools.h>
 
 
 /* Global list of all FCGI applications */
@@ -34,6 +33,12 @@ static struct fcgi_app *fcgi_apps = NULL;
 
 struct flt_ops fcgi_flt_ops;
 const char *fcgi_flt_id = "FCGI filter";
+const char *fcgi_filter_cls_name = "fcgi";
+
+/* The fcgi-app filter was implicitly declared (ie without the filter keyword,
+ * via use-fcgi-app).
+ */
+#define FCGI_FLT_F_IMPLICIT_DECL 0x00000001
 
 DECLARE_STATIC_TYPED_POOL(pool_head_fcgi_flt_ctx, "fcgi_flt_ctx", struct fcgi_flt_ctx);
 DECLARE_STATIC_TYPED_POOL(pool_head_fcgi_param_rule, "fcgi_param_rule", struct fcgi_param_rule);
@@ -80,11 +85,8 @@ struct fcgi_flt_conf *find_px_fcgi_conf(struct proxy *px)
 {
 	struct flt_conf *fconf;
 
-	list_for_each_entry(fconf, &px->filter_configs, list) {
-		if (fconf->id == fcgi_flt_id)
-			return fconf->conf;
-	}
-	return NULL;
+	fconf = flt_find_conf(px, fcgi_flt_id, FLT_SIDE_REQ, NULL, NULL);
+	return fconf ? fconf->conf : NULL;
 }
 
 struct fcgi_flt_ctx *find_strm_fcgi_ctx(struct stream *s)
@@ -205,13 +207,43 @@ static void fcgi_flt_deinit(struct proxy *px, struct flt_conf *fconf)
 	free(fcgi_conf);
 }
 
+/* Context for fcgi_flt_check_one() */
+struct fcgi_flt_check_ctx {
+	struct proxy *px;
+	struct flt_conf *fconf;
+	struct fcgi_flt_conf *fcgi_conf;
+};
+
+/* Checks the fcgi filter <f> against the fcgi filter being checked. There must
+ * be only one fcgi-app per backend. The position of implicitly declared
+ * filters is automatically ordered, no error is reported for them.
+ * Returns -1 on error, 0 otherwise.
+ */
+static int fcgi_flt_check_one(struct flt_conf *f, void *data)
+{
+	struct fcgi_flt_check_ctx *ctx = data;
+
+	/* This is the current FCGI filter */
+	if (f == ctx->fconf)
+		return 0;
+
+	/* Having several fcgi filters on the same proxy is not supported*/
+	if (f->id == ctx->fconf->id) {
+		ha_alert("proxy '%s' : only one fcgi-app supported per backend.\n",
+			 ctx->px->id);
+		return -1;
+	}
+
+	return 0;
+}
+
 static int fcgi_flt_check(struct proxy *px, struct flt_conf *fconf)
 {
 	struct fcgi_flt_conf  *fcgi_conf = fconf->conf;
 	struct fcgi_rule_conf *crule, *back;
 	struct fcgi_rule *rule = NULL;
-	struct flt_conf *f;
 	char *errmsg = NULL;
+	struct fcgi_flt_check_ctx ctx = { .px = px, .fconf = fconf, .fcgi_conf = fcgi_conf };
 
 	fcgi_conf->app = fcgi_app_find_by_name(fcgi_conf->name);
 	if (!fcgi_conf->app) {
@@ -220,24 +252,8 @@ static int fcgi_flt_check(struct proxy *px, struct flt_conf *fconf)
 		goto err;
 	}
 
-	list_for_each_entry(f, &px->filter_configs, list) {
-		if (f->id == http_comp_req_flt_id || f->id == http_comp_res_flt_id ||
-		    f->id == cache_store_flt_id)
-			continue;
-		else if ((f->id == fconf->id) && f->conf != fcgi_conf) {
-			ha_alert("proxy '%s' : only one fcgi-app supported per backend.\n",
-				 px->id);
-			goto err;
-		}
-		else if (f->id != fconf->id) {
-			/* Implicit declaration is only allowed with the
-			 * compression and cache. For other filters, an implicit
-			 * declaration is required. */
-			ha_alert("config: proxy '%s': require an explicit filter declaration "
-				 "to use the fcgi-app '%s'.\n", px->id, fcgi_conf->name);
-			goto err;
-		}
-	}
+	if (flt_foreach_conf(px, FLT_SIDE_REQ, fcgi_flt_check_one, &ctx) < 0)
+		goto err;
 
 	list_for_each_entry_safe(crule, back, &fcgi_conf->app->conf.rules, list) {
 		rule = calloc(1, sizeof(*rule));
@@ -338,7 +354,7 @@ static int fcgi_flt_http_headers(struct stream *s, struct filter *filter, struct
 		sl = http_get_stline(htx);
 		if (s->txn.http->meth != HTTP_METH_HEAD && sl &&
 		    (msg->flags & (HTTP_MSGF_XFER_LEN|HTTP_MSGF_CNT_LEN|HTTP_MSGF_TE_CHNK)) == HTTP_MSGF_XFER_LEN &&
-		    (htx->flags & HTX_FL_EOM)) {
+		    htx_msg_ended(htx)) {
 			struct htx_blk * blk;
 			char *end;
 			size_t len = 0;
@@ -346,10 +362,10 @@ static int fcgi_flt_http_headers(struct stream *s, struct filter *filter, struct
 			for (blk = htx_get_first_blk(htx); blk; blk = htx_get_next_blk(htx, blk)) {
 				enum htx_blk_type type = htx_get_blk_type(blk);
 
-				if (type == HTX_BLK_TLR || type == HTX_BLK_EOT)
-					break;
 				if (type == HTX_BLK_DATA)
 					len += htx_get_blksz(blk);
+				if (type == HTX_BLK_TLR || type == HTX_BLK_EOT || (blk->flags & HTX_BLK_FL_EOM))
+					break;
 			}
 			end = ultoa_o(len, trash.area, trash.size);
 			if (http_add_header(htx, ist("content-length"), ist2(trash.area, end-trash.area), 0)) {
@@ -492,11 +508,19 @@ struct flt_ops fcgi_flt_ops = {
 /**************************************************************************/
 /*********************** FCGI Config parsing ******************************/
 /**************************************************************************/
+static int fcgi_find_flt_by_name(struct flt_conf *fconf, void *data)
+{
+	struct fcgi_flt_conf *fcgi_conf = fconf->conf;
+	const char *name = data;
+
+	return (strcmp(name, fcgi_conf->name) == 0);
+}
+
 static int
 parse_fcgi_flt(char **args, int *cur_arg, struct proxy *px,
 	       struct flt_conf *fconf, char **err, void *private)
 {
-	struct flt_conf *f, *back;
+	struct flt_conf *f;
 	struct fcgi_flt_conf *fcgi_conf = NULL;
 	char *name = NULL;
 	int pos = *cur_arg;
@@ -514,20 +538,20 @@ parse_fcgi_flt(char **args, int *cur_arg, struct proxy *px,
 	pos += 2;
 
 	/* Check if an fcgi-app filter with the same name already exists */
-	list_for_each_entry_safe(f, back, &px->filter_configs, list) {
-		if (f->id != fcgi_flt_id)
-			continue;
+	f = flt_find_conf(px, fcgi_flt_id, FLT_SIDE_GLOBAL, fcgi_find_flt_by_name, name);
+	if (f) {
+		/* Place the filter at its right position */
 		fcgi_conf = f->conf;
-		if (strcmp(name, fcgi_conf->name) != 0) {
+		if (!(fcgi_conf->flags & FCGI_FLT_F_IMPLICIT_DECL)) {
 			fcgi_conf = NULL;
-			continue;
+			memprintf(err, "%s: multiple explicit declarations of the fcgi-app filter '%s'",
+				  px->id, name);
+			goto err;
 		}
 
-		/* Place the filter at its right position */
-		LIST_DELETE(&f->list);
+		flt_conf_delete(f);
 		free(f);
 		ha_free(&name);
-		break;
 	}
 
 	/* No other fcgi-app filter found, create configuration for the explicit one */
@@ -542,6 +566,8 @@ parse_fcgi_flt(char **args, int *cur_arg, struct proxy *px,
 		LIST_INIT(&fcgi_conf->hdr_rules);
 	}
 
+	/* Explicit declaration: clear the implicit flag. */
+	fcgi_conf->flags &= ~FCGI_FLT_F_IMPLICIT_DECL;
 	fconf->id   = fcgi_flt_id;
 	fconf->conf = fcgi_conf;
 	fconf->ops  = &fcgi_flt_ops;
@@ -553,11 +579,51 @@ parse_fcgi_flt(char **args, int *cur_arg, struct proxy *px,
 	return -1;
 }
 
+/* Parse the arguments of a "fcgi" filter instance. The fcgi-app name is the
+ * instance id, it must be set, and no argument is expected.
+ * Returns 0 on success, < 0 on error.
+ */
+int fcgi_flt_parse_instance(char **args, struct proxy *px, struct filter_instance *inst, char **err)
+{
+	struct fcgi_flt_conf *fcgi_conf;
+
+	if (!inst->id) {
+		memprintf(err, "'filter-config %s' : missing filter instance id, the fcgi-app name is expected",
+		          fcgi_filter_cls_name);
+		return -1;
+	}
+	if (*args) {
+		memprintf(err, "'filter-config %s' : unexpected argument '%s'",
+		          fcgi_filter_cls_name, args[0]);
+		return -1;
+	}
+
+	fcgi_conf = calloc(1, sizeof(*fcgi_conf));
+	if (!fcgi_conf) {
+		memprintf(err, "out of memory");
+		return -1;
+	}
+	fcgi_conf->name = strdup(inst->id);
+	if (!fcgi_conf->name) {
+		free(fcgi_conf);
+		memprintf(err, "out of memory");
+		return -1;
+	}
+	LIST_INIT(&fcgi_conf->param_rules);
+	LIST_INIT(&fcgi_conf->hdr_rules);
+
+	inst->fconf->id   = fcgi_flt_id;
+	inst->fconf->conf = fcgi_conf;
+	inst->fconf->ops  = &fcgi_flt_ops;
+	return 0;
+}
+
 /* Parses the "use-fcgi-app" proxy keyword */
 static int proxy_parse_use_fcgi_app(char **args, int section, struct proxy *curpx,
 				    const struct proxy *defpx, const char *file, int line,
 				    char **err)
 {
+	struct filter_instance *finst = NULL;
 	struct flt_conf *fconf = NULL;
 	struct fcgi_flt_conf *fcgi_conf = NULL;
 	int retval = 0;
@@ -574,17 +640,13 @@ static int proxy_parse_use_fcgi_app(char **args, int section, struct proxy *curp
 		goto end;
 	}
 
-	/* check if a fcgi filter was already registered with this name,
-	 * if that's the case, must use it. */
-	list_for_each_entry(fconf, &curpx->filter_configs, list) {
-		if (fconf->id == fcgi_flt_id) {
-			fcgi_conf = fconf->conf;
-			if (fcgi_conf && strcmp((char *)fcgi_conf->name, args[1]) == 0)
-				goto end;
-			memprintf(err, "'%s' : only one fcgi-app supported per backend", args[0]);
-			retval = -1;
+	finst = flt_find_instance(curpx, &flt_fcgi_cls, NULL);
+	if (finst) {
+		if (finst->id && strcmp((char *)finst->id, args[1]) == 0)
 			goto end;
-		}
+		memprintf(err, "'%s' : only one fcgi-app supported per backend", args[0]);
+		retval = -1;
+		goto end;
 	}
 
 	/* Create the FCGI filter config */
@@ -596,6 +658,7 @@ static int proxy_parse_use_fcgi_app(char **args, int section, struct proxy *curp
 		goto err;
 	LIST_INIT(&fcgi_conf->param_rules);
 	LIST_INIT(&fcgi_conf->hdr_rules);
+	fcgi_conf->flags = FCGI_FLT_F_IMPLICIT_DECL; /* implicit declaration */
 
 	/* Register the filter */
 	fconf = calloc(1, sizeof(*fconf));
@@ -604,7 +667,16 @@ static int proxy_parse_use_fcgi_app(char **args, int section, struct proxy *curp
 	fconf->id = fcgi_flt_id;
 	fconf->conf = fcgi_conf;
 	fconf->ops  = &fcgi_flt_ops;
-	LIST_APPEND(&curpx->filter_configs, &fconf->list);
+
+	/* also create the corresponding implicit filter instance. The
+	 * fcgi-app name is used as the instance id, there is no argument.
+	 */
+	if (flt_add_implicit_instance(curpx, &flt_fcgi_cls, args[1], NULL, file, line) < 0) {
+		free(fconf);
+		goto err;
+	}
+
+	flt_conf_add(curpx, fconf);
 
   end:
 	return retval;
@@ -619,48 +691,64 @@ static int proxy_parse_use_fcgi_app(char **args, int section, struct proxy *curp
 }
 
 /* Finishes the parsing of FCGI application of proxies and servers */
-static int cfg_fcgi_apps_postparser()
+/* Performs the FCGI checks on the proxy <px>, during the per-proxy
+ * post-check stage: the FCGI filter requires the HTTP mode, an FCGI server
+ * requires an FCGI app and an FCGI app requires an FCGI server. By default,
+ * for FCGI-ready backends, the HTTP request header names are restricted and
+ * the "delete" policy is set.
+ * Returns a combination of ERR_* flags, ERR_NONE on success.
+ */
+static int postcheck_fcgi_proxy(struct proxy *px)
 {
-	struct fcgi_app *curapp;
-	struct proxy *px;
+	struct fcgi_flt_conf *fcgi_conf = find_px_fcgi_conf(px);
 	struct server *srv;
-	int err_code = 0;
+	int nb_fcgi_srv = 0;
+	int err_code = ERR_NONE;
 
-	for (px = proxies_list; px; px = px->next) {
-		struct fcgi_flt_conf *fcgi_conf = find_px_fcgi_conf(px);
-		int nb_fcgi_srv = 0;
+	if (px->mode != PR_MODE_HTTP && fcgi_conf) {
+		ha_alert("proxy '%s': FCGI application cannot be used in non-HTTP mode.\n",
+			 px->id);
+		err_code |= ERR_ALERT | ERR_FATAL;
+		goto end;
+	}
 
-		if (px->mode != PR_MODE_HTTP && fcgi_conf) {
-			ha_alert("proxy '%s': FCGI application cannot be used in non-HTTP mode.\n",
-				 px->id);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto end;
-		}
+	/* By default, for FCGI-ready backend, HTTP request header names
+	 * are restricted and the "delete" policy is set
+	 */
+	if (fcgi_conf && !(px->options2 & PR_O2_RSTRICT_REQ_HDR_NAMES_MASK))
+		px->options2 |= PR_O2_RSTRICT_REQ_HDR_NAMES_DEL;
 
-		/* By default, for FCGI-ready backend, HTTP request header names
-		 * are restricted and the "delete" policy is set
-		 */
-		if (fcgi_conf && !(px->options2 & PR_O2_RSTRICT_REQ_HDR_NAMES_MASK))
-			px->options2 |= PR_O2_RSTRICT_REQ_HDR_NAMES_DEL;
-
-		for (srv = px->srv; srv; srv = srv->next) {
-			if (srv->mux_proto && isteq(srv->mux_proto->mux_proto, ist("fcgi"))) {
-				nb_fcgi_srv++;
-				if (fcgi_conf)
-					continue;
-				ha_alert("proxy '%s': FCGI server '%s' has no FCGI app configured.\n",
-					 px->id, srv->id);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto end;
-			}
-		}
-		if (fcgi_conf && !nb_fcgi_srv) {
-			ha_alert("proxy '%s': FCGI app configured but no FCGI server found.\n",
-				 px->id);
+	list_for_each_entry(srv, &px->servers, el_px) {
+		if (srv->mux_proto && isteq(srv->mux_proto->mux_proto, ist("fcgi"))) {
+			nb_fcgi_srv++;
+			if (fcgi_conf)
+				continue;
+			ha_alert("proxy '%s': FCGI server '%s' has no FCGI app configured.\n",
+				 px->id, srv->id);
 			err_code |= ERR_ALERT | ERR_FATAL;
 			goto end;
 		}
 	}
+	if (fcgi_conf && !nb_fcgi_srv) {
+		ha_alert("proxy '%s': FCGI app configured but no FCGI server found.\n",
+			 px->id);
+		err_code |= ERR_ALERT | ERR_FATAL;
+		goto end;
+	}
+
+  end:
+	return err_code;
+}
+
+/* Performs the FCGI checks on the FCGI applications and finishes their
+ * configuration, during the post-check stage. This is more init than a
+ * validity check.
+ * Returns a combination of ERR_* flags, ERR_NONE on success.
+ */
+static int post_check_fcgi_app()
+{
+	struct fcgi_app *curapp;
+	int err_code = ERR_NONE;
 
 	for (curapp = fcgi_apps; curapp != NULL; curapp = curapp->next) {
 		if (!istlen(curapp->docroot)) {
@@ -1102,7 +1190,8 @@ INITCALL1(STG_REGISTER, flt_register_keywords, &filter_kws);
 INITCALL1(STG_REGISTER, hap_register_post_deinit, fcgi_apps_deinit);
 
 REGISTER_CONFIG_SECTION("fcgi-app", cfg_parse_fcgi_app, NULL);
-REGISTER_CONFIG_POSTPARSER("fcgi-apps", cfg_fcgi_apps_postparser);
+REGISTER_POST_PROXY_CHECK(postcheck_fcgi_proxy);
+REGISTER_POST_CHECK(post_check_fcgi_app);
 
 /*
  * Local variables:

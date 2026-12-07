@@ -13,6 +13,7 @@
 #include <import/eb32tree.h>
 #include <haproxy/api.h>
 #include <haproxy/backend.h>
+#include <haproxy/proxy.h>
 #include <haproxy/queue.h>
 #include <haproxy/server-t.h>
 #include <haproxy/task.h>
@@ -560,7 +561,7 @@ static void fwlc_set_server_status_down(struct server *srv)
 			 */
 			struct server *srv2 = p->lbprm.fbck;
 			do {
-				srv2 = srv2->next;
+				srv2 = proxy_next_server(srv2);
 			} while (srv2 &&
 				 !((srv2->flags & SRV_F_BACKUP) &&
 				   srv_willbe_usable(srv2)));
@@ -573,6 +574,13 @@ static void fwlc_set_server_status_down(struct server *srv)
 
 	fwlc_dequeue_srv(srv);
 	fwlc_remove_from_tree(srv);
+
+	/*
+	 * No more active server, we're switching to backups, let's reset
+	 * the smallest key.
+	 */
+	if (!(srv->flags & SRV_F_BACKUP) && !p->srv_act)
+		fwlc_set_seq_and_smallest(&p->lbprm, p->lbprm.lb_seq, FWLC_LBPRM_SEQ(p->lbprm.lb_seq) + 1, 0);
 
 out_update_backend:
 	/* check/update tot_used, tot_weight */
@@ -623,7 +631,7 @@ static void fwlc_set_server_status_up(struct server *srv)
 				 */
 				struct server *srv2 = srv;
 				do {
-					srv2 = srv2->next;
+					srv2 = proxy_next_server(srv2);
 				} while (srv2 && (srv2 != p->lbprm.fbck));
 				if (srv2)
 					p->lbprm.fbck = srv;
@@ -715,7 +723,7 @@ static int fwlc_init_server_tree(struct proxy *p)
 	struct eb_root init_head = EB_ROOT;
 
 	p->lbprm.wdiv = BE_WEIGHT_SCALE;
-	for (srv = p->srv; srv; srv = srv->next) {
+	list_for_each_entry(srv, &p->servers, el_px) {
 		srv->next_eweight = (srv->uweight * p->lbprm.wdiv + p->lbprm.wmult - 1) / p->lbprm.wmult;
 		srv_lb_commit_status(srv);
 	}
@@ -729,7 +737,7 @@ static int fwlc_init_server_tree(struct proxy *p)
 	p->lbprm.fwlc.bck = init_head;
 
 	/* queue active and backup servers in two distinct groups */
-	for (srv = p->srv; srv; srv = srv->next) {
+	list_for_each_entry(srv, &p->servers, el_px) {
 		if (!srv_currently_usable(srv))
 			continue;
 		srv->lb_tree = (srv->flags & SRV_F_BACKUP) ? &p->lbprm.fwlc.bck : &p->lbprm.fwlc.act;
@@ -840,7 +848,7 @@ redo:
 			 * If we have a bigger element than the smallest recorded, and we're up to date,
 			 * update the smallest one.
 			 */
-			if (likely(newcurseq == curseq && FWLC_LBPRM_SMALLEST(newcurseq) < node->key)) {
+			if (likely(!avoided && newcurseq == curseq && FWLC_LBPRM_SMALLEST(newcurseq) < node->key)) {
 				if (fwlc_set_seq_and_smallest(&p->lbprm, curseq, FWLC_LBPRM_SEQ(curseq), node->key) != 0) {
 					curseq = FWLC_LBPRM_SEQ(curseq) | ((uint64_t)node->key << 32);
 					__ha_barrier_store();

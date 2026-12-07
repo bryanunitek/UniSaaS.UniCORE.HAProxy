@@ -44,6 +44,7 @@
 #define COMP_FL_OFFLOAD		0x00000001 /* Compression offload */
 #define COMP_FL_DIR_REQ		0x00000002 /* Compress requests */
 #define COMP_FL_DIR_RES		0x00000004 /* Compress responses */
+#define COMP_FL_DIR_FORCED	0x00000008 /* Compress direction was forced */
 
 struct comp {
 	struct comp_algo *algos_res; /* Algos available for response */
@@ -58,9 +59,6 @@ struct comp {
 struct comp_ctx {
 #if defined(USE_SLZ)
 	struct slz_stream strm;
-	const void *direct_ptr; /* NULL or pointer to beginning of data */
-	int direct_len;         /* length of direct_ptr if not NULL */
-	struct buffer queued;   /* if not null, data already queued */
 #elif defined(USE_ZLIB)
 	z_stream strm; /* zlib stream */
 	void *zlib_deflate_state;
@@ -70,6 +68,16 @@ struct comp_ctx {
 	void *zlib_head;
 #endif
 	int cur_lvl;
+};
+
+/* Content types passed to the algorithms' init() functions, so that they can
+ * adapt their encoding to the contents. Algorithms which don't make any
+ * difference simply ignore them.
+ */
+enum comp_ctype {
+	COMP_CT_GENERIC = 0, /* unknown or binary contents */
+	COMP_CT_TEXT    = 1, /* "text/..." contents */
+	COMP_CT_EVENT   = 2, /* "text/event-stream": small events flushed one at a time */
 };
 
 /* Thanks to MSIE/IIS, the "deflate" name is ambiguous, as according to the RFC
@@ -85,7 +93,7 @@ struct comp_algo {
 	char *ua_name;  /* name for the user-agent */
 	int ua_name_len;
 
-	int (*init)(struct comp_ctx **comp_ctx, int level);
+	int (*init)(struct comp_ctx **comp_ctx, int level, int ctype);
 	int (*add_data)(struct comp_ctx *comp_ctx, const char *in_data, int in_len, struct buffer *out);
 	int (*flush)(struct comp_ctx *comp_ctx, struct buffer *out);
 	int (*finish)(struct comp_ctx *comp_ctx, struct buffer *out);

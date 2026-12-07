@@ -34,7 +34,6 @@
 #include <haproxy/pool.h>
 #include <haproxy/stream.h>
 #include <haproxy/thread.h>
-#include <haproxy/tools.h>
 
 
 #if defined(USE_ZLIB)
@@ -62,7 +61,7 @@ static int global_tune_zlibwindowsize = MAX_WBITS;  /* zlib window size */
 
 unsigned int compress_min_idle = 0;
 
-static int comp_identity_init(struct comp_ctx **comp_ctx, int level);
+static int comp_identity_init(struct comp_ctx **comp_ctx, int level, int ctype);
 static int comp_identity_add_data(struct comp_ctx *comp_ctx, const char *in_data, int in_len, struct buffer *out);
 static int comp_identity_flush(struct comp_ctx *comp_ctx, struct buffer *out);
 static int comp_identity_finish(struct comp_ctx *comp_ctx, struct buffer *out);
@@ -70,23 +69,31 @@ static int comp_identity_end(struct comp_ctx **comp_ctx);
 
 #if defined(USE_SLZ)
 
-static int comp_rfc1950_init(struct comp_ctx **comp_ctx, int level);
-static int comp_rfc1951_init(struct comp_ctx **comp_ctx, int level);
-static int comp_rfc1952_init(struct comp_ctx **comp_ctx, int level);
+static int comp_rfc1950_init(struct comp_ctx **comp_ctx, int level, int ctype);
+static int comp_rfc1951_init(struct comp_ctx **comp_ctx, int level, int ctype);
+static int comp_rfc1952_init(struct comp_ctx **comp_ctx, int level, int ctype);
 static int comp_rfc195x_add_data(struct comp_ctx *comp_ctx, const char *in_data, int in_len, struct buffer *out);
 static int comp_rfc195x_flush(struct comp_ctx *comp_ctx, struct buffer *out);
 static int comp_rfc195x_finish(struct comp_ctx *comp_ctx, struct buffer *out);
 static int comp_rfc195x_end(struct comp_ctx **comp_ctx);
+static int decomp_uslz_init(struct decomp_ctx **decomp_ctx);
+static int decomp_uslz_gzip_init(struct decomp_ctx **decomp_ctx);
+static int decomp_uslz_deflate_init(struct decomp_ctx **decomp_ctx);
+static int decomp_uslz_raw_deflate_init(struct decomp_ctx **decomp_ctx);
+static int decomp_uslz_stream_new(struct decomp_ctx *decomp_ctx);
+static int decomp_uslz_add_data(struct decomp_ctx *decomp_ctx, const char *in_data, int in_len);
+static int decomp_uslz_end(struct decomp_ctx **decomp_ctx);
 
 #elif defined(USE_ZLIB)
 
-static int comp_gzip_init(struct comp_ctx **comp_ctx, int level);
-static int comp_raw_def_init(struct comp_ctx **comp_ctx, int level);
-static int comp_deflate_init(struct comp_ctx **comp_ctx, int level);
+static int comp_gzip_init(struct comp_ctx **comp_ctx, int level, int ctype);
+static int comp_raw_def_init(struct comp_ctx **comp_ctx, int level, int ctype);
+static int comp_deflate_init(struct comp_ctx **comp_ctx, int level, int ctype);
 static int comp_deflate_add_data(struct comp_ctx *comp_ctx, const char *in_data, int in_len, struct buffer *out);
 static int comp_deflate_flush(struct comp_ctx *comp_ctx, struct buffer *out);
 static int comp_deflate_finish(struct comp_ctx *comp_ctx, struct buffer *out);
 static int comp_deflate_end(struct comp_ctx **comp_ctx);
+static int decomp_uslz_not_supported(struct decomp_ctx **decomp_ctx);
 
 #endif /* USE_ZLIB */
 
@@ -104,6 +111,22 @@ const struct comp_algo comp_algos[] =
 	{ "gzip",         4, "gzip",     4, comp_gzip_init,     comp_deflate_add_data,  comp_deflate_flush,  comp_deflate_finish,  comp_deflate_end },
 #endif /* USE_ZLIB */
 	{ NULL,       0, NULL,          0, NULL ,         NULL,              NULL,           NULL,           NULL }
+};
+
+const struct decomp_algo decomp_algos[] =
+{
+#if defined(USE_SLZ)
+	{ "uslz-auto",   9,  "uslz-auto",   9, decomp_uslz_init,  decomp_uslz_stream_new, decomp_uslz_add_data, NULL,  decomp_uslz_end },
+	{ "deflate",     7,  "deflate",     7, decomp_uslz_deflate_init,  decomp_uslz_stream_new, decomp_uslz_add_data, NULL,  decomp_uslz_end },
+	{ "raw-deflate", 11, "deflate",     7, decomp_uslz_raw_deflate_init,  decomp_uslz_stream_new, decomp_uslz_add_data, NULL,  decomp_uslz_end },
+	{ "gzip",        4,  "gzip",        4, decomp_uslz_gzip_init,  decomp_uslz_stream_new, decomp_uslz_add_data, NULL,  decomp_uslz_end },
+#elif defined(USE_ZLIB)
+	{ "uslz-auto",   9,  NULL,          0, decomp_uslz_not_supported, NULL, NULL, NULL, NULL },
+	{ "deflate",     7,  NULL,          0, decomp_uslz_not_supported, NULL, NULL, NULL, NULL },
+	{ "raw-deflate", 11, NULL,          0, decomp_uslz_not_supported, NULL, NULL, NULL, NULL },
+	{ "gzip",        4,  NULL,          0, decomp_uslz_not_supported, NULL, NULL, NULL, NULL },
+#endif /* USE_ZLIB */
+	{ NULL,       0,     NULL,          0, NULL ,                     NULL, NULL, NULL, NULL }
 };
 
 /*
@@ -155,8 +178,28 @@ int comp_append_algo(struct comp_algo **algos, const char *algo)
 	return -1;
 }
 
+int decomp_append_algo(struct decomp_algo **algos, const char *algo)
+{
+	struct decomp_algo *decomp_algo;
+	int i;
+
+	for (i = 0; decomp_algos[i].cfg_name; i++) {
+		if (strcmp(algo, decomp_algos[i].cfg_name) == 0) {
+			decomp_algo = calloc(1, sizeof(*decomp_algo));
+			if (!decomp_algo)
+				return 1;
+			memmove(decomp_algo, &decomp_algos[i], sizeof(struct decomp_algo));
+			decomp_algo->next = *algos;
+			*algos = decomp_algo;
+			return 0;
+		}
+	}
+	return -1;
+}
+
 #if defined(USE_ZLIB) || defined(USE_SLZ)
 DECLARE_STATIC_TYPED_POOL(pool_comp_ctx, "comp_ctx", struct comp_ctx);
+DECLARE_STATIC_TYPED_POOL(pool_decomp_ctx, "decomp_ctx", struct decomp_ctx);
 
 /*
  * Alloc the comp_ctx
@@ -173,11 +216,7 @@ static inline int init_comp_ctx(struct comp_ctx **comp_ctx)
 	*comp_ctx = pool_alloc(pool_comp_ctx);
 	if (*comp_ctx == NULL)
 		return -1;
-#if defined(USE_SLZ)
-	(*comp_ctx)->direct_ptr = NULL;
-	(*comp_ctx)->direct_len = 0;
-	(*comp_ctx)->queued = BUF_NULL;
-#elif defined(USE_ZLIB)
+#if defined(USE_ZLIB)
 	_HA_ATOMIC_ADD(&zlib_used_memory, sizeof(struct comp_ctx));
 	__ha_barrier_atomic_store();
 
@@ -186,6 +225,25 @@ static inline int init_comp_ctx(struct comp_ctx **comp_ctx)
 	strm->zfree = free_zlib;
 	strm->opaque = *comp_ctx;
 #endif
+	return 0;
+}
+
+/*
+ * Alloc the decomp_ctx
+ */
+static inline __maybe_unused int init_decomp_ctx(struct decomp_ctx **decomp_ctx)
+{
+	*decomp_ctx = pool_alloc(pool_decomp_ctx);
+	if (*decomp_ctx == NULL)
+		return -1;
+
+#if defined(USE_SLZ)
+	(*decomp_ctx)->fmt = SLZ_FMT_NONE;
+#endif
+	(*decomp_ctx)->drain_len = 0;
+	(*decomp_ctx)->drain = NULL;
+	(*decomp_ctx)->flags = 0;
+
 	return 0;
 }
 
@@ -206,8 +264,21 @@ static inline int deinit_comp_ctx(struct comp_ctx **comp_ctx)
 #endif
 	return 0;
 }
-#endif
 
+/*
+ * Dealloc the decomp_ctx
+ */
+static inline __maybe_unused int deinit_decomp_ctx(struct decomp_ctx **decomp_ctx)
+{
+	if (!*decomp_ctx)
+		return 0;
+
+	pool_free(pool_decomp_ctx, *decomp_ctx);
+	*decomp_ctx = NULL;
+	return 0;
+}
+
+#endif
 
 /****************************
  **** Identity algorithm ****
@@ -216,7 +287,7 @@ static inline int deinit_comp_ctx(struct comp_ctx **comp_ctx)
 /*
  * Init the identity algorithm
  */
-static int comp_identity_init(struct comp_ctx **comp_ctx, int level)
+static int comp_identity_init(struct comp_ctx **comp_ctx, int level, int ctype)
 {
 	return 0;
 }
@@ -259,74 +330,112 @@ static int comp_identity_end(struct comp_ctx **comp_ctx)
 }
 
 
+/* "tune.comp.res.ring": rings may be allocated for responses (default) */
+static int comp_res_ring __read_mostly __maybe_unused = 1;
+
 #ifdef USE_SLZ
 
+#if defined(slz_ring_size)
+/* Rings needed by SLZ's event content type, see comp_alloc_rings() */
+static struct pool_head *pool_slz_ring __read_mostly = NULL;
+
+/* Creates the pool of the rings used by SLZ's event content type, whose size
+ * is only known by libslz, aligned on a cache line which is preferred though
+ * not required. Called at boot. If this fails, the event content type is
+ * simply not used. Always returns 1.
+ */
+static int comp_alloc_rings(void)
+{
+	pool_slz_ring = create_aligned_pool("slz_ring", slz_ring_size, 64, MEM_F_SHARED);
+	return 1;
+}
+
+INITCALL0(STG_ALLOC, comp_alloc_rings);
+#endif
+
+/* Selects SLZ's content type matching <ctype> on the stream of <comp_ctx>
+ * after its init. libslz has no dedicated macro for the text content type,
+ * but it comes right after SLZ_MAX_OVERHEAD(), which is thus used to detect
+ * an older external libslz that doesn't support it, in which case the default
+ * encoding is always used. The event content type is detected by its
+ * slz_ring_size macro, and needs a ring which libslz requires to be zeroed.
+ * Without a ring, either because "tune.comp.res.ring" is off or because the
+ * allocation failed, or when compression is disabled, events use the default
+ * encoding, as the text tree's header would be repeated after each event.
+ * Only responses may be passed COMP_CT_EVENT.
+ */
+static inline void comp_slz_set_ctype(struct comp_ctx *comp_ctx, int ctype)
+{
+#if defined(slz_ring_size)
+	if (ctype == COMP_CT_EVENT) {
+		if (comp_res_ring && comp_ctx->cur_lvl > 0 && pool_slz_ring)
+			comp_ctx->strm.ring = pool_zalloc(pool_slz_ring);
+		if (comp_ctx->strm.ring)
+			slz_set_content_type(&comp_ctx->strm, SLZ_CT_EVENT);
+		return;
+	}
+#endif
+#if defined(SLZ_MAX_OVERHEAD)
+	if (ctype == COMP_CT_TEXT)
+		slz_set_content_type(&comp_ctx->strm, SLZ_CT_TEXT);
+#endif
+}
+
 /* SLZ's gzip format (RFC1952). Returns < 0 on error. */
-static int comp_rfc1952_init(struct comp_ctx **comp_ctx, int level)
+static int comp_rfc1952_init(struct comp_ctx **comp_ctx, int level, int ctype)
 {
 	if (init_comp_ctx(comp_ctx) < 0)
 		return -1;
 
-	(*comp_ctx)->cur_lvl = !!level;
-	return slz_rfc1952_init(&(*comp_ctx)->strm, !!level);
+	(*comp_ctx)->cur_lvl = level;
+	if (slz_rfc1952_init(&(*comp_ctx)->strm, level) < 0)
+		return -1;
+	comp_slz_set_ctype(*comp_ctx, ctype);
+	return 0;
 }
 
 /* SLZ's raw deflate format (RFC1951). Returns < 0 on error. */
-static int comp_rfc1951_init(struct comp_ctx **comp_ctx, int level)
+static int comp_rfc1951_init(struct comp_ctx **comp_ctx, int level, int ctype)
 {
 	if (init_comp_ctx(comp_ctx) < 0)
 		return -1;
 
-	(*comp_ctx)->cur_lvl = !!level;
-	return slz_rfc1951_init(&(*comp_ctx)->strm, !!level);
+	(*comp_ctx)->cur_lvl = level;
+	if (slz_rfc1951_init(&(*comp_ctx)->strm, level) < 0)
+		return -1;
+	comp_slz_set_ctype(*comp_ctx, ctype);
+	return 0;
 }
 
 /* SLZ's zlib format (RFC1950). Returns < 0 on error. */
-static int comp_rfc1950_init(struct comp_ctx **comp_ctx, int level)
+static int comp_rfc1950_init(struct comp_ctx **comp_ctx, int level, int ctype)
 {
 	if (init_comp_ctx(comp_ctx) < 0)
 		return -1;
 
-	(*comp_ctx)->cur_lvl = !!level;
-	return slz_rfc1950_init(&(*comp_ctx)->strm, !!level);
+	(*comp_ctx)->cur_lvl = level;
+	if (slz_rfc1950_init(&(*comp_ctx)->strm, level) < 0)
+		return -1;
+	comp_slz_set_ctype(*comp_ctx, ctype);
+	return 0;
 }
 
-/* Return the size of consumed data or -1. The output buffer is unused at this
- * point, we only keep a reference to the input data or a copy of them if the
- * reference is already used.
+/* Return the size of consumed data. The caller is responsible for guaranteeing
+ * that <out> is large enough to keep a copy of <in_len> bytes plus some
+ * overhead.
  */
 static int comp_rfc195x_add_data(struct comp_ctx *comp_ctx, const char *in_data, int in_len, struct buffer *out)
 {
-	static THREAD_LOCAL struct buffer tmpbuf = BUF_NULL;
+	struct slz_stream *strm = &comp_ctx->strm;
+	int out_len;
 
 	if (in_len <= 0)
 		return 0;
 
-	if (comp_ctx->direct_ptr && b_is_null(&comp_ctx->queued)) {
-		/* data already being pointed to, we're in front of fragmented
-		 * data and need a buffer now. We reuse the same buffer, as it's
-		 * not used out of the scope of a series of add_data()*, end().
-		 */
-		if (b_alloc(&tmpbuf, DB_PERMANENT) == NULL)
-			return -1; /* no memory */
-		b_reset(&tmpbuf);
-		memcpy(b_tail(&tmpbuf), comp_ctx->direct_ptr, comp_ctx->direct_len);
-		b_add(&tmpbuf, comp_ctx->direct_len);
-		comp_ctx->direct_ptr = NULL;
-		comp_ctx->direct_len = 0;
-		comp_ctx->queued = tmpbuf;
-		/* fall through buffer copy */
-	}
+	BUG_ON(!b_room(out));
 
-	if (!b_is_null(&comp_ctx->queued)) {
-		/* data already pending */
-		memcpy(b_tail(&comp_ctx->queued), in_data, in_len);
-		b_add(&comp_ctx->queued, in_len);
-		return in_len;
-	}
-
-	comp_ctx->direct_ptr = in_data;
-	comp_ctx->direct_len = in_len;
+	out_len = slz_encode(strm, b_tail(out), in_data, in_len, 1);
+	b_add(out, out_len);
 	return in_len;
 }
 
@@ -338,22 +447,9 @@ static int comp_rfc195x_add_data(struct comp_ctx *comp_ctx, const char *in_data,
 static int comp_rfc195x_flush_or_finish(struct comp_ctx *comp_ctx, struct buffer *out, int finish)
 {
 	struct slz_stream *strm = &comp_ctx->strm;
-	const char *in_ptr;
-	int in_len;
 	int out_len;
 
-	in_ptr = comp_ctx->direct_ptr;
-	in_len = comp_ctx->direct_len;
-
-	if (!b_is_null(&comp_ctx->queued)) {
-		in_ptr = b_head(&comp_ctx->queued);
-		in_len = b_data(&comp_ctx->queued);
-	}
-
 	out_len = b_data(out);
-
-	if (in_ptr)
-		b_add(out, slz_encode(strm, b_tail(out), in_ptr, in_len, !finish));
 
 	if (finish)
 		b_add(out, slz_finish(strm, b_tail(out)));
@@ -362,18 +458,13 @@ static int comp_rfc195x_flush_or_finish(struct comp_ctx *comp_ctx, struct buffer
 
 	out_len = b_data(out) - out_len;
 
-	/* very important, we must wipe the data we've just flushed */
-	comp_ctx->direct_len = 0;
-	comp_ctx->direct_ptr = NULL;
-	comp_ctx->queued     = BUF_NULL;
-
 	/* Verify compression rate limiting and CPU usage */
 	if ((global.comp_rate_lim > 0 && (read_freq_ctr(&global.comp_bps_out) > global.comp_rate_lim)) ||    /* rate */
 	   (th_ctx->idle_pct < compress_min_idle)) {                                                         /* idle */
 		if (comp_ctx->cur_lvl > 0)
 			strm->level = --comp_ctx->cur_lvl;
 	}
-	else if (comp_ctx->cur_lvl < global.tune.comp_maxlevel && comp_ctx->cur_lvl < 1) {
+	else if (comp_ctx->cur_lvl < global.tune.comp_maxlevel) {
 		strm->level = ++comp_ctx->cur_lvl;
 	}
 
@@ -391,14 +482,125 @@ static int comp_rfc195x_finish(struct comp_ctx *comp_ctx, struct buffer *out)
 	return comp_rfc195x_flush_or_finish(comp_ctx, out, 1);
 }
 
-/* we just need to free the comp_ctx here, nothing was allocated */
+/* frees the event content type's ring if any, then the comp_ctx */
 static int comp_rfc195x_end(struct comp_ctx **comp_ctx)
 {
+#if defined(slz_ring_size)
+	if (*comp_ctx)
+		pool_free(pool_slz_ring, (*comp_ctx)->strm.ring);
+#endif
 	deinit_comp_ctx(comp_ctx);
 	return 0;
 }
 
+/* SLZ's auto deflate (supports RFC1950, 51 and 52).
+ * Returns < 0 on error.
+ */
+static int decomp_uslz_init(struct decomp_ctx **decomp_ctx)
+{
+	if (init_decomp_ctx(decomp_ctx) < 0)
+		return -1;
+
+	return 0;
+}
+
+/* only accept zlib deflate (rfc1950 stream) */
+static int decomp_uslz_deflate_init(struct decomp_ctx **decomp_ctx)
+{
+	if (decomp_uslz_init(decomp_ctx) < 0)
+		return -1;
+
+	(*decomp_ctx)->fmt = SLZ_FMT_ZLIB;
+
+	return 0;
+}
+
+/* only accept gzip (rfc1952 stream) */
+static int decomp_uslz_gzip_init(struct decomp_ctx **decomp_ctx)
+{
+	if (decomp_uslz_init(decomp_ctx) < 0)
+		return -1;
+
+	(*decomp_ctx)->fmt = SLZ_FMT_GZIP;
+
+	return 0;
+}
+
+/* only accept raw deflate stream (rfc1951 stream) */
+static int decomp_uslz_raw_deflate_init(struct decomp_ctx **decomp_ctx)
+{
+	if (decomp_uslz_init(decomp_ctx) < 0)
+		return -1;
+
+	(*decomp_ctx)->fmt = SLZ_FMT_DEFLATE;
+
+	return 0;
+}
+
+static int decomp_uslz_stream_new(struct decomp_ctx *decomp_ctx)
+{
+	if (decomp_ctx->fmt == SLZ_FMT_NONE) {
+		if (!uslz_init(&decomp_ctx->state, (unsigned char *)decomp_ctx->out_buf, sizeof(decomp_ctx->out_buf)))
+			return -1;
+	}
+	else if (!uslz_init_fmt(&decomp_ctx->state, (unsigned char *)decomp_ctx->out_buf, sizeof(decomp_ctx->out_buf), decomp_ctx->fmt))
+		return -1;
+
+	return 0;
+}
+
+/* Return the size of consumed data or -1. The output buffer is unused at this
+ * point, we only keep a reference to the input data or a copy of them if the
+ * reference is already used.
+ */
+static int decomp_uslz_add_data(struct decomp_ctx *decomp_ctx, const char *in_data, int in_len)
+{
+	unsigned char *decoded = NULL;
+	long decoded_len = 0;
+	long consumed = 0;
+	enum uslz_decode_ret decode_ret;
+	uint32_t crc;
+
+	decode_ret = uslz_decode(&decomp_ctx->state, (unsigned char *)in_data, in_len, &decoded, &decoded_len, &consumed, &crc);
+	decomp_ctx->drain = (char *)decoded;
+	decomp_ctx->drain_len = decoded_len;
+	switch (decode_ret) {
+		case USLZ_DECODE_SUCCESS:
+		case USLZ_DECODE_OUT_OF_SPACE:
+			if (decode_ret == USLZ_DECODE_SUCCESS)
+				decomp_ctx->flags |= DECOMP_CTX_FL_DONE;
+			break;
+
+		case USLZ_DECODE_OUT_OF_DATA:
+			break;
+		default:
+			/* decompression error. TODO: trace the error code and its meaning? */
+			return -1;
+	}
+
+	return consumed;
+}
+
+/* we just need to free the decomp_ctx here, nothing was allocated */
+static int decomp_uslz_end(struct decomp_ctx **decomp_ctx)
+{
+	deinit_decomp_ctx(decomp_ctx);
+	return 0;
+}
+
 #elif defined(USE_ZLIB)  /* ! USE_SLZ */
+
+/* SLZ's auto deflate (supports RFC1950, 51 and 52).
+ * Returns < 0 on error.
+ */
+/* uslz requires SLZ library, inform that the algo is not supported unless
+ * haproxy is built using USE_SLZ
+ */
+static int decomp_uslz_not_supported(struct decomp_ctx **decomp_ctx)
+{
+	ha_alert("decompression not supported: haproxy built without USE_SLZ.\n");
+	return -1;
+}
 
 /*
  * This is a tricky allocation function using the zlib.
@@ -516,7 +718,7 @@ static void free_zlib(void *opaque, void *ptr)
 /**************************
 ****  gzip algorithm   ****
 ***************************/
-static int comp_gzip_init(struct comp_ctx **comp_ctx, int level)
+static int comp_gzip_init(struct comp_ctx **comp_ctx, int level, int ctype)
 {
 	z_stream *strm;
 
@@ -536,7 +738,7 @@ static int comp_gzip_init(struct comp_ctx **comp_ctx, int level)
 }
 
 /* Raw deflate algorithm */
-static int comp_raw_def_init(struct comp_ctx **comp_ctx, int level)
+static int comp_raw_def_init(struct comp_ctx **comp_ctx, int level, int ctype)
 {
 	z_stream *strm;
 
@@ -558,7 +760,7 @@ static int comp_raw_def_init(struct comp_ctx **comp_ctx, int level)
 **** Deflate algorithm ****
 ***************************/
 
-static int comp_deflate_init(struct comp_ctx **comp_ctx, int level)
+static int comp_deflate_init(struct comp_ctx **comp_ctx, int level, int ctype)
 {
 	z_stream *strm;
 
@@ -710,6 +912,24 @@ static int zlib_parse_global_windowsize(char **args, int section_type, struct pr
 
 #endif /* USE_ZLIB */
 
+/* config parser for global "tune.comp.res.ring" */
+static int comp_parse_global_res_ring(char **args, int section_type, struct proxy *curpx,
+                                      const struct proxy *defpx, const char *file, int line,
+                                      char **err)
+{
+	if (too_many_args(1, args, err, NULL))
+		return -1;
+
+	if (strcmp(args[1], "on") == 0)
+		comp_res_ring = 1;
+	else if (strcmp(args[1], "off") == 0)
+		comp_res_ring = 0;
+	else {
+		memprintf(err, "'%s' expects 'on' or 'off'.", args[0]);
+		return -1;
+	}
+	return 0;
+}
 
 /* config keyword parsers */
 static struct cfg_kw_list cfg_kws = {ILH, {
@@ -717,6 +937,7 @@ static struct cfg_kw_list cfg_kws = {ILH, {
 	{ CFG_GLOBAL, "tune.zlib.memlevel",   zlib_parse_global_memlevel },
 	{ CFG_GLOBAL, "tune.zlib.windowsize", zlib_parse_global_windowsize },
 #endif
+	{ CFG_GLOBAL, "tune.comp.res.ring",   comp_parse_global_res_ring },
 	{ 0, NULL, NULL }
 }};
 

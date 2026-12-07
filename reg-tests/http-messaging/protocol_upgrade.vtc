@@ -86,9 +86,9 @@ server srv_h2_no_ws {
 		expect settings.ack == true
 	} -run
 
-	stream 1 {
-		rxrst
-	} -run
+	# the request cannot be converted, and no frame (in particular no
+	# RST_STREAM) must be sent on stream 1 which is still idle
+	# (RFC9113#6.4).
 } -start
 
 # http2 server without support for RFC8441 : settings announced with value 0
@@ -105,9 +105,9 @@ server srv_h2_no_ws2 {
 		expect settings.ack == true
 	} -run
 
-	stream 1 {
-		rxrst
-	} -run
+	# the request cannot be converted, and no frame (in particular no
+	# RST_STREAM) must be sent on stream 1 which is still idle
+	# (RFC9113#6.4).
 } -start
 
 # http2 server with support for RFC8441 by H1 client is sending a request with payload
@@ -123,9 +123,9 @@ server srv_h2_no_post {
 		expect settings.ack == true
 	} -run
 
-	stream 1 {
-		rxrst
-	} -run
+	# the request cannot be converted, and no frame (in particular no
+	# RST_STREAM) must be sent on stream 1 which is still idle
+	# (RFC9113#6.4).
 } -start
 
 # http/1.1 server
@@ -213,6 +213,21 @@ client c1_h1_h2 -connect ${hap_frt_h1_h2_sock} {
 	expect resp.status == 101
 	expect resp.http.connection == "upgrade"
 	expect resp.http.upgrade == "custom_protocol"
+} -run
+
+## connect to h1 translation frontend with a method other than GET: it
+## cannot be converted to an Extended CONNECT, which would be turned into
+## a GET by the h2 frontend, so it must be rejected without reaching srv_h1.
+client c1_h1_h2_delete -connect ${hap_frt_h1_h2_sock} {
+	txreq \
+	  -req "DELETE" \
+	  -url "/" \
+	  -hdr "host: 127.0.0.1" \
+	  -hdr "connection: upgrade" \
+	  -hdr "upgrade: custom_protocol"
+
+	rxresp
+	expect resp.status == 502
 } -run
 
 # connect to h2 server frontend

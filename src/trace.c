@@ -139,6 +139,9 @@ int __trace_enabled(enum trace_level level, uint64_t mask, struct trace_source *
 	if (src->arg_def & TRC_ARGS_HSTRM)
 		ctx.hs = trace_pick_arg(src->arg_def & TRC_ARGS_HSTRM, a1, a2, a3, a4);
 
+	if (src->arg_def & TRC_ARGS_HLDSTRM)
+		ctx.hldstrm = trace_pick_arg(src->arg_def & TRC_ARGS_HLDSTRM, a1, a2, a3, a4);
+
 	if (src->fill_ctx)
 		src->fill_ctx(&ctx, src, a1, a2, a3, a4);
 
@@ -148,7 +151,7 @@ int __trace_enabled(enum trace_level level, uint64_t mask, struct trace_source *
 #endif
 	if (!ctx.sess && ctx.strm)
 		ctx.sess = ctx.strm->sess;
-	else if (!ctx.sess && ctx.conn && LIST_INLIST(&ctx.conn->sess_el))
+	else if (!ctx.sess && ctx.conn && conn_is_back(ctx.conn) && LIST_INLIST(&ctx.conn->sess_el))
 		ctx.sess = ctx.conn->owner;
 	else if (!ctx.sess && ctx.check)
 		ctx.sess = ctx.check->sess;
@@ -180,9 +183,6 @@ int __trace_enabled(enum trace_level level, uint64_t mask, struct trace_source *
 
 	if (ctx.srv && !ctx.be)
 		ctx.be = ctx.srv->proxy;
-
-	if (!ctx.be && ctx.conn)
-		ctx.be = objt_proxy(ctx.conn->target);
 
 	/* TODO: add handling of filters here, return if no match (not even update states) */
 
@@ -1264,7 +1264,7 @@ int cfg_parse_traces(const char *file, int linenum, char **args, int inv)
 			}
 		}
 
-		best = cfg_find_best_match(args[0], &cfg_keywords.list, CFG_TRACES, NULL);
+		best = cfg_find_best_match(args[0], &cfg_keywords.list, CFG_TRACES);
 		if (best)
 			ha_alert("parsing [%s:%d] : unknown keyword '%s' in '%s' section; did you mean '%s' maybe ?\n", file, linenum, args[0], cursection, best);
 		else

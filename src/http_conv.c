@@ -24,7 +24,6 @@
 #include <haproxy/pool.h>
 #include <haproxy/sample.h>
 #include <haproxy/stream.h>
-#include <haproxy/tools.h>
 #include <haproxy/version.h>
 
 static int smp_check_http_date_unit(struct arg *args, struct sample_conv *conv,
@@ -63,6 +62,7 @@ static int sample_conv_http_date(const struct arg *args, struct sample *smp, voi
 	struct buffer *temp;
 	struct tm tm;
 	int sec_frac = 0;
+	int frac_digits = 0;
 	time_t curr_date;
 
 	/* add offset */
@@ -72,11 +72,13 @@ static int sample_conv_http_date(const struct arg *args, struct sample *smp, voi
         /* report in milliseconds */
         if (args[1].type == ARGT_SINT && args[1].data.sint == TIME_UNIT_MS) {
 		sec_frac = smp->data.u.sint % 1000;
+		frac_digits = 3;
                 smp->data.u.sint /= 1000;
         }
         /* report in microseconds */
         else if (args[1].type == ARGT_SINT && args[1].data.sint == TIME_UNIT_US) {
 		sec_frac = smp->data.u.sint % 1000000;
+		frac_digits = 6;
                 smp->data.u.sint /= 1000000;
         }
 
@@ -86,19 +88,14 @@ static int sample_conv_http_date(const struct arg *args, struct sample *smp, voi
 	get_gmtime(curr_date, &tm);
 
 	temp = get_trash_chunk();
-	if (args[1].type == ARGT_SINT && args[1].data.sint != TIME_UNIT_S) {
-	    temp->data = snprintf(temp->area, temp->size - temp->data,
-	                          "%s, %02d %s %04d %02d:%02d:%02d.%d GMT",
-			          day[tm.tm_wday], tm.tm_mday, mon[tm.tm_mon],
-			          1900+tm.tm_year,
-			          tm.tm_hour, tm.tm_min, tm.tm_sec, sec_frac);
-	} else {
-	    temp->data = snprintf(temp->area, temp->size - temp->data,
-	                          "%s, %02d %s %04d %02d:%02d:%02d GMT",
-			          day[tm.tm_wday], tm.tm_mday, mon[tm.tm_mon],
-			          1900+tm.tm_year,
-			          tm.tm_hour, tm.tm_min, tm.tm_sec);
-        }
+	temp->data = snprintf(temp->area, temp->size - temp->data,
+	                      (frac_digits == 6) ? "%s, %02d %s %04d %02d:%02d:%02d.%06d GMT" :
+	                      (frac_digits == 3) ? "%s, %02d %s %04d %02d:%02d:%02d.%03d GMT" :
+	                                           "%s, %02d %s %04d %02d:%02d:%02d GMT",
+	                      day[tm.tm_wday], tm.tm_mday, mon[tm.tm_mon],
+	                      1900+tm.tm_year,
+	                      tm.tm_hour, tm.tm_min, tm.tm_sec,
+	                      sec_frac);
 
 	smp->data.u.str = *temp;
 	smp->data.type = SMP_T_STR;
@@ -263,7 +260,7 @@ static int sample_conv_url_dec(const struct arg *args, struct sample *smp, void 
 	  * before decoding.
 	 */
 	if (smp->flags & SMP_F_CONST || smp->data.u.str.size <= smp->data.u.str.data) {
-		struct buffer *str = get_trash_chunk_sz(smp->data.u.str.data + 1);
+		struct buffer *str = get_best_trash_chunk(&smp->data.u.str, smp->data.u.str.data+1);
 
 		if (!str)
 			return 0;
@@ -272,6 +269,9 @@ static int sample_conv_url_dec(const struct arg *args, struct sample *smp, void 
 		smp->data.u.str.size = str->size;
 		smp->flags &= ~SMP_F_CONST;
 	}
+
+	if (smp->data.u.str.size <= smp->data.u.str.data)
+		return 0;
 
 	/* Add final \0 required by url_decode(), and convert the input string. */
 	smp->data.u.str.area[smp->data.u.str.data] = '\0';
@@ -337,14 +337,13 @@ static int sample_conv_url_enc(const struct arg *args, struct sample *smp, void
 		*private)
 {
 	enum encode_type enc_type;
-	struct buffer *trash = get_trash_chunk_sz(smp->data.u.str.data);
+	struct buffer *chk = get_trash_chunk_sz(smp->data.u.str.data);
 	long *encode_map;
 	char *ret;
 
-	if (!trash)
+	if (!chk)
 		return 0;
 
-	enc_type = ENC_QUERY;
 	enc_type = args->data.sint;
 
 	if (enc_type == ENC_QUERY)
@@ -352,12 +351,12 @@ static int sample_conv_url_enc(const struct arg *args, struct sample *smp, void
 	else
 		return 0;
 
-	ret = encode_chunk(trash->area, trash->area + trash->size, '%',
-			   encode_map, &smp->data.u.str);
+	ret = encode_chunk(chk->area, chk->area + chk->size, '%',
+			   encode_map, &smp->data.u.str, 0);
 	if (ret == NULL || *ret != '\0')
 		return 0;
-	trash->data = ret - trash->area;
-	smp->data.u.str = *trash;
+	chk->data = ret - chk->area;
+	smp->data.u.str = *chk;
 	return 1;
 }
 
@@ -399,9 +398,12 @@ static int smp_conv_req_capture(const struct arg *args, struct sample *smp, void
 	if (len > hdr->len)
 		len = hdr->len;
 
-	/* Capture input data. */
-	memcpy(smp->strm->req_cap[idx], smp->data.u.str.area, len);
-	smp->strm->req_cap[idx][len] = '\0';
+	/* Capture input data. Use hdr->index and not idx: while both are equal
+	 * for a properly built capture list, only the former is guaranteed to
+	 * be a valid slot number for the array allocated above.
+	 */
+	memcpy(smp->strm->req_cap[hdr->index], smp->data.u.str.area, len);
+	smp->strm->req_cap[hdr->index][len] = '\0';
 
 	return 1;
 }
@@ -444,11 +446,41 @@ static int smp_conv_res_capture(const struct arg *args, struct sample *smp, void
 	if (len > hdr->len)
 		len = hdr->len;
 
-	/* Capture input data. */
-	memcpy(smp->strm->res_cap[idx], smp->data.u.str.area, len);
-	smp->strm->res_cap[idx][len] = '\0';
+	/* Capture input data. Use hdr->index and not idx: while both are equal
+	 * for a properly built capture list, only the former is guaranteed to
+	 * be a valid slot number for the array allocated above.
+	 */
+	memcpy(smp->strm->res_cap[hdr->index], smp->data.u.str.area, len);
+	smp->strm->res_cap[hdr->index][len] = '\0';
 
 	return 1;
+}
+
+/* Turns an integer made of HTTP_HRD_* flags (e.g. from fs.hdng.fixed) into the
+ * name of the lowest "reject" rule it contains. Since a reject stops the
+ * processing, at most one such rule is normally present. Other flags are
+ * ignored. The converter fails if no reject rule is found.
+ */
+static int sample_conv_hdng_rej_name(const struct arg *args, struct sample *smp, void *private)
+{
+	const struct http_hardening_kw *kw;
+	uint32_t mask = smp->data.u.sint & HTTP_HRD_ALL_REJECT;
+
+	if (!mask)
+		return 0;
+
+	mask &= -mask; // keep the lowest bit only
+	for (kw = http_hardening_kws; kw->name; kw++) {
+		if (kw->mask == mask) {
+			smp->data.type = SMP_T_STR;
+			smp->flags |= SMP_F_CONST;
+			smp->data.u.str.area = (char *)kw->name;
+			smp->data.u.str.data = strlen(kw->name);
+			smp->data.u.str.size = 0;
+			return 1;
+		}
+	}
+	return 0;
 }
 
 /************************************************************************/
@@ -459,6 +491,7 @@ static int smp_conv_res_capture(const struct arg *args, struct sample *smp, void
 static struct sample_conv_kw_list sample_conv_kws = {ILH, {
 	{ "http_date",      sample_conv_http_date,    ARG2(0,SINT,STR),     smp_check_http_date_unit,   SMP_T_SINT, SMP_T_STR},
 	{ "date",           sample_conv_http2epoch,   0,             NULL,   SMP_T_STR,  SMP_T_SINT},
+	{ "hdng_rej_name",  sample_conv_hdng_rej_name,0,                NULL,   SMP_T_SINT, SMP_T_STR},
 	{ "language",       sample_conv_q_preferred,  ARG2(1,STR,STR),  NULL,   SMP_T_STR,  SMP_T_STR},
 	{ "capture-req",    smp_conv_req_capture,     ARG1(1,SINT),     NULL,   SMP_T_STR,  SMP_T_STR},
 	{ "capture-res",    smp_conv_res_capture,     ARG1(1,SINT),     NULL,   SMP_T_STR,  SMP_T_STR},

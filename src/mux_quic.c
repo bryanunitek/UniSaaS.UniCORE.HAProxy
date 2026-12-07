@@ -18,7 +18,6 @@
 #include <haproxy/qcm_qmux.h>
 #include <haproxy/qcm_trace.h>
 #include <haproxy/quic_conn.h>
-#include <haproxy/quic_enc.h>
 #include <haproxy/quic_fctl.h>
 #include <haproxy/quic_frame.h>
 #include <haproxy/quic_pacing.h>
@@ -30,12 +29,13 @@
 #include <haproxy/quic_tx.h>
 #include <haproxy/quic_utils.h>
 #include <haproxy/session.h>
-#include <haproxy/ssl_sock-t.h>
+#include <haproxy/server.h>
 #include <haproxy/stconn.h>
+#include <haproxy/task.h>
+#include <haproxy/ticks.h>
 #include <haproxy/time.h>
 #include <haproxy/trace.h>
 #include <haproxy/xprt_qmux.h>
-#include <haproxy/xref.h>
 
 DECLARE_TYPED_POOL(pool_head_qcc, "qcc", struct qcc);
 DECLARE_TYPED_POOL(pool_head_qcs, "qcs", struct qcs);
@@ -127,6 +127,11 @@ static void qcs_free(struct qcs *qcs)
 		qcs_free_rxbuf(qcs, b);
 	}
 
+	if (b_size(&qcs->rx.app_buf)) {
+		b_free(&qcs->rx.app_buf);
+		offer_buffers(NULL, 1);
+	}
+
 	/* Remove qcs from qcc tree. */
 	eb64_delete(&qcs->by_id);
 
@@ -202,7 +207,7 @@ static struct qcs *qcs_new(struct qcc *qcc, uint64_t id, enum qcs_type type)
 	qcs->wait_event.events = 0;
 	qcs->subs = NULL;
 
-	qcs->err = 0;
+	qcs->rs_err = qcs->ss_err = 0;
 
 	/* Reset all timers and start base one. */
 	tot_time_reset(&qcs->timer.base);
@@ -233,8 +238,9 @@ static struct qcs *qcs_new(struct qcc *qcc, uint64_t id, enum qcs_type type)
 	 * accept or reject the new stream via its attach() operation.
 	 */
 	if (qcc->app_st >= QCC_APP_ST_SHUT && !qcc->app_ops->shutdown) {
-		qcc_abort_stream_read(qcs);
-		qcc_reset_stream(qcs, 0, 0);
+		qcc_abort_stream_read(qcs, 0);
+		if (!quic_stream_is_uni(qcs->id))
+			qcc_reset_stream(qcs, 0, 0);
 		goto out;
 	}
 	else if (qcc->app_ops->attach && qcc->app_ops->attach(qcs, qcc->ctx)) {
@@ -367,9 +373,13 @@ static void qcc_refresh_timeout(struct qcc *qcc)
 		qcc->task->expire = tick_add_ifset(now_ms, qcc->timeout);
 	}
 	else if (qcc->app_st >= QCC_APP_ST_SHUT) {
+		/* Schedule shut-timeout once and do not reset it after. It is
+		 * expected that if set this value is shorter than the default
+		 * timeout, so that the connection will quickly end.
+		 */
 		TRACE_DEVEL("connection in closing", QMUX_EV_QCC_WAKE, qcc->conn);
-		qcc->task->expire = tick_add_ifset(now_ms,
-		                                   qcc->shut_timeout);
+		qcc->task->expire = tick_first(qcc->task->expire,
+		                               tick_add_ifset(now_ms, qcc->shut_timeout));
 	}
 	else if (!conn_is_back(qcc->conn)) {
 		if (!LIST_ISEMPTY(&qcc->opening_list) || unlikely(!qcc->largest_bidi_r)) {
@@ -484,7 +494,8 @@ int qcs_is_completed(struct qcs *qcs)
 	 * detached and everything already sent.
 	 */
 	return (qcs->st == QC_SS_CLO && !qcs_sc(qcs)) ||
-	       (qcs_is_close_local(qcs) && (qcs->flags & QC_SF_DETACH));
+	       (qcs_is_close_local(qcs) && (qcs->flags & QC_SF_DETACH) &&
+	        !(qcs->flags & QC_SF_TO_STOP_SENDING));
 }
 
 /* Close the remote channel of <qcs> instance. */
@@ -497,6 +508,19 @@ static void qcs_close_remote(struct qcs *qcs)
 
 	/* This operation cannot be used multiple times. */
 	BUG_ON_HOT(qcs->st == QC_SS_HREM || qcs->st == QC_SS_CLO);
+
+	/* Ignore remote closure if QCS is already completed and thus already
+	 * scheduled for purging. This is possible as a detached QCS may be
+	 * considered as terminated even if only locally closed. This is
+	 * mandatory to avoid a double insert in purge list. This approach also
+	 * preserves QCS state on completion for better diagnostics.
+	 */
+	if (qcs_is_completed(qcs)) {
+		TRACE_STATE("ignore close remote on completed stream", QMUX_EV_QCS_RECV, qcs->qcc->conn, qcs);
+		COUNT_IF(!(qcs->flags & QC_SF_DETACH), "QCS reported as completed prior remote closure but not detached.");
+		COUNT_IF(!LIST_INLIST(&qcs->el_send),  "QCS reported as completed not in purge list");
+		return;
+	}
 
 	if (quic_stream_is_bidi(qcs->id)) {
 		qcs->st = (qcs->st == QC_SS_HLOC) ? QC_SS_CLO : QC_SS_HREM;
@@ -556,9 +580,11 @@ static struct ncbuf *qcs_get_ncbuf(struct qcs *qcs, struct ncbuf *ncbuf)
 static void qcs_alert(struct qcs *qcs)
 {
 	unsigned int state = TASK_WOKEN_MSG;
+	const struct stconn *sc;
 
 	TRACE_POINT(QMUX_EV_STRM_WAKE, qcs->qcc->conn, qcs);
-	if (!qcs_sc(qcs))
+	sc = qcs_sc(qcs);
+	if (!sc)
 		return;
 
 	if (qcs->subs) {
@@ -566,7 +592,7 @@ static void qcs_alert(struct qcs *qcs)
 		qcs->subs = NULL;
 		state |= TASK_WOKEN_IO;
 	}
-	tasklet_wakeup(qcs_sc(qcs)->wait_event.tasklet, state);
+	tasklet_wakeup(sc->wait_event.tasklet, state);
 }
 
 int qcs_subscribe(struct qcs *qcs, int event_type, struct wait_event *es)
@@ -714,7 +740,17 @@ static void qcm_ctrl_send(struct qc_stream_desc *stream, uint64_t data, uint64_t
 		LIST_DEL_INIT(&qcs->el_send);
 		TRACE_STATE("stream sent done", QMUX_EV_QCS_SEND, qcc->conn, qcs);
 
-		if (qcs->flags & (QC_SF_FIN_STREAM|QC_SF_DETACH)) {
+		/* Everything sent, close the stream if no new data will come.
+		 * This is the case if either FIN has been sent or upper layer
+		 * is detached.
+		 *
+		 * This is also performed if peer has resetted its input as no
+		 * more transfer should occur on this QCS instance.
+		 * TODO this assumption may be invalid depending on QUIC stream
+		 * type - app proto should be responsible to deal with RS.
+		 */
+		if ((qcs->flags & (QC_SF_FIN_STREAM|QC_SF_DETACH)) ||
+		    (!qcs_sc(qcs) && (qcs->flags & QC_SF_RECV_RESET))) {
 			/* Close stream locally. */
 			qcs_close_local(qcs);
 
@@ -848,6 +884,8 @@ int _qcc_report_glitch(struct qcc *qcc, int inc)
 			qcc_set_error(qcc, QC_ERR_INTERNAL_ERROR, 0,
 			              muxc_tevt_type_internal_err);
 		}
+
+		qcc->flags |= QC_CF_GLITCH;
 		return 1;
 	}
 
@@ -857,16 +895,21 @@ int _qcc_report_glitch(struct qcc *qcc, int inc)
 /* Returns the number of streams which can still be opened until flow-control limit. */
 int qcc_fctl_avail_streams(const struct qcc *qcc, int bidi)
 {
+	uint64_t diff;
+
 	if (bidi) {
 		const uint64_t next = qcc->next_bidi_l / 4;
 		BUG_ON(qcc->rfctl.ms_bidi < next);
-		return qcc->rfctl.ms_bidi - next;
+		diff = qcc->rfctl.ms_bidi - next;
 	}
 	else {
 		const uint64_t next = qcc->next_uni_l / 4;
 		BUG_ON(qcc->rfctl.ms_uni < next);
-		return qcc->rfctl.ms_uni - next;
+		diff = qcc->rfctl.ms_uni - next;
 	}
+
+	/* cap the value to INT_MAX to avoid overflow */
+	return MIN(diff, INT_MAX);
 }
 
 /* Retrieves the maximum number of bidirectional remote streams that the peer
@@ -1268,10 +1311,11 @@ static int qcs_transfer_rx_data(struct qcs *qcs, struct qc_stream_rxbuf *rxbuf)
 		rxbuf->off_end = qcs->rx.offset + b_data(&b) + to_copy;
 		eb64_insert(&qcs->rx.bufs, &rxbuf->off_node);
 
+		/* Increment next rxbuf offset. This must not exceed off_end. */
 		rxbuf_next->off_node.key += to_copy;
 		BUG_ON(rxbuf_next->off_node.key > rxbuf_next->off_end);
-
-		if (rxbuf_next->off_node.key == rxbuf_next->off_end) {
+		/* Now reinsert next rxbuf unless it has been completely truncated. */
+		if (rxbuf_next->off_node.key < rxbuf_next->off_end) {
 			eb64_insert(&qcs->rx.bufs, &rxbuf_next->off_node);
 		}
 		else {
@@ -1280,6 +1324,13 @@ static int qcs_transfer_rx_data(struct qcs *qcs, struct qc_stream_rxbuf *rxbuf)
 			pool_free(pool_head_qc_stream_rxbuf, rxbuf_next);
 			bdata_ctr_bdec(&qcs->rx.data);
 		}
+
+		/* Close QCS remotely if all data with FIN already stored in
+		 * current buf. Similar to what qcc_decode_qcs() already does
+		 * after consume.
+		 */
+		if ((qcs->flags & QC_SF_SIZE_KNOWN) && qcs->rx.offset_max == rxbuf->off_end)
+			qcs_close_remote(qcs);
 
 		ret = 0;
 	}
@@ -1319,6 +1370,36 @@ static ncb_sz_t qcs_rx_avail_data(struct qcs *qcs)
 {
 	struct qc_stream_rxbuf *b = qcs_get_curr_rxbuf(qcs);
 	return b ? ncb_data(&b->ncb, 0) : 0;
+}
+
+/* Account for <bytes> in <qcc> connection flow-control. If needed, a MAX_DATA
+ * frame is prepared for emission.
+ */
+static void qcc_account_for_conn_fctl(struct qcc *qcc, uint64_t bytes)
+{
+	struct quic_frame *frm;
+
+	TRACE_ENTER(QMUX_EV_QCC_RECV, qcc->conn);
+
+	qcc->lfctl.offsets_consume += bytes;
+	if (qcc->lfctl.md - qcc->lfctl.offsets_consume < qcc->lfctl.md_init / 2) {
+		TRACE_DATA("increase conn credit via MAX_DATA", QMUX_EV_QCS_RECV, qcc->conn);
+		frm = qc_frm_alloc(QUIC_FT_MAX_DATA);
+		if (!frm) {
+			qcc_set_error(qcc, QC_ERR_INTERNAL_ERROR, 0,
+			              muxc_tevt_type_internal_err);
+			goto out;
+		}
+
+		qcc->lfctl.md = qcc->lfctl.offsets_consume + qcc->lfctl.md_init;
+		frm->max_data.max_data = qcc->lfctl.md;
+
+		LIST_APPEND(&qcc->lfctl.frms, &frm->list);
+		tasklet_wakeup(qcc->wait_event.tasklet);
+	}
+
+ out:
+	TRACE_LEAVE(QMUX_EV_QCC_RECV, qcc->conn);
 }
 
 /* Remove <bytes> from <buf> current Rx buffer of <qcs> stream. Flow-control
@@ -1392,23 +1473,7 @@ static void qcs_consume(struct qcs *qcs, uint64_t bytes, struct qc_stream_rxbuf 
 	}
 
  conn_fctl:
-	qcc->lfctl.offsets_consume += bytes;
-	if (qcc->lfctl.md - qcc->lfctl.offsets_consume < qcc->lfctl.md_init / 2) {
-		TRACE_DATA("increase conn credit via MAX_DATA", QMUX_EV_QCS_RECV, qcc->conn, qcs);
-		frm = qc_frm_alloc(QUIC_FT_MAX_DATA);
-		if (!frm) {
-			qcc_set_error(qcc, QC_ERR_INTERNAL_ERROR, 0,
-			              muxc_tevt_type_internal_err);
-			return;
-		}
-
-		qcc->lfctl.md = qcc->lfctl.offsets_consume + qcc->lfctl.md_init;
-
-		frm->max_data.max_data = qcc->lfctl.md;
-
-		LIST_APPEND(&qcs->qcc->lfctl.frms, &frm->list);
-		tasklet_wakeup(qcc->wait_event.tasklet);
-	}
+	qcc_account_for_conn_fctl(qcc, bytes);
 
 	TRACE_LEAVE(QMUX_EV_QCS_RECV, qcc->conn, qcs);
 }
@@ -1452,8 +1517,16 @@ static int qcc_decode_qcs(struct qcc *qcc, struct qcs *qcs)
 	if (!(qcs->flags & QC_SF_READ_ABORTED)) {
 		ret = qcc->app_ops->rcv_buf(qcs, &b, fin);
 
-		if (qcc->glitches != prev_glitches && !(qcc->flags & QC_CF_IS_BACK))
-			session_add_glitch_ctr(qcc->conn->owner, qcc->glitches - prev_glitches);
+		if (qcc->glitches != prev_glitches) {
+			if (!(qcc->flags & QC_CF_IS_BACK))
+				session_add_glitch_ctr(qcc->conn->owner, qcc->glitches - prev_glitches);
+
+			if (qcc->flags & QC_CF_GLITCH) {
+				TRACE_ERROR("glitch level counter hit", QMUX_EV_QCS_RECV, qcc->conn, qcs);
+				ret = -1;
+				goto err;
+			}
+		}
 
 		if (ret < 0) {
 			TRACE_ERROR("decoding error", QMUX_EV_QCS_RECV, qcc->conn, qcs);
@@ -1498,7 +1571,12 @@ static int qcc_decode_qcs(struct qcc *qcc, struct qcs *qcs)
 			 */
 			if (qcs->flags & QC_SF_SIZE_KNOWN && !eb_is_empty(&qcs->rx.bufs)) {
 				const ncb_sz_t avail = qcs_rx_avail_data(qcs);
-				if (qcs->rx.offset + avail == qcs->rx.offset_max)
+
+				/* A remotely closed QCS cannot have a non empty Rx buffer left to parse. */
+				BUG_ON(avail && qcs_is_close_remote(qcs));
+
+				/* <avail> null check ensures an empty buffer is ignored. */
+				if (avail && qcs->rx.offset + avail == qcs->rx.offset_max)
 					qcs_close_remote(qcs);
 			}
 		}
@@ -1513,6 +1591,16 @@ static int qcc_decode_qcs(struct qcc *qcc, struct qcs *qcs)
  err:
 	TRACE_DEVEL("leaving on error", QMUX_EV_QCS_RECV, qcc->conn, qcs);
 	return ret;
+}
+
+/* Free <qcc> STREAM frames in Tx list. */
+static void qcc_clear_frms(struct qcc *qcc)
+{
+	TRACE_STATE("resetting STREAM frames list", QMUX_EV_QCC_SEND, qcc->conn);
+	while (!LIST_ISEMPTY(&qcc->tx.frms)) {
+		struct quic_frame *frm = LIST_ELEM(qcc->tx.frms.n, struct quic_frame *, list);
+		qc_frm_free(conn_is_quic(qcc->conn) ? qcc->conn->handle.qc : NULL, &frm);
+	}
 }
 
 /* Allocate if needed and retrieve <qcs> stream buffer for data reception.
@@ -1641,6 +1729,11 @@ int qcc_realign_stream_txbuf(const struct qcs *qcs, struct buffer *out)
 {
 	if (qcs_prep_bytes(qcs) == b_data(out)) {
 		b_slow_realign(out, trash.area, b_data(out));
+		/* TODO only the QCS owned STREAM frame should be removed,
+		 * however for now there is no mechanism to retry emission
+		 * without clearing the whole list.
+		 */
+		qcc_clear_frms(qcs->qcc);
 		return 0;
 	}
 
@@ -1691,16 +1784,6 @@ static void qcc_notify_fctl(struct qcc *qcc)
 	}
 }
 
-/* Free <qcc> STREAM frames in Tx list. */
-static void qcc_clear_frms(struct qcc *qcc)
-{
-	TRACE_STATE("resetting STREAM frames list", QMUX_EV_QCC_SEND, qcc->conn);
-	while (!LIST_ISEMPTY(&qcc->tx.frms)) {
-		struct quic_frame *frm = LIST_ELEM(qcc->tx.frms.n, struct quic_frame *, list);
-		qc_frm_free(conn_is_quic(qcc->conn) ? qcc->conn->handle.qc : NULL, &frm);
-	}
-}
-
 /* Register <qcs> stream for emission of STREAM, STOP_SENDING or RESET_STREAM.
  * Set <urg> to true if stream should be emitted in priority. This is useful
  * when sending STOP_SENDING or RESET_STREAM, or for emission on an application
@@ -1742,17 +1825,25 @@ void qcc_reset_stream(struct qcs *qcs, int err, int tevt)
 
 	TRACE_STATE("reset stream", QMUX_EV_QCS_END, qcc->conn, qcs);
 	qcs->flags |= QC_SF_TO_RESET;
-	qcs->err = err;
+	qcs->rs_err = err;
 
 	/* On BE side, a QCS may be resetted before any data emission. */
 	if (conn_is_back(qcs->qcc->conn))
 		qcs_idle_open(qcs);
 
+	/* Cancel emission of data not yet sent: clears not yet sent buffered
+	 * data and subtract this amount from the connection flow control.
+	 */
 	if (diff) {
 		const int soft_blocked = qfctl_sblocked(&qcc->tx.fc);
+		struct buffer *out = qcs_tx_buf(qcs);
 
 		/* Soft offset cannot be inferior to real one. */
 		BUG_ON(qcc->tx.fc.off_soft - diff < qcc->tx.fc.off_real);
+
+		/* Remove prepared data not yet sent. */
+		b_sub(out, diff);
+		qcs->flags &= ~QC_SF_FIN_STREAM;
 
 		/* Subtract to conn flow control data amount prepared on stream not yet sent. */
 		qcc->tx.fc.off_soft -= diff;
@@ -1801,17 +1892,18 @@ void qcc_send_stream(struct qcs *qcs, int urg, int count)
 }
 
 /* Prepare for the emission of STOP_SENDING on <qcs>. */
-void qcc_abort_stream_read(struct qcs *qcs)
+void qcc_abort_stream_read(struct qcs *qcs, int err)
 {
 	struct qcc *qcc = qcs->qcc;
 
 	TRACE_ENTER(QMUX_EV_QCC_NEW, qcc->conn, qcs);
 
-	if ((qcs->flags & QC_SF_TO_STOP_SENDING) || qcs_is_close_remote(qcs))
+	if ((qcs->flags & QC_SF_READ_ABORTED) || qcs_is_close_remote(qcs))
 		goto end;
 
 	TRACE_STATE("abort stream read", QMUX_EV_QCS_END, qcc->conn, qcs);
 	qcs->flags |= (QC_SF_TO_STOP_SENDING|QC_SF_READ_ABORTED);
+	qcs->ss_err = err;
 
 	_qcc_send_stream(qcs, 1);
 	tasklet_wakeup(qcc->wait_event.tasklet);
@@ -1828,7 +1920,8 @@ int qcc_install_app_ops(struct qcc *qcc)
 	struct connection *conn = qcc->conn;
 	const struct qcc_app_ops *app_ops;
 	struct server *srv;
-	const char *alpn;
+	char srv_alpn[MAX_ALPN_SIZE];
+	const char *alpn = NULL;
 	int alpn_len;
 
 	TRACE_ENTER(QMUX_EV_QCC_NEW, conn);
@@ -1839,12 +1932,13 @@ int qcc_install_app_ops(struct qcc *qcc)
 
 		srv = __objt_server(conn->target);
 		HA_RWLOCK_RDLOCK(SERVER_LOCK, &srv->path_params.param_lock);
-		alpn = srv->path_params.nego_alpn;
+		strlcpy2(srv_alpn, srv->path_params.nego_alpn, MAX_ALPN_SIZE);
 		HA_RWLOCK_RDUNLOCK(SERVER_LOCK, &srv->path_params.param_lock);
 
-		if (!alpn)
+		if (!*srv_alpn)
 			goto err;
-		alpn_len = strlen(srv->path_params.nego_alpn);
+		alpn = srv_alpn;
+		alpn_len = strlen(srv_alpn);
 	}
 
 	app_ops = quic_alpn_to_app_ops(alpn, alpn_len);
@@ -1933,7 +2027,7 @@ static struct qc_stream_rxbuf *qcs_get_rxbuf(struct qcs *qcs, uint64_t offset,
 int qcc_recv(struct qcc *qcc, uint64_t id, uint64_t len, uint64_t offset,
              char fin, char *data)
 {
-	const int fin_standalone = (!len && fin);
+	int fin_standalone;
 	struct qcs *qcs;
 	enum ncb_ret ncb_ret;
 	uint64_t left;
@@ -1971,8 +2065,8 @@ int qcc_recv(struct qcc *qcc, uint64_t id, uint64_t len, uint64_t offset,
 	 * of type FINAL_SIZE_ERROR; see Section 11 for details on error
 	 * handling.
 	 */
-	if (qcs->flags & QC_SF_SIZE_KNOWN &&
-	    (offset + len > qcs->rx.offset_max || (fin && offset + len < qcs->rx.offset_max))) {
+	if (((qcs->flags & QC_SF_SIZE_KNOWN) && offset + len > qcs->rx.offset_max) ||
+	    (fin && offset + len < qcs->rx.offset_max)) {
 		TRACE_ERROR("final size error", QMUX_EV_QCC_RECV|QMUX_EV_QCS_RECV|QMUX_EV_PROTO_ERR, qcc->conn, qcs);
 		qcc_set_error(qcc, QC_ERR_FINAL_SIZE_ERROR, 0,
 		              muxc_tevt_type_proto_err);
@@ -2022,6 +2116,9 @@ int qcc_recv(struct qcc *qcc, uint64_t id, uint64_t len, uint64_t offset,
 		data += diff;
 		offset = qcs->rx.offset;
 	}
+
+	/* If FIN received with an already known offset, fin_standalone must be set as well. */
+	fin_standalone = (!len && fin);
 
 	if (len && (qcc->flags & QC_CF_WAIT_HS)) {
 		if (!(qcc->conn->flags & CO_FL_EARLY_DATA)) {
@@ -2117,6 +2214,10 @@ int qcc_recv(struct qcc *qcc, uint64_t id, uint64_t len, uint64_t offset,
 		qcc_release(qcc);
 		return 0;
 	}
+
+	/* Wakeup tasklet if QCS inserted in purge list. May happen after remote closure. */
+	if (qcs_is_completed(qcs))
+		tasklet_wakeup(qcc->wait_event.tasklet);
 
  out:
 	TRACE_LEAVE(QMUX_EV_QCC_RECV, qcc->conn);
@@ -2246,7 +2347,7 @@ int qcc_recv_max_streams(struct qcc *qcc, uint64_t max, int bidi)
 	 *  permits opening of a stream larger than this limit MUST be treated
 	 *  as a connection error of type FRAME_ENCODING_ERROR.
 	 */
-	if (max > QUIC_VARINT_8_BYTE_MAX) {
+	if (max > ((uint64_t)1 << 60)) {
 		TRACE_ERROR("invalid MAX_STREAMS value", QMUX_EV_QCC_RECV, qcc->conn);
 		qcc_set_error(qcc, QC_ERR_FRAME_ENCODING_ERROR, 0,
 		              muxc_tevt_type_proto_err);
@@ -2286,6 +2387,7 @@ int qcc_recv_reset_stream(struct qcc *qcc, uint64_t id, uint64_t err, uint64_t f
 	struct qcs *qcs;
 	struct qc_stream_rxbuf *b;
 	int prev_glitches = qcc->glitches;
+	uint64_t extra_data;
 
 	TRACE_ENTER(QMUX_EV_QCC_RECV, qcc->conn);
 
@@ -2327,11 +2429,33 @@ int qcc_recv_reset_stream(struct qcc *qcc, uint64_t id, uint64_t err, uint64_t f
 
 	if (qcs->rx.offset_max > final_size ||
 	    ((qcs->flags & QC_SF_SIZE_KNOWN) && qcs->rx.offset_max != final_size)) {
-		TRACE_ERROR("final size error on RESET_STREAM", QMUX_EV_QCC_RECV|QMUX_EV_QCS_RECV, qcc->conn, qcs);
+		TRACE_ERROR("final size error on RESET_STREAM",
+		            QMUX_EV_QCC_RECV|QMUX_EV_QCS_RECV|QMUX_EV_PROTO_ERR, qcc->conn, qcs);
 		qcc_set_error(qcc, QC_ERR_FINAL_SIZE_ERROR, 0,
 		              muxc_tevt_type_proto_err);
 		goto err;
 	}
+
+	/* Discarded data to check against the connection flow control. */
+	extra_data = final_size - qcs->rx.offset_max;
+
+	/* Ensure final size respects the current stream and connection flow control limits. */
+	if (final_size > qcs->rx.msd ||
+	    qcc->lfctl.offsets_recv + extra_data > qcc->lfctl.md) {
+		TRACE_ERROR("flow control violation on RESET_STREAM final size",
+		            QMUX_EV_QCC_RECV|QMUX_EV_QCS_RECV|QMUX_EV_PROTO_ERR, qcc->conn, qcs);
+		qcc_set_error(qcc, QC_ERR_FLOW_CONTROL_ERROR, 0,
+		              muxc_tevt_type_proto_err);
+		goto err;
+	}
+
+	qcc->lfctl.offsets_recv += extra_data;
+
+	qcs->flags |= QC_SF_SIZE_KNOWN|QC_SF_RECV_RESET;
+	qcs_close_remote(qcs);
+	/* Wakeup tasklet if QCS inserted in purge list. May happen after remote closure. */
+	if (qcs_is_completed(qcs))
+		tasklet_wakeup(qcc->wait_event.tasklet);
 
 	/* RFC 9000 3.2. Receiving Stream States
 	 *
@@ -2340,12 +2464,32 @@ int qcc_recv_reset_stream(struct qcc *qcc, uint64_t id, uint64_t err, uint64_t f
 	 * data that was not consumed, and signal the receipt of the
 	 * RESET_STREAM.
 	 */
-	qcs->flags |= QC_SF_SIZE_KNOWN|QC_SF_RECV_RESET;
-	qcs_close_remote(qcs);
 	while (!eb_is_empty(&qcs->rx.bufs)) {
 		b = container_of(eb64_first(&qcs->rx.bufs),
 		                 struct qc_stream_rxbuf, off_node);
 		qcs_free_rxbuf(qcs, b);
+	}
+
+	/* Account into conn fctl not-yet-read and extra bytes from final size */
+	qcc_account_for_conn_fctl(qcc, final_size - qcs->rx.offset);
+	/* Ensure final size checks coherence for future STREAM frames. */
+	qcs->rx.offset_max = final_size;
+
+	/* Remove stream from recv_list if present. */
+	LIST_DEL_INIT(&qcs->el_recv);
+
+	/* No more data will be received after peer reset. QCS can be purged
+	 * if there is nothing to sent on our side.
+	 */
+	if (!qcs_sc(qcs) && !LIST_INLIST(&qcs->el_send)) {
+		qcs_close_local(qcs);
+		TRACE_STATE("add stream in purg_list", QMUX_EV_QCC_RECV|QMUX_EV_QCS_RECV, qcc->conn, qcs);
+		LIST_APPEND(&qcs->qcc->purg_list, &qcs->el_send);
+		tasklet_wakeup(qcs->qcc->wait_event.tasklet);
+	}
+	else {
+		/* Wake-up upper stream layer to notify about reset on read. */
+		qcs_alert(qcs);
 	}
 
  out:
@@ -2474,6 +2618,8 @@ int qcc_recv_stop_sending(struct qcc *qcc, uint64_t id, uint64_t err)
 
 /* Signal the closing of remote stream with id <id>. Flow-control for new
  * streams may be allocated for the peer if needed.
+ *
+ * Returns 0 on success or non zero in case of a fatal connection error.
  */
 static int qcc_release_remote_stream(struct qcc *qcc, uint64_t id)
 {
@@ -2523,6 +2669,9 @@ static int qcc_release_remote_stream(struct qcc *qcc, uint64_t id)
 
 				/* Update flow control limit up to the allowed elasticity limit. */
 				inc = conn_max - rem;
+				/* never exceed max, still >= 1 as ms_bidi < max */
+				if (inc > max - qcc->lfctl.ms_bidi)
+					inc = max - qcc->lfctl.ms_bidi;
 				_HA_ATOMIC_ADD(&tg_ctx->committed_extra_streams, inc - non_extra);
 				qcc->lfctl.ms_bidi_rel = rem + inc;
 			}
@@ -2570,6 +2719,7 @@ static void qcs_destroy(struct qcs *qcs)
 	struct qcc *qcc = qcs->qcc;
 	struct connection *conn = qcc->conn;
 	const uint64_t id = qcs->id;
+	int ret = 0;
 
 	TRACE_ENTER(QMUX_EV_QCS_END, conn, qcs);
 
@@ -2580,7 +2730,20 @@ static void qcs_destroy(struct qcs *qcs)
 		BUG_ON(qcs->tx.fc.off_soft != qcs->tx.fc.off_real);
 
 		if (quic_stream_is_remote(qcc, id))
-			qcc_release_remote_stream(qcc, id);
+			ret = qcc_release_remote_stream(qcc, id);
+
+		/* If some data are not yet consumed, account them in conn flow
+		 * control. On frontend, this may happen when FE stream is
+		 * released prior to request completion.
+		 *
+		 * TODO QCS should not be released if not closed remotely to
+		 * guarantee the connection flow control consistency
+		 */
+		if (!ret && !qcs_is_close_remote(qcs) && qcs->rx.offset_max > qcs->rx.offset) {
+			COUNT("QCS is released while not remotely closed. "
+			            "This may cause miscalculation in conn flow control.");
+			qcc_account_for_conn_fctl(qcc, qcs->rx.offset_max - qcs->rx.offset);
+		}
 	}
 
 	qcs_free(qcs);
@@ -2784,7 +2947,7 @@ static int qcs_send_reset(struct qcs *qcs)
 	}
 
 	frm->reset_stream.id = qcs->id;
-	frm->reset_stream.app_error_code = qcs->err;
+	frm->reset_stream.app_error_code = qcs->rs_err;
 	frm->reset_stream.final_size = qcs->tx.fc.off_real;
 
 	LIST_APPEND(&frms, &frm->list);
@@ -2836,7 +2999,7 @@ static int qcs_send_stop_sending(struct qcs *qcs)
 	}
 
 	frm->stop_sending.id = qcs->id;
-	frm->stop_sending.app_error_code = qcs->err;
+	frm->stop_sending.app_error_code = qcs->ss_err;
 
 	LIST_APPEND(&frms, &frm->list);
 	if (qcc_send_frames(qcs->qcc, &frms, 0)) {
@@ -2910,6 +3073,7 @@ static int qcc_emit_fctl(struct qcc *qcc)
 	struct eb64_node *node;
 	struct qcs *qcs;
 	int64_t id;
+	int ret;
 
 	TRACE_ENTER(QMUX_EV_QCC_END, qcc->conn);
 
@@ -2922,25 +3086,26 @@ static int qcc_emit_fctl(struct qcc *qcc)
 		LIST_DELETE(&frm->list);
 		LIST_APPEND(&single_frm, &frm->list);
 
-		if (qcc_send_frames(qcc, &single_frm, 0)) {
-			if (!LIST_ISEMPTY(&single_frm)) {
-				/* replace frame that cannot be sent in qcc list. */
-				LIST_DELETE(&frm->list);
-				LIST_INSERT(&qcc->lfctl.frms, &frm->list);
-			}
-			goto err;
+		ret = qcc_send_frames(qcc, &single_frm, 0);
+		if (!LIST_ISEMPTY(&single_frm)) {
+			/* replace frame that cannot be sent in qcc list. */
+			LIST_DELETE(&frm->list);
+			LIST_INSERT(&qcc->lfctl.frms, &frm->list);
 		}
-
-		BUG_ON_HOT(!LIST_ISEMPTY(&single_frm));
-
-		/* If frame is MAX_STREAM_DATA, reset corresponding QCS msd_frm pointer. */
-		if (id >= 0) {
+		else if (id >= 0) {
+			/* Frame now handled by transport layer, either on send
+			 * success or after transient error. For a stream level
+			 * frame, reset QCS <msd_frm> pointer.
+			 */
 			node = eb64_lookup(&qcc->streams_by_id, id);
 			if (node) {
 				qcs = eb64_entry(node, struct qcs, by_id);
 				qcs->tx.msd_frm = NULL;
 			}
 		}
+
+		if (ret)
+			goto err;
 	}
 
 	TRACE_LEAVE(QMUX_EV_QCC_SEND, qcc->conn);
@@ -2994,6 +3159,12 @@ static int qcc_emit_rs_ss(struct qcc *qcc)
 			if (!(qcs->flags & (QC_SF_FIN_STREAM|QC_SF_TO_RESET)) &&
 			    ((conn_is_quic(qcc->conn) && !qcs->tx.stream) || !qcs_prep_bytes(qcs))) {
 				LIST_DEL_INIT(&qcs->el_send);
+
+				if (qcs_is_completed(qcs)) {
+					TRACE_STATE("add stream in purg_list", QMUX_EV_QCC_SEND|QMUX_EV_QCS_SEND, qcc->conn, qcs);
+					LIST_DEL_INIT(&qcs->el_send);
+					LIST_APPEND(&qcc->purg_list, &qcs->el_send);
+				}
 				continue;
 			}
 		}
@@ -3242,12 +3413,22 @@ static int qcc_io_send(struct qcc *qcc)
 			LIST_APPEND(&qcc->send_list, &qcs->el_send);
 		}
 
+		/* If at least one QCS has failed, need to refresh the whole
+		 * frame list. This prevents BUG_ON() crash on the above loop
+		 * about QCS present in send_list not blocked on flow control
+		 * or buf allocation. This only occurs after qcs_send() failure
+		 * on frame allocation. Error path for send subscribing cannot
+		 * reach this code, thus there is no unnecessary frames cleanup
+		 * on a transient network error.
+		 */
+		qcc_clear_frms(qcc);
+
 		if (!qfctl_rblocked(&qcc->tx.fc))
 			tasklet_wakeup(qcc->wait_event.tasklet);
 	}
 
 	if (qcc->conn->flags & CO_FL_ERROR && !(qcc->flags & QC_CF_ERR_CONN)) {
-		TRACE_ERROR("error reported by transport layer",
+		TRACE_STATE("error reported by transport layer",
 		            QMUX_EV_QCC_SEND, qcc->conn);
 		qcc->flags |= QC_CF_ERR_CONN;
 	}
@@ -3315,6 +3496,7 @@ static int qcc_io_recv(struct qcc *qcc)
 			qcc_qmux_recv(qcc);
 	}
 
+ next_recv:
 	while (!LIST_ISEMPTY(&qcc->recv_list)) {
 		qcs = LIST_ELEM(qcc->recv_list.n, struct qcs *, el_recv);
 		/* No need to add an uni local stream in recv_list. */
@@ -3322,12 +3504,26 @@ static int qcc_io_recv(struct qcc *qcc)
 
 		while (qcs_rx_avail_data(qcs) && !(qcs->flags & QC_SF_DEM_FULL)) {
 			ret = qcc_decode_qcs(qcc, qcs);
-			LIST_DEL_INIT(&qcs->el_recv);
+			if (ret <= 0) {
+				LIST_DEL_INIT(&qcs->el_recv);
+				/* Interrupt all receive if connection on error. */
+				if (qcc->flags & QC_CF_ERRL)
+					goto done;
+				/* Decode next entry if stream on error. */
+				goto next_recv;
+			}
 
-			if (ret <= 0)
-				goto done;
 			total += ret;
 		}
+
+		/* Always remove QCS from recv_list to prevent infinite loop.
+		 * This is performed even if inner loop was not executed : QCS
+		 * has nothing to do in recv_list if no avail Rx data or demux
+		 * is blocked. Next decoding will be performed on new data read
+		 * unless demux is blocked. In this case QCS will be reinserted
+		 * in recv_list on unblocking to execute decode here again.
+		 */
+		LIST_DEL_INIT(&qcs->el_recv);
 	}
 
  done:
@@ -3471,11 +3667,11 @@ static int qcc_io_process(struct qcc *qcc)
 			qcc_app_shutdown(qcc);
 	}
 
+ out:
 	/* Report error if set on stream endpoint layer. */
 	if (qcc->flags & (QC_CF_ERR_CONN|QC_CF_ERRL))
 		qcc_wake_streams(qcc);
 
- out:
 	if (qcc_is_dead(qcc))
 		return 1;
 
@@ -3610,8 +3806,12 @@ static void qcc_release(struct qcc *qcc)
 		}
 
 		/* register streams IDs so that quic-conn layer can ignore already closed streams. */
-		qc->rx.stream_max_uni = qcc->largest_uni_r;
-		qc->rx.stream_max_bidi = qcc->largest_bidi_r;
+		if (!conn_is_back(conn)) {
+			qc->rx.stream_max_uni = qcc->largest_uni_r;
+			qc->rx.stream_max_bidi = qcc->largest_bidi_r;
+			qc->rx.stream_lim_uni = qcc->lfctl.ms_uni * 4;
+			qc->rx.stream_lim_bidi = qcc->lfctl.ms_bidi * 4;
+		}
 	}
 
 	tasklet_free(qcc->wait_event.tasklet);
@@ -3634,7 +3834,7 @@ static void qcc_release(struct qcc *qcc)
 	if (qcc->app_ops) {
 		if (qcc->app_ops->release)
 			qcc->app_ops->release(qcc->ctx);
-		if (conn && conn_is_quic(conn) && conn->handle.qc)
+		if (conn && !conn_is_back(conn) && conn_is_quic(conn) && conn->handle.qc)
 			conn->handle.qc->strm_reject = qcc->app_ops->strm_reject;
 	}
 	TRACE_PROTO("application layer released", QMUX_EV_QCC_END, conn);
@@ -3651,6 +3851,7 @@ static void qcc_release(struct qcc *qcc)
 		offer_buffers(NULL, 2);
 	}
 
+	TRACE_USER("release mux", QMUX_EV_QCC_END, conn);
 	pool_free(pool_head_qcc, qcc);
 
 	if (conn) {
@@ -3950,22 +4151,6 @@ static int qcm_init(struct connection *conn, struct proxy *prx,
 
 	qcc->tx.buf_in_flight = 0;
 
-	if (qcc_is_pacing_active(conn)) {
-		quic_pacing_init(&qcc->tx.pacer, &conn->handle.qc->path->cc);
-		qcc->tx.paced_sent_ctr = 0;
-
-		/* Initialize pacing_task. */
-		qcc->pacing_task = task_new_here();
-		if (!qcc->pacing_task) {
-			TRACE_ERROR("pacing task alloc failure", QMUX_EV_QCC_NEW);
-			goto err;
-		}
-		qcc->pacing_task->process = qcc_pacing_task;
-		qcc->pacing_task->context = qcc;
-		qcc->pacing_task->expire = TICK_ETERNITY;
-		qcc->pacing_task->state |= TASK_F_WANTS_TIME;
-	}
-
 	if (!conn_is_quic(conn)) {
 		qcc->tx.qmux_buf = BUF_NULL;
 		qcc->rx.qmux_buf = BUF_NULL;
@@ -3992,6 +4177,22 @@ static int qcm_init(struct connection *conn, struct proxy *prx,
 			_HA_ATOMIC_ADD(&tg_ctx->committed_extra_streams,
 			               qcc->lfctl.ms_bidi_init - 1);
 		}
+	}
+
+	if (qcc_is_pacing_active(conn)) {
+		quic_pacing_init(&qcc->tx.pacer, &conn->handle.qc->path->cc);
+		qcc->tx.paced_sent_ctr = 0;
+
+		/* Initialize pacing_task. */
+		qcc->pacing_task = task_new_here();
+		if (!qcc->pacing_task) {
+			TRACE_ERROR("pacing task alloc failure", QMUX_EV_QCC_NEW);
+			goto err;
+		}
+		qcc->pacing_task->process = qcc_pacing_task;
+		qcc->pacing_task->context = qcc;
+		qcc->pacing_task->expire = TICK_ETERNITY;
+		qcc->pacing_task->state |= TASK_F_WANTS_TIME;
 	}
 
 	qcc->wait_event.tasklet = tasklet_new();
@@ -4039,15 +4240,6 @@ static int qcm_init(struct connection *conn, struct proxy *prx,
 	qcc_reset_idle_start(qcc);
 	LIST_INIT(&qcc->opening_list);
 
-	if (conn_is_quic(conn)) {
-		HA_ATOMIC_STORE(&conn->handle.qc->qcc, qcc);
-	}
-	else {
-		/* Wakeup MUX immediately if data copied from XPRT layer. */
-		if (unlikely(b_data(&qcc->rx.qmux_buf)))
-			tasklet_wakeup(qcc->wait_event.tasklet);
-	}
-
 	/* Register conn as app_ops may use it. */
 	qcc->conn = conn;
 
@@ -4062,6 +4254,12 @@ static int qcm_init(struct connection *conn, struct proxy *prx,
 	if (!conn_is_back(conn)) {
 		/* Register conn for idle front closing. */
 		LIST_APPEND(&mux_stopping_data[tid].list, &conn->stopping_list);
+
+		if (tick_isset(qcc->task->expire)) {
+			/* Activate client timeout until the first bytes of data are received. */
+			TRACE_DEVEL("activate default timeout", QMUX_EV_QCC_NEW, conn);
+			task_queue(qcc->task);
+		}
 
 		/* init read cycle */
 		tasklet_wakeup(qcc->wait_event.tasklet);
@@ -4119,6 +4317,16 @@ static int qcm_init(struct connection *conn, struct proxy *prx,
 		qcc->tot_sc++;
 	}
 
+	if (conn_is_quic(conn)) {
+		HA_ATOMIC_STORE(&conn->handle.qc->qcc, qcc);
+	}
+	else {
+		/* Wakeup MUX immediately if data copied from XPRT layer. */
+		if (unlikely(b_data(&qcc->rx.qmux_buf)))
+			tasklet_wakeup(qcc->wait_event.tasklet);
+	}
+
+	TRACE_USER("init mux", QMUX_EV_QCC_NEW, conn);
 	TRACE_LEAVE(QMUX_EV_QCC_NEW, conn);
 	return 0;
 
@@ -4133,6 +4341,12 @@ static int qcm_init(struct connection *conn, struct proxy *prx,
 	}
 
 	if (qcc) {
+		/* qcc_release() cannot free the QMux Rx buffer without conn */
+		if (!conn_is_quic(conn)) {
+			b_free(&qcc->rx.qmux_buf);
+			offer_buffers(NULL, 1);
+		}
+
 		/* In case of MUX init failure, session will ensure connection is freed. */
 		qcc->conn = NULL;
 		qcc_release(qcc);
@@ -4212,15 +4426,16 @@ static void qcm_strm_detach(struct sedesc *sd)
 
 	qcc_rm_sc(qcc);
 
-	if (!qcs_is_close_local(qcs) &&
+	/* Prevent QCS free if there is remaining data to send. */
+	if ((!qcs_is_close_local(qcs) || (qcs->flags & QC_SF_TO_STOP_SENDING)) &&
 	    !(qcc->flags & (QC_CF_ERR_CONN|QC_CF_ERRL))) {
 		TRACE_STATE("remaining data, detaching qcs", QMUX_EV_STRM_END, conn, qcs);
 		qcs->flags |= QC_SF_DETACH;
 		qcc_refresh_timeout(qcc);
 
-		/* TODO on backend side if a QCS is detached, the connection may
-		 * not be reinserted in the correct server pool (idle or avail).
-		 */
+		/* TODO should detached QCS be ignored to consider conn as idle ? */
+		COUNT_IF_HOT(conn_is_back(conn),
+		             "QCS in detached state on BE side, may lower reuse rate");
 
 		TRACE_LEAVE(QMUX_EV_STRM_END, qcc->conn, qcs);
 		return;
@@ -4330,7 +4545,18 @@ static size_t qcm_strm_rcv_buf(struct stconn *sc, struct buffer *buf,
 	ret = qcs_http_rcv_buf(qcs, buf, count, &fin);
 
 	if (b_data(&qcs->rx.app_buf)) {
-		se_fl_set(qcs->sd, SE_FL_RCV_MORE | SE_FL_WANT_ROOM);
+		if (b_data(buf))
+			se_fl_set(qcs->sd, SE_FL_RCV_MORE | SE_FL_WANT_ROOM);
+		else {
+			/* we have pending data and the output buf is empty,
+			 * this is typical of too large a non-fragmentable
+			 * data (e.g headers, trailers) combined with a
+			 * reserve, so this will never unblock.
+			 */
+			TRACE_STATE("report xfer error", QMUX_EV_STRM_RECV, qcc->conn, qcs);
+			se_fl_set(qcs->sd, SE_FL_ERROR);
+			goto leave;
+		}
 	}
 	else {
 		se_fl_clr(qcs->sd, SE_FL_RCV_MORE | SE_FL_WANT_ROOM);
@@ -4391,7 +4617,7 @@ static size_t qcm_strm_rcv_buf(struct stconn *sc, struct buffer *buf,
 			tasklet_wakeup(qcc->wait_event.tasklet);
 		}
 	}
-
+ leave:
 	TRACE_LEAVE(QMUX_EV_STRM_RECV, qcc->conn, qcs);
 
 	return ret;
@@ -4668,6 +4894,7 @@ static void qcm_strm_shut(struct stconn *sc, unsigned int mode, struct se_abort_
 {
 	struct qcs *qcs = __sc_mux_strm(sc);
 	struct qcc *qcc = qcs->qcc;
+	enum qcc_app_ops_lclose_mode lclo_mode;
 
 	if (!(mode & (SE_SHW_SILENT|SE_SHW_NORMAL)))
 		return;
@@ -4675,15 +4902,24 @@ static void qcm_strm_shut(struct stconn *sc, unsigned int mode, struct se_abort_
 	TRACE_ENTER(QMUX_EV_STRM_SHUT, qcc->conn, qcs);
 
 	/* Early closure reported if QC_SF_FIN_STREAM not yet set. */
-	if (!qcs_is_close_local(qcs) &&
+	if ((mode & (SE_SHW_SILENT|SE_SHW_NORMAL)) &&
+	    !qcs_is_close_local(qcs) &&
 	    !(qcs->flags & (QC_SF_FIN_STREAM|QC_SF_TO_RESET))) {
+
 		if (qcs->flags & QC_SF_UNKNOWN_PL_LENGTH)
-			qcc->app_ops->lclose(qcs, QCC_APP_OPS_LCLO_MODE_NORMAL);
+			lclo_mode = QCC_APP_OPS_LCLO_MODE_NORMAL;
 		else if (se_fl_test(qcs->sd, SE_FL_KILL_CONN))
-			qcc->app_ops->lclose(qcs, QCC_APP_OPS_LCLO_MODE_KILL_CONN);
+			lclo_mode = QCC_APP_OPS_LCLO_MODE_KILL_CONN;
 		else
-			qcc->app_ops->lclose(qcs, QCC_APP_OPS_LCLO_MODE_ABORT);
+			lclo_mode = QCC_APP_OPS_LCLO_MODE_ABORT;
+
+		qcc->app_ops->lclose(qcs, lclo_mode);
 		tasklet_wakeup(qcc->wait_event.tasklet);
+	}
+
+	if ((mode & (SE_SHR_RESET|SE_SHR_DRAIN)) &&
+	    !qcs_is_close_remote(qcs) && !(qcs->flags & (QC_SF_READ_ABORTED))) {
+		qcc->app_ops->lclose(qcs, QCC_APP_OPS_LCLO_MODE_READ);
 	}
 
  out:
@@ -4718,7 +4954,7 @@ static int qcm_ctl(struct connection *conn, enum mux_ctl_type mux_ctl, void *out
 static int qcm_sctl(struct stconn *sc, enum mux_sctl_type mux_sctl, void *output)
 {
 	int ret = 0;
-	const struct qcs *qcs = __sc_mux_strm(sc);
+	struct qcs *qcs = __sc_mux_strm(sc);
 	const struct qcc *qcc = qcs->qcc;
 	const struct connection *conn = qcc->conn;
 	union mux_sctl_dbg_str_ctx *dbg_ctx;
@@ -4755,6 +4991,13 @@ static int qcm_sctl(struct stconn *sc, enum mux_sctl_type mux_sctl, void *output
 	case MUX_SCTL_TEVTS:
 		return qcs->sd->term_evts_log;
 
+	case MUX_SCTL_GET_HDNG_FOUND:
+	case MUX_SCTL_GET_HDNG_FIXED:
+		/* only known to the H3 layer */
+		if (qcc->app_ops != &h3_ops || !qcc->app_ops->sctl)
+			return -1;
+		return qcc->app_ops->sctl(qcs, mux_sctl, output);
+
 	default:
 		return -1;
 	}
@@ -4774,8 +5017,9 @@ static int qcm_strm_show_sd(struct buffer *msg, struct sedesc *sd, const char *p
 	if (!qcs)
 		return ret;
 
-	chunk_appendf(msg, " qcs=%p .flg=%#x .id=%llu .st=%s .ctx=%p, .err=%#llx",
-		      qcs, qcs->flags, (ull)qcs->id, qcs_st_to_str(qcs->st), qcs->ctx, (ull)qcs->err);
+	chunk_appendf(msg, " qcs=%p .flg=%#x .id=%llu .st=%s .ctx=%p, .err=%#llx/%#llx",
+		      qcs, qcs->flags, (ull)qcs->id, qcs_st_to_str(qcs->st), qcs->ctx,
+		      (ull)qcs->rs_err, (ull)qcs->ss_err);
 
 	if (pfx)
 		chunk_appendf(msg, "\n%s", pfx);

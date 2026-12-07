@@ -18,6 +18,9 @@
 
 struct htx htx_empty = { .size = 0, .data = 0, .head  = -1, .tail = -1, .first = -1 };
 
+
+struct htx_blk *__htx_add_data_type_atonce(struct htx *htx, struct ist data, enum htx_blk_type type);
+
 /* tests show that 63% of these calls are for 64-bit chunks, so better avoid calling
  * memcpy() for that!
  */
@@ -29,14 +32,22 @@ static inline __attribute__((always_inline)) void htx_memcpy(void *dst, void *sr
 		memcpy(dst, src, len);
 }
 
+/* Retruns 1 if the headers size with addition of <len> exceeds the maximum size
+ * allowed for headers.
+ */
+static inline __attribute__((always_inline)) int htx_hdrs_too_big(const struct htx *htx, int32_t len)
+{
+	return (sizeof(struct htx) + htx->hdrs_data + len > global.tune.bufsize);
+}
+
 /* Defragments an HTX message. It removes unused blocks and unwraps the payloads
  * part. A temporary buffer is used to do so. This function never fails. Most of
  * time, we need keep a ref on a specific HTX block. Thus is <blk> is set, the
  * pointer on its new position, after defrag, is returned. If <blk> is a DATA
- * block, no merge with any previous DATA block is performed. In addition, if
- * the size of the block must be altered, <blkinfo> info must be provided (!=
- * 0). But in this case, it remains the caller responsibility to update the
- * block content.
+ * block, no merge with any previous nor next DATA block is performed. In
+ * addition, if the size of the block must be altered, <blkinfo> info must be
+ * provided (!= 0). But in this case, it remains the caller responsibility to
+ * update the block content.
  */
 struct htx_blk *htx_defrag(struct htx *htx, struct htx_blk *blk, uint32_t blkinfo)
 {
@@ -44,7 +55,7 @@ struct htx_blk *htx_defrag(struct htx *htx, struct htx_blk *blk, uint32_t blkinf
 	struct htx *tmp = htxbuf(chunk);
 	struct htx_blk *newblk, *oldblk;
 	enum htx_blk_type type;
-	uint32_t new, old, blkpos;
+	uint32_t old, blkpos;
 	uint32_t blksz;
 
 	if (htx->head == -1)
@@ -52,7 +63,6 @@ struct htx_blk *htx_defrag(struct htx *htx, struct htx_blk *blk, uint32_t blkinf
 
 	blkpos = -1;
 
-	new  = 0;
 	tmp->size = htx->size;
 	tmp->data = 0;
 
@@ -66,33 +76,34 @@ struct htx_blk *htx_defrag(struct htx *htx, struct htx_blk *blk, uint32_t blkinf
 		blksz = htx_get_blksz(oldblk);
 		switch (type) {
 			case HTX_BLK_DATA:
-				if (blk != oldblk) {
-					newblk = htx_add_data_atonce(tmp, htx_get_blk_value(htx, oldblk));
+			case HTX_BLK_RAW_DATA:
+				if (blk != oldblk &&
+				    (blkpos == (uint32_t)-1 || htx_get_tail(tmp) != (int32_t)blkpos)) {
+					newblk = __htx_add_data_type_atonce(tmp, htx_get_blk_value(htx, oldblk), type);
 					break;
 				}
 				__fallthrough;
 			default:
 				if (blk == oldblk && blkinfo) {
-					newblk = htx_add_blk(tmp, type, __htx_blkinfo_size(blkinfo));
+					newblk = __htx_add_blk(tmp, type, __htx_blkinfo_size(blkinfo));
 					newblk->info = blkinfo;
 				}
 				else {
-					newblk = htx_add_blk(tmp, type, blksz);
+					newblk = __htx_add_blk(tmp, type, blksz);
 					newblk->info = oldblk->info;
 				}
 				htx_memcpy(htx_get_blk_ptr(tmp, newblk), htx_get_blk_ptr(htx, oldblk), blksz);
 				break;
 		};
+		newblk->flags |= oldblk->flags;
 
 		/* update the start-line position */
 		if (htx->first == old)
-			tmp->first = new;
+			tmp->first = htx_get_blk_pos(tmp, newblk);
 
 		/* if <blk> is defined, save its new position */
 		if (blk == oldblk)
-			blkpos = new;
-
-		new++;
+			blkpos = htx_get_blk_pos(tmp, newblk);
 	}
 
 	htx->data = tmp->data;
@@ -134,6 +145,7 @@ static void htx_defrag_blks(struct htx *htx)
 		newblk = htx_get_blk(htx, new++);
 		newblk->info = posblk->info;
 		newblk->addr = posblk->addr;
+		newblk->flags = posblk->flags;
 	}
 	BUG_ON(!new);
 	htx->head = 0;
@@ -145,13 +157,25 @@ static void htx_defrag_blks(struct htx *htx)
  * block is returned and the HTX message is updated. Space for this new block is
  * reserved in the HTX message. But it is the caller responsibility to set right
  * info in the block to reflect the stored data.
+ *
+ * <blksz> must never be 0: a block of any type must never be empty. Special
+ * blocks (EOH, EOT, NOOP) are created with a size of 1 for this reason. The
+ * single entry point for block creation, __htx_add_blk(), enforces this
+ * invariant.
  */
 static struct htx_blk *htx_reserve_nxblk(struct htx *htx, uint32_t blksz)
 {
 	struct htx_blk *blk;
 	uint32_t tail, headroom, tailroom;
 
-	if (blksz > htx_free_data_space(htx))
+	/* A block descriptor must always be reserved, even for a zero-sized
+	 * block. htx_free_data_space() returns 0 when there is not even enough
+	 * room for a descriptor, so it cannot be used alone here: a zero-sized
+	 * block would pass the test and a descriptor would then be placed
+	 * outside of the blocks table, overwriting the payload.
+	 */
+	if (blksz > htx_free_data_space(htx) ||
+	    htx_free_space(htx) < sizeof(struct htx_blk))
 		return NULL; /* full */
 
 	if (htx->head == -1) {
@@ -159,6 +183,7 @@ static struct htx_blk *htx_reserve_nxblk(struct htx *htx, uint32_t blksz)
 		htx->head = htx->tail = htx->first = 0;
 		blk = htx_get_blk(htx, htx->tail);
 		blk->addr = 0;
+		blk->flags = HTX_BLK_FL_NONE;
 		htx->data = blksz;
 		htx->tail_addr = blksz;
 		return blk;
@@ -176,7 +201,6 @@ static struct htx_blk *htx_reserve_nxblk(struct htx *htx, uint32_t blksz)
 	else if (htx->head > 0) {
 		htx_defrag_blks(htx);
 		tail = htx->tail + 1;
-		BUG_ON(htx_pos_to_addr(htx, tail) < htx->tail_addr);
 	}
 	else
 		goto defrag;
@@ -210,6 +234,7 @@ static struct htx_blk *htx_reserve_nxblk(struct htx *htx, uint32_t blksz)
 		/* need to defragment the message before inserting upfront */
 		htx_defrag(htx, NULL, 0);
 		tail = htx->tail + 1;
+		BUG_ON(htx_pos_to_addr(htx, tail) < htx->tail_addr + blksz);
 		blk = htx_get_blk(htx, tail);
 		blk->addr = htx->tail_addr;
 		htx->tail_addr += blksz;
@@ -335,19 +360,46 @@ static int htx_prepare_blk_expansion(struct htx *htx, struct htx_blk *blk, int32
 
 /* Adds a new block of type <type> in the HTX message <htx>. Its content size is
  * passed but it is the caller responsibility to do the copy.
+ *
+ * This is the unsafe version. It does not check the message was not already
+ * ended. It must only be used by the HTX API itself, to temporarily add a block
+ * after the one carrying the EOM flag, before moving it at the right place. Any
+ * other caller must use htx_add_blk() instead.
+ *
+ * A block of any type must never be empty: <blksz> must never be 0.
  */
-struct htx_blk *htx_add_blk(struct htx *htx, enum htx_blk_type type, uint32_t blksz)
+struct htx_blk *__htx_add_blk(struct htx *htx, enum htx_blk_type type, uint32_t blksz)
 {
 	struct htx_blk *blk;
 
 	BUG_ON(blksz >= 256 << 20);
+	if (unlikely(!blksz))
+		return NULL;
+	if (unlikely(type < HTX_BLK_EOH && htx_hdrs_too_big(htx, blksz)))
+		return NULL;
 	blk = htx_reserve_nxblk(htx, blksz);
 	if (!blk)
 		return NULL;
 	BUG_ON(blk->addr > htx->size);
 
+	blk->flags = HTX_BLK_FL_NONE;
 	blk->info = (type << 28);
+	if (type < HTX_BLK_EOH)
+		htx->hdrs_data += blksz;
 	return blk;
+}
+
+/* Adds a new block of type <type> in the HTX message <htx>. Its content size is
+ * passed but it is the caller responsibility to do the copy.
+ *
+ * Nothing must be added in a message already ended. Otherwise HTTP data and
+ * tunneled data could be mixed. The message must be fully consumed first.
+ */
+struct htx_blk *htx_add_blk(struct htx *htx, enum htx_blk_type type, uint32_t blksz)
+{
+	/* Only tunneled data may be added in a message already ended */
+	BUG_ON(htx_msg_ended(htx) && type != HTX_BLK_RAW_DATA);
+	return __htx_add_blk(htx, type, blksz);
 }
 
 /* Removes the block <blk> from the HTX message <htx>. The function returns the
@@ -356,6 +408,7 @@ struct htx_blk *htx_add_blk(struct htx *htx, enum htx_blk_type type, uint32_t bl
  */
 struct htx_blk *htx_remove_blk(struct htx *htx, struct htx_blk *blk)
 {
+	struct htx_blk *prevblk, *nextblk;
 	enum htx_blk_type type;
 	uint32_t pos, addr, sz;
 
@@ -370,36 +423,46 @@ struct htx_blk *htx_remove_blk(struct htx *htx, struct htx_blk *blk)
 		return NULL;
 	}
 
+	/* Get prev and next blocks, skipping all UNUSED blocks.
+	 *   <prevblk> may NULL if the head is removed otherwise it must exists
+	 *   <nextblk> may NULL if the tail is removed otherwise it must exists
+	 */
+	prevblk = htx_get_prev_blk(htx, blk);
+	nextblk = htx_get_next_blk(htx, blk);
+
+	/* There is at least 2 used blocks, so (head != tail and tail > 0) */
+
 	type = htx_get_blk_type(blk);
 	pos  = htx_get_blk_pos(htx, blk);
 	sz   = htx_get_blksz(blk);
 	addr = blk->addr;
 	if (type != HTX_BLK_UNUSED) {
 		/* Mark the block as unused, decrement allocated size */
+		if (type < HTX_BLK_EOH)
+			htx->hdrs_data -= sz;
 		htx->data -= htx_get_blksz(blk);
+		blk->flags = HTX_BLK_FL_NONE;
 		blk->info = ((uint32_t)HTX_BLK_UNUSED << 28);
 	}
 
-	/* There is at least 2 blocks, so tail is always > 0 */
+
 	if (pos == htx->head) {
 		/* move the head forward */
-		htx->head++;
+		BUG_ON_HOT(prevblk != NULL || nextblk == NULL);
+		htx->head = htx_get_blk_pos(htx, nextblk);
 	}
 	else if (pos == htx->tail) {
-		/* remove the tail. this was the last inserted block so
-		 * return NULL. */
-		htx->tail--;
-		blk = NULL;
+		/* remove the tail */
+		BUG_ON_HOT(prevblk == NULL || nextblk != NULL);
+		htx->tail = htx_get_blk_pos(htx, prevblk);
 		goto end;
 	}
 	else
 		htx->flags |= HTX_FL_FRAGMENTED;
 
-	blk = htx_get_blk(htx, pos+1);
-
   end:
 	if (pos == htx->first)
-		htx->first = (blk ? htx_get_blk_pos(htx, blk) : -1);
+		htx->first = (nextblk ? htx_get_blk_pos(htx, nextblk) : -1);
 
 	if (htx->head == htx->tail) {
 		/* If there is just one block in the HTX message, free space can
@@ -429,7 +492,7 @@ struct htx_blk *htx_remove_blk(struct htx *htx, struct htx_blk *blk)
 	BUG_ON((int32_t)htx->head_addr < 0);
 	BUG_ON(htx->end_addr > htx->tail_addr);
 	BUG_ON(htx->head_addr > htx->end_addr);
-	return blk;
+	return nextblk;
 }
 
 /* Looks for the HTX block containing the offset <offset>, starting at the HTX
@@ -466,7 +529,7 @@ void htx_truncate(struct htx *htx, uint32_t offset)
 	struct htx_ret htxret = htx_find_offset(htx, offset);
 
 	blk = htxret.blk;
-	if (blk && htxret.ret && htx_get_blk_type(blk) == HTX_BLK_DATA) {
+	if (blk && htxret.ret && htx_is_data_type(htx_get_blk_type(blk))) {
 		htx_change_blk_value_len(htx, blk, htxret.ret);
 		blk = htx_get_next_blk(htx, blk);
 	}
@@ -512,12 +575,8 @@ struct htx_ret htx_drain(struct htx *htx, uint32_t count)
 		uint32_t sz = htx_get_blksz(blk);
 		enum htx_blk_type type = htx_get_blk_type(blk);
 
-		/* Ignore unused block */
-		if (type == HTX_BLK_UNUSED)
-			goto next;
-
 		if (sz > count) {
-			if (type == HTX_BLK_DATA) {
+			if (htx_is_data_type(type)) {
 				htx_cut_data_blk(htx, blk, count);
 				htxret.ret += count;
 			}
@@ -525,7 +584,6 @@ struct htx_ret htx_drain(struct htx *htx, uint32_t count)
 		}
 		count -= sz;
 		htxret.ret += sz;
-	  next:
 		blk = htx_remove_blk(htx, blk);
 	}
 	htxret.blk = blk;
@@ -539,13 +597,26 @@ struct htx_ret htx_drain(struct htx *htx, uint32_t count)
  * returned. Otherwise, on success, the updated block (or the new one) is
  * returned. Due to its nature this function can be expensive and should be
  * avoided whenever possible.
+ *
+ * This is the unsafe version. It does not check the message was not already
+ * ended. It must only be used by the HTX API itself, to temporarily add a block
+ * after the one carrying the EOM flag, before moving it at the right place. Any
+ * other caller must use htx_add_data_type_atonce() instead.
+ *
+ * Nothing is added when <data> is empty: an empty DATA or RAW_DATA block must
+ * never be created (see __htx_add_blk()). NULL is returned in this case.
  */
-struct htx_blk *htx_add_data_atonce(struct htx *htx, struct ist data)
+struct htx_blk *__htx_add_data_type_atonce(struct htx *htx, struct ist data, enum htx_blk_type type)
 {
 	struct htx_blk *blk, *tailblk;
 	void *ptr;
 	uint32_t sz, tailroom, headroom;
 	uint32_t flags = 0;
+
+	BUG_ON(!htx_is_data_type(type));
+
+	if (!data.len)
+		return NULL;
 
 	if (htx->head == -1)
 		goto add_new_block;
@@ -561,9 +632,11 @@ struct htx_blk *htx_add_data_atonce(struct htx *htx, struct ist data)
 	sz = htx_get_blksz(tailblk);
 
 	/* Don't try to append data if the last inserted block is not of the
-	 * same type */
-	if (htx_get_blk_type(tailblk) != HTX_BLK_DATA) {
-		if (htx_get_blk_type(tailblk) > HTX_BLK_DATA)
+	 * same type or if it is the end of the message */
+	if (tailblk->flags & HTX_BLK_FL_EOM)
+		goto add_new_block;
+	if (htx_get_blk_type(tailblk) != type) {
+		if (htx_get_blk_type(tailblk) > type)
 			flags |= HTX_FL_UNORDERED;
 		goto add_new_block;
 	}
@@ -604,7 +677,7 @@ struct htx_blk *htx_add_data_atonce(struct htx *htx, struct ist data)
 	goto end;
 
   add_new_block:
-	blk = htx_add_blk(htx, HTX_BLK_DATA, data.len);
+	blk = __htx_add_blk(htx, type, data.len);
 	if (!blk)
 		return NULL;
 	blk->info += data.len;
@@ -619,21 +692,70 @@ struct htx_blk *htx_add_data_atonce(struct htx *htx, struct ist data)
 	return blk;
 }
 
+/* Tries to append data of type <type> to the last inserted block, if the type
+ * matches and if there is enough space to take it all. If the space wraps, the
+ * buffer is defragmented and a new block is inserted. If an error occurred,
+ * NULL is returned. Otherwise, on success, the updated block (or the new one)
+ * is returned.
+ *
+ * Only tunneled data may be added in a message already ended. Otherwise HTTP
+ * data and tunneled data could be mixed. The message must be fully consumed
+ * first.
+ */
+struct htx_blk *htx_add_data_type_atonce(struct htx *htx, struct ist data, enum htx_blk_type type)
+{
+	BUG_ON(!htx_is_data_type(type));
+
+	/* Only tunneled data may be added in a message already ended */
+	BUG_ON(htx_msg_ended(htx) && type != HTX_BLK_RAW_DATA);
+
+	return __htx_add_data_type_atonce(htx, data, type);
+}
+
+/* Tries to append HTTP data to the last inserted block. See
+ * htx_add_data_type_atonce() for details.
+ */
+struct htx_blk *htx_add_data_atonce(struct htx *htx, struct ist data)
+{
+	return htx_add_data_type_atonce(htx, data, HTX_BLK_DATA);
+}
+
 /* Replaces a value part of a block by a new one. The new part can be smaller or
  * larger than the old one. This function works for any kind of block with
  * attached data. It returns the new block on success, otherwise it returns
  * NULL.
+ *
+ * A block of any type must never be emptied: NULL is returned if the
+ * replacement removes all the data of the block. The caller must remove the
+ * block with htx_remove_blk(), taking care of the EOM flag, if the removed
+ * block was carrying it.
  */
 struct htx_blk *htx_replace_blk_value(struct htx *htx, struct htx_blk *blk,
 				      const struct ist old, const struct ist new)
 {
+	enum htx_blk_type type;
 	struct ist n, v;
 	int32_t delta;
 	int ret;
 
+	type = htx_get_blk_type(blk);
 	n  = htx_get_blk_name(htx, blk);
 	v  = htx_get_blk_value(htx, blk);
 	delta = new.len - old.len;
+
+	if (unlikely((int32_t)htx_get_blksz(blk) + delta == 0))
+		return NULL;
+
+	/* The value length of a header or a trailer is encoded on 20 bits. It
+	 * must not overflow on the other fields of the block descriptor.
+	 */
+	if (unlikely((type == HTX_BLK_HDR || type == HTX_BLK_TLR) &&
+		     v.len + delta > HTX_HDR_VALUE_MAX_LEN))
+		return NULL;
+
+	if (unlikely(type < HTX_BLK_EOH && htx_hdrs_too_big(htx, delta)))
+		return NULL;
+
 	ret = htx_prepare_blk_expansion(htx, blk, delta);
 	if (!ret)
 		return NULL; /* not enough space */
@@ -719,6 +841,10 @@ struct htx_blk *htx_replace_blk_value(struct htx *htx, struct htx_blk *blk,
 		htx_memcpy(htx_get_blk_ptr(htx, blk), b_orig(chunk), b_data(chunk));
 		free_trash_chunk(chunk);
 	}
+
+	if (type < HTX_BLK_EOH)
+		htx->hdrs_data += delta;
+
 	return blk;
 }
 
@@ -740,7 +866,10 @@ size_t htx_xfer(struct htx *dst, struct htx *src, size_t count, unsigned int fla
 	uint32_t max, last_dstblk_sz;
 	int dst_full = 0;
 
-
+	/* Note: no test on the end of the message here. Blocks are added one by
+	 * one below, using the safe functions. So invalid additions in a message
+	 * already ended are detected there.
+	 */
 	last_dstblk = NULL;
 	last_dstblk_sz = 0;
 	for (blk = htx_get_head_blk(src); blk && count > meta_sz; blk = htx_get_next_blk(src, blk)) {
@@ -750,8 +879,6 @@ size_t htx_xfer(struct htx *dst, struct htx *src, size_t count, unsigned int fla
 
 		/* Ignore unused block */
 		type = htx_get_blk_type(blk);
-		if (type == HTX_BLK_UNUSED)
-			continue;
 
 		if ((flags & HTX_XFER_HDRS_ONLY) &&
 		    type != HTX_BLK_REQ_SL && type != HTX_BLK_RES_SL &&
@@ -768,9 +895,10 @@ size_t htx_xfer(struct htx *dst, struct htx *src, size_t count, unsigned int fla
 		sz = htx_get_blksz(blk);
 		switch (type) {
 		case HTX_BLK_DATA:
+		case HTX_BLK_RAW_DATA:
 			v = htx_get_blk_value(src, blk);
 			v = isttrim(v, max);
-			v.len = htx_add_data(dst, v);
+			v.len = htx_add_data_type(dst, v, type);
 			if (!v.len) {
 				dst_full = 1;
 				goto stop;
@@ -783,6 +911,7 @@ size_t htx_xfer(struct htx *dst, struct htx *src, size_t count, unsigned int fla
 				dst_full = 1;
 				goto stop;
 			}
+			last_dstblk->flags = blk->flags;
 			break;
 
 		default:
@@ -796,6 +925,7 @@ size_t htx_xfer(struct htx *dst, struct htx *src, size_t count, unsigned int fla
 				dst_full = 1;
 				goto stop;
 			}
+			last_dstblk->flags = blk->flags;
 			last_dstblk->info = blk->info;
 			htx_memcpy(htx_get_blk_ptr(dst, last_dstblk), htx_get_blk_ptr(src, blk), sz);
 			last_dstblk_sz = sz;
@@ -862,137 +992,20 @@ size_t htx_xfer(struct htx *dst, struct htx *src, size_t count, unsigned int fla
 			 * block is not NULL, it means a partial copy was performed. So
 			 * cut the source block accordingly
 			 */
-			if (last_dstblk && blk2 && htx_get_blk_type(blk2) == HTX_BLK_DATA) {
+			if (last_dstblk && blk2 && htx_is_data_type(htx_get_blk_type(blk2))) {
 				htx_cut_data_blk(src, blk2, last_dstblk_sz);
 			}
 		}
 	}
 
-	/* Everything was copied, transfer terminal HTX flags too */
+	/* Everything was copied, transfer HTX error flags too */
 	if (!blk) {
-		dst->flags |= (src->flags & (HTX_FL_EOM|HTX_FL_PARSING_ERROR|HTX_FL_PROCESSING_ERROR));
-		src->flags = 0;
+		dst->flags |= (src->flags & (HTX_FL_PARSING_ERROR|HTX_FL_PROCESSING_ERROR));
+		if (!(flags & HTX_XFER_KEEP_SRC_BLKS))
+			src->flags = 0;
 	}
 
 	return ret;
-}
-
-/* Transfer HTX blocks from <src> to <dst>, stopping once the first block of the
- * type <mark> is transferred (typically EOH or EOT) or when <count> bytes were
- * moved (including payload and meta-data). It returns the number of bytes moved
- * and the last HTX block inserted in <dst>.
- *
- * DEPRECATED
- */
-struct htx_ret htx_xfer_blks(struct htx *dst, struct htx *src, uint32_t count,
-			     enum htx_blk_type mark)
-{
-	struct htx_blk   *blk, *dstblk;
-	struct htx_blk   *srcref, *dstref;
-	struct ist v;
-	enum htx_blk_type type;
-	uint32_t	  max, sz, ret;
-
-	ret = htx_used_space(dst);
-	srcref = dstref = dstblk = NULL;
-
-	/* blocks are not removed yet from <src> HTX message to be able to
-	 * rollback the transfer if all the headers/trailers are not copied.
-	 */
-	for (blk = htx_get_head_blk(src); blk && count; blk = htx_get_next_blk(src, blk)) {
-		type = htx_get_blk_type(blk);
-		sz = htx_get_blksz(blk);
-
-		/* Ignore unused block */
-		if (type == HTX_BLK_UNUSED)
-			continue;
-
-		max = htx_get_max_blksz(dst, count);
-		if (!max)
-			break;
-
-		switch (type) {
-			case HTX_BLK_DATA:
-				v = htx_get_blk_value(src, blk);
-				v = isttrim(v, max);
-				v.len = htx_add_data(dst, v);
-				if (!v.len)
-					goto stop;
-				dstblk = htx_get_tail_blk(dst);
-				count -= sizeof(*dstblk) + v.len;
-				if (v.len != sz) {
-					/* Partial xfer: don't remove <blk> from <src> but
-					 * resize its content */
-					htx_cut_data_blk(src, blk, v.len);
-					goto stop;
-				}
-				break;
-			default:
-				/* Only DATA blocks can be partially xferred */
-				if (sz > max)
-					goto stop;
-				dstblk = htx_add_blk(dst, type, sz);
-				if (!dstblk)
-					goto stop;
-				dstblk->info = blk->info;
-				htx_memcpy(htx_get_blk_ptr(dst, dstblk), htx_get_blk_ptr(src, blk), sz);
-				count -= sizeof(*dstblk) + sz;
-				break;
-		}
-
-		/* Save <blk> to <srcref> and <dstblk> to <dstref> when we start
-		 * to xfer headers or trailers. When EOH/EOT block is reached,
-		 * both are reset. It is mandatory to be able to rollback a
-		 * partial transfer.
-		 */
-		if (!srcref && !dstref &&
-		    (type == HTX_BLK_REQ_SL || type == HTX_BLK_RES_SL || type == HTX_BLK_TLR)) {
-			srcref = blk;
-			dstref = dstblk;
-		}
-		else if (type == HTX_BLK_EOH || type == HTX_BLK_EOT)
-			srcref = dstref = NULL;
-
-		/* <mark> allows a copy of the block which matched, then stop */
-		if (type == mark) {
-			blk = htx_get_next_blk(src, blk);
-			break;
-		}
-	}
-  stop:
-	if (unlikely(dstref)) {
-		/* Headers or trailers part was partially xferred, so rollback
-		 * the copy by removing all block between <dstref> and <dstblk>,
-		 * both included. <dstblk> may be NULL.
-		 */
-		while (dstref && dstref != dstblk)
-			dstref = htx_remove_blk(dst, dstref);
-		if (dstblk)
-			htx_remove_blk(dst, dstblk);
-
-		/* <dst> HTX message is empty, it means the headers or trailers
-		 * part is too big to be copied at once.
-		 */
-		if (htx_is_empty(dst))
-			src->flags |= HTX_FL_PARSING_ERROR;
-	}
-
-	/* Now, remove xferred blocks from <src> htx message */
-	if (!blk && !srcref) {
-		/* End of src reached, all blocks were consumed, drain all data */
-		htx_drain(src, src->data);
-	}
-	else {
-		/* Remove all block from the head to <blk>, or <srcref> if defined, excluded */
-		srcref = (srcref ? srcref : blk);
-		for (blk = htx_get_head_blk(src); blk && blk != srcref; blk = htx_remove_blk(src, blk));
-	}
-
-	if (htx_is_empty(src))
-		dst->flags |= (src->flags & (HTX_FL_EOM|HTX_FL_PARSING_ERROR|HTX_FL_PROCESSING_ERROR));
-
-	ret = htx_used_space(dst) - ret;
-	return (struct htx_ret){.ret = ret, .blk = dstblk};
 }
 
 /* Replaces an header by a new one. The new header can be smaller or larger than
@@ -1011,7 +1024,13 @@ struct htx_blk *htx_replace_header(struct htx *htx, struct htx_blk *blk,
 	if (type != HTX_BLK_HDR)
 		return NULL;
 
+	if (name.len > HTX_HDR_NAME_MAX_LEN || value.len > HTX_HDR_VALUE_MAX_LEN)
+		return NULL;
+
 	delta = name.len + value.len - htx_get_blksz(blk);
+	if (unlikely(htx_hdrs_too_big(htx, delta)))
+		return NULL;
+
 	ret = htx_prepare_blk_expansion(htx, blk, delta);
 	if (!ret)
 		return NULL; /* not enough space */
@@ -1029,6 +1048,8 @@ struct htx_blk *htx_replace_header(struct htx *htx, struct htx_blk *blk,
 		blk->info = (type << 28) + (value.len << 8) + name.len;
 		htx->data += delta;
 	}
+
+	htx->hdrs_data += delta;
 
 	/* Finally, copy data. */
 	ptr = htx_get_blk_ptr(htx, blk);
@@ -1062,6 +1083,10 @@ struct htx_sl *htx_replace_stline(struct htx *htx, struct htx_blk *blk, const st
 
 	sz = htx_get_blksz(blk);
 	delta = sizeof(*sl) + p1.len + p2.len + p3.len - sz;
+
+	if (unlikely(htx_hdrs_too_big(htx, delta)))
+		return NULL;
+
 	ret = htx_prepare_blk_expansion(htx, blk, delta);
 	if (!ret)
 		return NULL; /* not enough space */
@@ -1078,6 +1103,8 @@ struct htx_sl *htx_replace_stline(struct htx *htx, struct htx_blk *blk, const st
 		blk->info = (type << 28) + sz + delta;
 		htx->data += delta;
 	}
+
+	htx->hdrs_data += delta;
 
 	/* Restore start-line info and flags and copy parts of the start-line */
 	sl = htx_get_blk_ptr(htx, blk);
@@ -1108,11 +1135,13 @@ struct htx_ret htx_reserve_max_data(struct htx *htx)
 	int32_t len = htx_free_data_space(htx);
 	uint32_t flags = 0;
 
-	if (htx->head == -1)
-		goto rsv_new_block;
+	BUG_ON(htx_msg_ended(htx));
 
 	if (!len)
 		return (struct htx_ret){.ret = 0, .blk = NULL};
+
+	if (htx->head == -1)
+		goto rsv_new_block;
 
 	/* get the tail and head block */
 	tailblk = htx_get_tail_blk(htx);
@@ -1120,7 +1149,9 @@ struct htx_ret htx_reserve_max_data(struct htx *htx)
 		goto rsv_new_block;
 
 	/* Don't try to append data if the last inserted block is not of the
-	 * same type */
+	 * same type or if it is the end of the message */
+	if (tailblk->flags & HTX_BLK_FL_EOM)
+		goto rsv_new_block;
 	if (htx_get_blk_type(tailblk) != HTX_BLK_DATA) {
 		if (htx_get_blk_type(tailblk) > HTX_BLK_DATA)
 			flags |= HTX_FL_UNORDERED;
@@ -1152,7 +1183,6 @@ struct htx_ret htx_reserve_max_data(struct htx *htx)
 	if (room < len)
 		len = room;
 
-append_data:
 	htx_change_blk_value_len(htx, tailblk, sz+len);
 
 	BUG_ON((int32_t)htx->tail_addr < 0);
@@ -1174,13 +1204,18 @@ rsv_new_block:
  * possible. It returns the number of bytes consumed from <data>, which may be
  * zero if nothing could be copied.
  */
-size_t htx_add_data(struct htx *htx, const struct ist data)
+size_t htx_add_data_type(struct htx *htx, const struct ist data, enum htx_blk_type type)
 {
 	struct htx_blk *blk, *tailblk;
 	void *ptr;
 	uint32_t sz, room;
 	int32_t len = data.len;
 	uint32_t flags = 0;
+
+	BUG_ON(!htx_is_data_type(type));
+
+	/* Only tunneled data may be added in a message already ended */
+	BUG_ON(htx_msg_ended(htx) && type != HTX_BLK_RAW_DATA);
 
 	/* Not enough space to store data */
 	if (len > htx_free_data_space(htx))
@@ -1198,9 +1233,11 @@ size_t htx_add_data(struct htx *htx, const struct ist data)
 		goto add_new_block;
 
 	/* Don't try to append data if the last inserted block is not of the
-	 * same type */
-	if (htx_get_blk_type(tailblk) != HTX_BLK_DATA) {
-		if (htx_get_blk_type(tailblk) > HTX_BLK_DATA)
+	 * same type or if it is the end of the message */
+	if (tailblk->flags & HTX_BLK_FL_EOM)
+		goto add_new_block;
+	if (htx_get_blk_type(tailblk) != type) {
+		if (htx_get_blk_type(tailblk) > type)
 			flags |= HTX_FL_UNORDERED;
 		goto add_new_block;
 	}
@@ -1244,7 +1281,7 @@ size_t htx_add_data(struct htx *htx, const struct ist data)
 	return len;
 
   add_new_block:
-	blk = htx_add_blk(htx, HTX_BLK_DATA, len);
+	blk = htx_add_blk(htx, type, len);
 	if (!blk)
 		return 0;
 
@@ -1252,6 +1289,21 @@ size_t htx_add_data(struct htx *htx, const struct ist data)
 	blk->info += len;
 	htx_memcpy(htx_get_blk_ptr(htx, blk), data.ptr, len);
 	return len;
+}
+
+/* Adds an HTTP DATA block in <htx>. See htx_add_data_type() for details. */
+size_t htx_add_data(struct htx *htx, const struct ist data)
+{
+	return htx_add_data_type(htx, data, HTX_BLK_DATA);
+}
+
+/* Adds a RAW DATA block in <htx>, to store tunneled data. Unlike HTTP data,
+ * these ones may be added in a message already ended. See htx_add_data_type()
+ * for details.
+ */
+size_t htx_add_raw_data(struct htx *htx, const struct ist data)
+{
+	return htx_add_data_type(htx, data, HTX_BLK_RAW_DATA);
 }
 
 
@@ -1264,16 +1316,26 @@ size_t htx_add_data(struct htx *htx, const struct ist data)
 struct htx_blk *htx_add_last_data(struct htx *htx, struct ist data)
 {
 	struct htx_blk *blk, *pblk;
+	int eom = htx_msg_ended(htx);
 
-	blk = htx_add_data_atonce(htx, data);
+	/* Data may be added in a message already ended. In this case, the block
+	 * is first appended, after the block carrying the EOM flag, and then
+	 * moved after the last DATA block. So the unsafe version is used here and
+	 * the EOM flag is transferred below.
+	 */
+	blk = __htx_add_data_type_atonce(htx, data, HTX_BLK_DATA);
 	if (!blk)
 		return NULL;
 
 	for (pblk = htx_get_prev_blk(htx, blk); pblk; pblk = htx_get_prev_blk(htx, pblk)) {
-		if (htx_get_blk_type(pblk) <= HTX_BLK_DATA)
+		if (htx_get_blk_type(pblk) <= HTX_BLK_DATA) {
+			blk->flags |= (pblk->flags & HTX_BLK_FL_EOM);
+			pblk->flags &= ~HTX_BLK_FL_EOM;
 			break;
+		}
 
 		/* Swap .addr and .info fields */
+		blk->flags ^= pblk->flags; pblk->flags ^= blk->flags; blk->flags ^= pblk->flags;
 		blk->addr ^= pblk->addr; pblk->addr ^= blk->addr; blk->addr ^= pblk->addr;
 		blk->info ^= pblk->info; pblk->info ^= blk->info; blk->info ^= pblk->info;
 
@@ -1282,37 +1344,19 @@ struct htx_blk *htx_add_last_data(struct htx *htx, struct ist data)
 		blk = pblk;
 	}
 
+	/* The EOM flag was transferred on the new DATA block, or moved with the
+	 * blocks placed after it. So a message already ended must still be ended.
+	 */
+	BUG_ON_HOT(eom && !htx_msg_ended(htx));
 	return blk;
-}
-
-/* Moves the block <blk> just before the block <ref>. Both blocks must be in the
- * HTX message <htx> and <blk> must be placed after <ref>. pointer to these
- * blocks are updated to remain valid after the move. */
-void htx_move_blk_before(struct htx *htx, struct htx_blk **blk, struct htx_blk **ref)
-{
-	struct htx_blk *cblk, *pblk;
-
-	cblk = *blk;
-	for (pblk = htx_get_prev_blk(htx, cblk); pblk; pblk = htx_get_prev_blk(htx, pblk)) {
-		htx->flags |= HTX_FL_UNORDERED;
-
-		/* Swap .addr and .info fields */
-		cblk->addr ^= pblk->addr; pblk->addr ^= cblk->addr; cblk->addr ^= pblk->addr;
-		cblk->info ^= pblk->info; pblk->info ^= cblk->info; cblk->info ^= pblk->info;
-
-		if (cblk->addr == pblk->addr)
-			cblk->addr += htx_get_blksz(pblk);
-		if (pblk == *ref)
-			break;
-		cblk = pblk;
-	}
-	*blk = cblk;
-	*ref = pblk;
 }
 
 /* Append the HTX message <src> to the HTX message <dst>. It returns 1 on
  * success and 0 on error.  All the message or nothing is copied. If an error
- * occurred, all blocks from <src> already appended to <dst> are truncated.
+ * occurred, all blocks from <src> already appended to <dst> are truncated. On
+ * success, the EOM flag is set on <dst> if also set on <src>.
+ *
+ * It is the caller responsibility to take care the result remains valid.
  */
 int htx_append_msg(struct htx *dst, const struct htx *src)
 {
@@ -1320,20 +1364,18 @@ int htx_append_msg(struct htx *dst, const struct htx *src)
 	enum htx_blk_type type;
 	uint32_t blksz, offset = dst->data;
 
+	BUG_ON(htx_msg_ended(dst));
+
 	for (blk = htx_get_head_blk(src); blk; blk = htx_get_next_blk(src, blk)) {
 		type = htx_get_blk_type(blk);
-
-		if (type == HTX_BLK_UNUSED)
-			continue;
-
 		blksz = htx_get_blksz(blk);
 		newblk = htx_add_blk(dst, type, blksz);
 		if (!newblk)
 			goto error;
+		newblk->flags = blk->flags;
 		newblk->info = blk->info;
 		htx_memcpy(htx_get_blk_ptr(dst, newblk), htx_get_blk_ptr(src, blk), blksz);
 	}
-
 	return 1;
 
   error:

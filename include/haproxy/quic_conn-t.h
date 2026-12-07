@@ -222,6 +222,7 @@ extern const struct quic_version *preferred_version;
 extern const struct quic_version *quic_version_draft_29;
 extern const struct quic_version *quic_version_1;
 extern const struct quic_version *quic_version_2;
+extern const struct quic_version quic_version_VN_reserved;
 
 /* unused: 0x01 */
 /* Flag the packet number space as requiring an ACK frame to be sent. */
@@ -310,6 +311,7 @@ struct qcc_app_ops;
         /* QUIC connection level counters */                                   \
         struct quic_conn_cntrs cntrs;                                          \
         struct connection *conn;                                               \
+        struct port_range *sport_range;                                        \
     }
 
 struct quic_conn {
@@ -334,6 +336,11 @@ struct quic_conn {
 #endif
 
 	uint64_t next_cid_seq_num;
+	/* Highest CID sequence number sent to the peer. <next_cid_seq_num>
+	 * counts allocated CIDs: a NEW_CONNECTION_ID frame may still be queued
+	 * or in flight for a recently allocated one.
+	 */
+	uint64_t max_sent_cid_seq_num;
 	/* Initial hash computed from first ID (derived from ODCID).
 	 * it could be reused to derive extra CIDs from the same hash
 	 */
@@ -382,9 +389,15 @@ struct quic_conn {
 		struct buffer buf;
 		struct list pkt_list;
 
-		/* first unhandled streams ID, set by MUX after release */
+		/* first unhandled stream IDs, set by MUX on release and then updated by quic-conn */
 		uint64_t stream_max_uni;
 		uint64_t stream_max_bidi;
+		/* first stream IDs, which cannot be opened by the peer due to flow-control, set by MUX after release */
+		uint64_t stream_lim_uni;
+		uint64_t stream_lim_bidi;
+
+		/* Number of received packets which failed authentication. */
+		uint64_t auth_fails;
 	} rx;
 	struct {
 		struct quic_tls_kp prv_rx;
@@ -451,7 +464,7 @@ struct quic_conn_closed {
 #define QUIC_FL_CONN_HPKTNS_DCD                  (1U << 16) /* Handshake packet number space discarded  */
 #define QUIC_FL_CONN_PEER_VALIDATED_ADDR         (1U << 17) /* Peer address is considered as validated for this connection. */
 #define QUIC_FL_CONN_NO_TOKEN_RCVD               (1U << 18) /* Client dit not send any token */
-#define QUIC_FL_CONN_SCID_RECEIVED               (1U << 19) /* (client only: first Initial received. */
+#define QUIC_FL_CONN_SCID_RECEIVED               (1U << 19) /* (client only: first Initial accepted. */
 #define QUIC_FL_CONN_XPRT_CLOSED                 (1U << 20) /* close callback of xprt layer already called */
 /* gap here */
 #define QUIC_FL_CONN_TO_KILL                     (1U << 24) /* Unusable connection, to be killed */

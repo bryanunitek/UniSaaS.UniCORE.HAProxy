@@ -1,6 +1,5 @@
 # HAProxy
 
-[![AWS-LC](https://github.com/haproxy/haproxy/actions/workflows/aws-lc.yml/badge.svg)](https://github.com/haproxy/haproxy/actions/workflows/aws-lc.yml)
 [![Illumos](https://github.com/haproxy/haproxy/actions/workflows/illumos.yml/badge.svg)](https://github.com/haproxy/haproxy/actions/workflows/illumos.yml)
 [![NetBSD](https://github.com/haproxy/haproxy/actions/workflows/netbsd.yml/badge.svg)](https://github.com/haproxy/haproxy/actions/workflows/netbsd.yml)
 [![CrossCompile](https://github.com/haproxy/haproxy/actions/workflows/cross-zoo.yml/badge.svg)](https://github.com/haproxy/haproxy/actions/workflows/cross-zoo.yml)
@@ -41,6 +40,7 @@ Please refer to the following files depending on what you're looking for:
   - [BRANCHES](BRANCHES) to understand the project's life cycle and what version to use
   - [LICENSE](LICENSE) for the project's license
   - [CONTRIBUTING](CONTRIBUTING) for the process to follow to submit contributions
+  - [ doc/haterm.txt ](doc/haterm.txt) and [ doc/haload.txt ](doc/haload.txt) for load generation utilities
 
 The more detailed documentation is located into the doc/ directory:
 

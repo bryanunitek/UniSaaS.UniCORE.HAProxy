@@ -92,7 +92,7 @@ enum h1m_state {
 #define H1_MF_XFER_ENC          0x00000200 // transfer-encoding is present
 #define H1_MF_NO_PHDR           0x00000400 // don't add pseudo-headers in the header list
 #define H1_MF_HDRS_ONLY         0x00000800 // parse headers only
-#define H1_MF_CLEAN_CONN_HDR    0x00001000 // skip close/keep-alive values of connection headers during parsing
+#define H1_MF_CLEAN_CONN_HDR    0x00001000 // skip close/keep-alive values of connection headers and h2c/h2 values of upgrade headers during parsing (rewrites the buffer)
 #define H1_MF_METH_CONNECT      0x00002000 // Set for a response to a CONNECT request
 #define H1_MF_METH_HEAD         0x00004000 // Set for a response to a HEAD request
 #define H1_MF_UPG_WEBSOCKET     0x00008000 // Set for a Websocket upgrade handshake
@@ -104,9 +104,14 @@ enum h1m_state {
  *
  * WARNING: Don't forget to update it if a new flag must be preserved when
  *          headers parsing is restarted.
+ *
+ * Note: H1_MF_CONN_CLO and H1_MF_CONN_KAL must be preserved because the
+ *       corresponding values may have been removed from the connection
+ *       headers before the restart (see h1_parse_connection_header()).
  */
 #define H1_MF_RESTART_MASK    (H1_MF_RESP|H1_MF_TOLOWER|H1_MF_NO_PHDR|H1_MF_HDRS_ONLY| \
-			       H1_MF_CLEAN_CONN_HDR|H1_MF_METH_CONNECT|H1_MF_METH_HEAD)
+			       H1_MF_CLEAN_CONN_HDR|H1_MF_METH_CONNECT|H1_MF_METH_HEAD| \
+			       H1_MF_CONN_CLO|H1_MF_CONN_KAL)
 
 /* Note: for a connection to be persistent, we need this for the request :
  *   - one of CLEN or CHNK
@@ -244,6 +249,164 @@ static inline int h1_skip_chunk_crlf(const struct buffer *buf, int start, int st
 	return bytes;
 }
 
+/* Parses the chunk extensions of a chunk-size line, which must exactly follow
+ * this syntax (RFC9112#7.1.1):
+ *
+ *     *( BWS ';' BWS name [ BWS '=' BWS value ] )
+ *
+ *   with:
+ *     name:  token
+ *     value: token / quoted-string
+ *
+ * BWS are only permitted before a ';' or around the '=', so no space may
+ * appear before the CR. It works on contiguous memory, using the same reverse
+ * index convention as the contiguous chunks parser: the current character is
+ * end[ridx], with ridx < 0 and reaching zero at the end of the input. It
+ * must be called on the first character after the chunk size when it is not
+ * a CR. It returns:
+ *   < 0 : extensions are valid, this is the new reverse index of the final CR
+ *   = 0 : more data are needed
+ *   > 0 : invalid syntax, this is the opposite of the faulty char's index
+ *
+ * It is force-inlined because some attacks consist in sending tons of tiny
+ * chunks carrying an extension each (e.g. "1;1\r\n1\r\n"), so this must cost
+ * no more than the size parsing itself.
+ */
+static forceinline ssize_t h1_parse_chunk_ext(const char *end, ssize_t ridx)
+{
+	int quote = 0;
+	int equal = 0;
+	int bws = 0;
+
+	while (1) {
+		if (likely(end[ridx] == '\r')) {
+			/* CR, the CRLF is checked by the caller */
+			if (unlikely(bws || equal || quote)) {
+				/* BWS or equal or quote before the end */
+				goto out;
+			}
+			return ridx;
+		}
+		else if (likely(end[ridx] == ';')) {
+			int backslash = 0;
+			int token = 0;
+
+			/* chunk extension, ends at next CRLF */
+			if (!++ridx)
+				return 0;
+
+			/* skip second BWS (before name) */
+			bws = 0;
+			while (unlikely(HTTP_IS_SPHT(end[ridx]))) {
+				bws = 1;
+				if (!++ridx)
+					return 0;
+			}
+
+			/* token */
+			token = 0;
+			while (HTTP_IS_TOKEN(end[ridx])) {
+				token = 1;
+				if (!++ridx)
+					return 0;
+			}
+
+			if (!token) // empty name
+				goto out;
+
+			/* BWS before '=' */
+			bws = 0;
+			while (unlikely(HTTP_IS_SPHT(end[ridx]))) {
+				bws = 1;
+				if (!++ridx)
+					return 0;
+			}
+
+			/* if not '=', must be another ext or CR. Pending
+			 * bws will be handled there.
+			 */
+			if (end[ridx] != '=')
+				continue;
+
+			if (!++ridx)
+				return 0;
+
+			/* We have a value; it must be a non-empty token
+			 * or quoted string after BWS.
+			 */
+			equal = 1;
+
+			/* BWS after '=' */
+			bws = 0;
+			while (unlikely(HTTP_IS_SPHT(end[ridx]))) {
+				bws = 1;
+				if (!++ridx)
+					return 0;
+			}
+
+			if (HTTP_IS_TOKEN(end[ridx])) {
+				token = 1;
+				bws = equal = 0;
+				do {
+					if (!++ridx)
+						return 0;
+				} while (HTTP_IS_TOKEN(end[ridx]));
+
+				/* we have a token, the rest will be validated
+				 * with the next ext or the CR. bws is zero in
+				 * this case.
+				 */
+				equal = 0;
+				continue;
+			}
+
+			/* not a token ? must be a quoted string then */
+			if (end[ridx] != '"')
+				goto out;
+
+			if (!++ridx)
+				return 0;
+
+			quote = 1;
+			bws = 0;
+			while (!HTTP_IS_CTL(end[ridx]) || HTTP_IS_SPHT(end[ridx])) {
+				if (backslash)
+					backslash = 0; // escaped char
+				else if (end[ridx] == '"') { // end of quoted-pair
+					quote = 0;
+					if (!++ridx)
+						return 0;
+					break;
+				}
+				else if (quote && end[ridx] == '\\')
+					backslash = 1;
+				if (!++ridx)
+					return 0;
+			}
+
+			/* closing quote met, here we must have CR, BWS or ';',
+			 * ready for another run.
+			 */
+			equal = 0;
+			continue;
+		}
+		else if (unlikely(HTTP_IS_SPHT(end[ridx]))) {
+			/* Skip spaces; they're only allowed before the ';' */
+			bws = 1;
+			do {
+				if (!++ridx)
+					return 0;
+			} while (HTTP_IS_SPHT(end[ridx]));
+		}
+		else {
+			/* all other characters are unexpected, especially LF alone */
+			goto out;
+		}
+	}
+ out:
+	return -ridx;
+}
+
 /* Parse the chunk size start at buf + start and stops before buf + stop. The
  * positions are relative to the buffer's head.
  * It returns the chunk size in <res> and the amount of bytes read this way :
@@ -254,34 +417,42 @@ static inline int h1_skip_chunk_crlf(const struct buffer *buf, int start, int st
  * byte of data after the chunk size, so that we know we can forward exactly
  * msg->next bytes, and msg->sol to contain the exact number of bytes forming
  * the chunk size. That way it is always possible to differentiate between the
- * start of the body and the start of the data. Note: this function is designed
- * to parse wrapped CRLF at the end of the buffer.
+ * start of the body and the start of the data.
+ *
+ * The line is parsed on contiguous memory, using the same reverse index as
+ * the contiguous chunks parser. If it crosses the buffer's end, the buffer is
+ * realigned and the parsing restarts. Positions relative to the buffer's head
+ * remain valid.
  */
-static inline int h1_parse_chunk_size(const struct buffer *buf, int start, int stop, uint64_t *res)
+static inline int h1_parse_chunk_size(struct buffer *buf, int start, int stop, uint64_t *res)
 {
-	const char *ptr = b_peek(buf, start);
-	const char *ptr_old = ptr;
-	const char *end = b_wrap(buf);
-	uint64_t chunk = 0;
-	int backslash = 0;
-	int quote = 0;
+	const char *end;
+	ssize_t ridx, avail;
+	uint64_t chunk;
+	int wraps;
 
-	stop -= start; // bytes left
-	start = stop;  // bytes to transfer
+ restart:
+	/* <avail> contiguous bytes are present before <end> */
+	avail = stop - start;
+	wraps = avail > b_wrap(buf) - b_peek(buf, start);
+	if (wraps)
+		avail = b_wrap(buf) - b_peek(buf, start);
+	end = b_peek(buf, start) + avail;
+	ridx = -avail;
+	chunk = 0;
 
 	/* The chunk size is in the following form, though we are only
 	 * interested in the size and CRLF :
-	 *    1*HEXDIGIT *WSP *[ ';' extensions ] CRLF
+	 *    1*HEXDIGIT *[ BWS ';' extensions ] CRLF
 	 */
 	while (1) {
 		int c;
-		if (!stop)
-			return 0;
-		c = hex2i(*ptr);
+
+		if (!ridx)
+			goto need_more;
+		c = hex2i(end[ridx]);
 		if (c < 0) /* not a hex digit anymore */
 			break;
-		if (unlikely(++ptr >= end))
-			ptr = b_orig(buf);
 		chunk = (chunk << 4) + c;
 		if (unlikely(chunk & 0xF0000000000000ULL)) {
 			/* Don't get more than 13 hexa-digit (2^52 - 1) to never fed possibly
@@ -289,91 +460,51 @@ static inline int h1_parse_chunk_size(const struct buffer *buf, int start, int s
 			 */
 			goto error;
 		}
-		stop--;
+		++ridx;
 	}
 
 	/* empty size not allowed */
-	if (unlikely(ptr == ptr_old))
+	if (unlikely(ridx == -avail))
 		goto error;
 
-	while (HTTP_IS_SPHT(*ptr)) {
-		if (++ptr >= end)
-			ptr = b_orig(buf);
-		if (--stop == 0)
-			return 0;
-	}
+	/* Anything but a CR must be chunk extensions */
+	if (unlikely(end[ridx] != '\r')) {
+		ssize_t ext = h1_parse_chunk_ext(end, ridx);
 
-	/* Up to there, we know that at least one byte is present at *ptr. Check
-	 * for the end of chunk size.
-	 */
-	while (1) {
-		if (likely(*ptr == '\r')) {
-			/* we now have a CR, it must be followed by a LF */
-			if (++ptr >= end)
-				ptr = b_orig(buf);
-			if (--stop == 0)
-				return 0;
-
-			if (*ptr != '\n')
-				goto error;
-			if (++ptr >= end)
-				ptr = b_orig(buf);
-			--stop;
-			/* done */
-			break;
-		}
-		else if (likely(*ptr == ';')) {
-			/* chunk extension, ends at next CRLF */
-			if (++ptr >= end)
-				ptr = b_orig(buf);
-			if (--stop == 0)
-				return 0;
-
-			/* The loop seeks the first CRLF or non-tab CTL char
-			 * and stops there. If a backslash/quote is active,
-			 * it's an error. If none, we assume it's the CRLF
-			 * and go back to the top of the loop checking for
-			 * CR then LF. This way CTLs, lone LF etc are handled
-			 * in the fallback path. This allows to protect
-			 * remotes against their own possibly non-compliant
-			 * chunk-ext parser which could mistakenly skip a
-			 * quoted CRLF. Chunk-ext are not used anyway, except
-			 * by attacks.
-			 */
-			while (!HTTP_IS_CTL(*ptr) || HTTP_IS_SPHT(*ptr)) {
-				if (backslash)
-					backslash = 0; // escaped char
-				else if (*ptr == '\\' && quote)
-					backslash = 1;
-				else if (*ptr == '\\') // backslash not permitted outside quotes
-					goto error;
-				else if (*ptr == '"')  // begin/end of quoted-pair
-					quote = !quote;
-				if (++ptr >= end)
-					ptr = b_orig(buf);
-				if (--stop == 0)
-					return 0;
-			}
-
-			/* mismatched quotes / backslashes end here */
-			if (quote || backslash)
-				goto error;
-
-			/* CTLs (CRLF) fall to the common check */
-			continue;
-		}
-		else
+		if (!ext)
+			goto need_more;
+		if (ext > 0) {
+			ridx = -ext;
 			goto error;
+		}
+		ridx = ext;
 	}
 
-	/* OK we found our CRLF and now <ptr> points to the next byte, which may
+	/* we now have a CR, it must be followed by a LF */
+	if (!++ridx)
+		goto need_more;
+	if (end[ridx] != '\n')
+		goto error;
+	++ridx;
+
+	/* OK we found our CRLF and now end[ridx] is the next byte, which may
 	 * or may not be present. Let's return the number of bytes parsed.
 	 */
 	*res = chunk;
-	return start - stop;
+	return avail + ridx;
+
+ need_more:
+	if (wraps) {
+		/* the line crosses the buffer's end, realign and retry */
+		b_slow_realign_ofs(buf, trash.area, 0);
+		goto restart;
+	}
+	return 0;
+
  error:
 	*res = 0; // just to stop gcc's -Wuninitialized warning :-(
-	return -stop;
+	/* position relative to <stop>: bytes left from the faulty char */
+	return ridx - (stop - start - avail);
 }
 
 /* initializes an H1 message for a request */

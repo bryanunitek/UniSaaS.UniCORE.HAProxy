@@ -41,7 +41,7 @@
 #include <haproxy/ssl_ocsp.h>
 #include <haproxy/ssl_utils.h>
 #include <haproxy/stconn.h>
-#include <haproxy/tools.h>
+#include <haproxy/jwt.h>
 
 /* Uncommitted CKCH transaction */
 
@@ -936,6 +936,22 @@ struct ckch_data *ssl_sock_copy_cert_key_and_chain(struct ckch_data *src,
 		dst->ocsp_issuer = src->ocsp_issuer;
 	}
 	dst->ocsp_cid = OCSP_CERTID_dup(src->ocsp_cid);
+	if (dst->ocsp_cid) {
+		/* Increment the corresponding certificate_ocsp reference
+		 * counter to mirror the decrement happening in
+		 * ssl_sock_free_cert_key_and_chain_contents */
+		struct certificate_ocsp *ocsp = NULL;
+		unsigned char certid[OCSP_MAX_CERTID_ASN1_LENGTH] = {};
+		unsigned int certid_length = 0;
+
+		if (ssl_ocsp_build_response_key(dst->ocsp_cid, (unsigned char*)certid, &certid_length) >= 0) {
+			HA_SPIN_LOCK(OCSP_LOCK, &ocsp_tree_lock);
+			ocsp = (struct certificate_ocsp *)ebmb_lookup(&cert_ocsp_tree, certid, OCSP_MAX_CERTID_ASN1_LENGTH);
+			if (ocsp)
+				ocsp->refcount_store++;
+			HA_SPIN_UNLOCK(OCSP_LOCK, &ocsp_tree_lock);
+		}
+	}
 #endif
 	return dst;
 
@@ -1013,6 +1029,14 @@ void ckch_store_free(struct ckch_store *store)
 	list_for_each_entry_safe(inst, inst_s, &store->ckch_inst, by_ckchs) {
 		ckch_inst_free(inst);
 	}
+
+	/* If the store was actually inserted in the tree we need to remove the
+	 * corresponding JWT tree entry as well. Temporary stores (duplicated for
+	 * a transaction, for instance) share their path with the active store
+	 * and must not remove its JWT entry. */
+	if (store->node.node.leaf_p)
+		jwt_tree_delete_entry(store->path);
+
 	ebmb_delete(&store->node);
 
 	ssl_sock_free_cert_key_and_chain_contents(store->data);
@@ -1075,6 +1099,7 @@ struct ckch_store *ckchs_dup(const struct ckch_store *src)
 		goto error;
 
 
+	dst->conf.used = src->conf.used;
 	dst->conf.ocsp_update_mode = src->conf.ocsp_update_mode;
 	dst->conf.jwt = src->conf.jwt;
 
@@ -1136,12 +1161,11 @@ struct ckch_store *ckchs_dup(const struct ckch_store *src)
 	return dst;
 
 error:
-	while (r && *r) {
-		char *prev = *r;
-		r++;
-		free(prev);
+	if (r) {
+		for (n = 0; r[n]; n++)
+			free(r[n]);
+		free(r);
 	}
-	free(r);
 	ckch_store_free(dst);
 
 	return NULL;
@@ -1179,8 +1203,15 @@ struct ckch_store *ckch_store_new_load_files_path(char *path, char **err)
 
 	ckchs->conf.used = CKCH_CONF_SET_EMPTY;
 
-	/* insert into the ckchs tree */
 	memcpy(ckchs->path, path, strlen(path) + 1);
+
+	/* Insert pubkey into JWT-specific tree */
+	if (jwt_tree_create_entry_from_store(ckchs, err)) {
+		memprintf(err,"%scould not create jwt tree entry for '%s'.", err && *err ? *err : "", path);
+		goto end;
+	}
+
+	/* insert into the ckchs tree */
 	ebst_insert(&ckchs_tree, &ckchs->node);
 	return ckchs;
 
@@ -1225,8 +1256,15 @@ struct ckch_store *ckch_store_new_load_files_conf(char *name, struct ckch_conf *
 
 	conf->crt = tmpcrt;
 
-	/* insert into the ckchs tree */
 	memcpy(ckchs->path, name, strlen(name) + 1);
+
+	/* Insert pubkey into JWT-specific tree */
+	if (jwt_tree_create_entry_from_store(ckchs, err)) {
+		memprintf(err,"%scould not create jwt tree entry for '%s'.", err && *err ? *err : "", ckchs->path);
+		goto end;
+	}
+
+	/* insert into the ckchs tree */
 	ebst_insert(&ckchs_tree, &ckchs->node);
 	return ckchs;
 
@@ -1425,6 +1463,8 @@ void ssl_store_delete_cafile_entry(struct cafile_entry *ca_e)
 	struct ckch_inst_link *link, *link_s;
 	if (!ca_e)
 		return;
+
+	sk_X509_NAME_pop_free(ca_e->ca_list, X509_NAME_free);
 
 	X509_STORE_free(ca_e->ca_store);
 
@@ -1720,15 +1760,15 @@ static int cli_io_handler_show_sni(struct appctx *appctx)
 		return 1;
 
 	/* ctx->bind is NULL only once we finished dumping a frontend or when starting
-	 * so let's dump the header in these cases*/
+	 * so let's dump the header in these cases.
+	 */
 	if (ctx->bind == NULL && (ctx->options & SHOW_SNI_OPT_1FRONTEND ||
-	    (!(ctx->options & SHOW_SNI_OPT_1FRONTEND) && ctx->px == proxies_list)))
+	    (!(ctx->options & SHOW_SNI_OPT_1FRONTEND) && ctx->px == main_proxies_first())))
 		chunk_appendf(trash, "# Frontend/Bind\tSNI\tNegative Filter\tType\tFilename\tNotAfter\tNotBefore\n");
 	if (applet_putchk(appctx, trash) == -1)
 		goto yield;
 
-	for (px = ctx->px; px; px = px->next) {
-
+	for (px = ctx->px; px; px = main_proxies_next(px)) {
 		/* only check the frontends which are not internal proxies */
 		if (!(px->cap & PR_CAP_FE) || (px->cap & PR_CAP_INT))
 			continue;
@@ -1851,19 +1891,20 @@ static int cli_parse_show_sni(char **args, char *payload, struct appctx *appctx,
 	struct show_sni_ctx *ctx = applet_reserve_svcctx(appctx, sizeof(*ctx));
 	int cur_arg = 3;
 
-	ctx->px = proxies_list;
+	ctx->px = main_proxies_first();
 
 	/* look for the right <frontend> to display */
 
 	while (*args[cur_arg]) {
 		struct proxy *px;
+		int found = 0;
 
 		if (strcmp(args[cur_arg], "-f") == 0) {
 
 			if (*args[cur_arg+1] == '\0')
 				return cli_err(appctx, "'-f' requires a frontend name!\n");
 
-			for (px = proxies_list; px; px = px->next) {
+			list_for_each_entry(px, &main_proxies, el) {
 
 				/* only check the frontends */
 				if (!(px->cap & PR_CAP_FE))
@@ -1876,10 +1917,12 @@ static int cli_parse_show_sni(char **args, char *payload, struct appctx *appctx,
 				if (strcmp(px->id, args[cur_arg+1]) == 0) {
 					ctx->px = px;
 					ctx->options |= SHOW_SNI_OPT_1FRONTEND;
+					found = 1;
+					break;
 				}
 			}
 			cur_arg++; /* skip the argument */
-			if (ctx->px == NULL)
+			if (!found)
 				return cli_err(appctx, "Couldn't find the specified frontend!\n");
 
 		} else if (strcmp(args[cur_arg], "-A") == 0) {
@@ -2547,6 +2590,8 @@ static inline int cli_set_ssl_jwt(char **args, struct appctx *appctx, int value)
 
 	ckchs->conf.jwt = value;
 
+	jwt_tree_update_entry_from_store(ckchs, 0);
+
 	HA_SPIN_UNLOCK(CKCH_LOCK, &ckch_lock);
 	return 0;
 
@@ -2658,17 +2703,23 @@ static int cli_io_handler_dump_cert(struct appctx *appctx)
 		if (BIO_reset(bio) == -1)
 			goto end_no_putchk;
 
-		if (!PEM_write_bio_PrivateKey(bio, ckchs->data->key, NULL, NULL, 0, 0, NULL))
-			goto end_no_putchk;
+		/* In some specific cases we miht end up with only a
+		 * certificate but no private key (for JWT token validation for
+		 * instance).
+		 */
+		if (ckchs->data->key) {
+			if (!PEM_write_bio_PrivateKey(bio, ckchs->data->key, NULL, NULL, 0, 0, NULL))
+				goto end_no_putchk;
 
-		write = BIO_read(bio, out->area, out->size-1);
-		if (write == 0)
-			goto end_no_putchk;
-		out->area[write] = '\0';
-		out->data = write;
+			write = BIO_read(bio, out->area, out->size-1);
+			if (write == 0)
+				goto end_no_putchk;
+			out->area[write] = '\0';
+			out->data = write;
 
-		if (applet_putchk(appctx, out) == -1)
-			goto end_no_putchk;
+			if (applet_putchk(appctx, out) == -1)
+				goto end_no_putchk;
+		}
 
 		index++;
 
@@ -2889,6 +2940,14 @@ static void cli_release_commit_cert(struct appctx *appctx)
 {
 	struct commit_cert_ctx *ctx = appctx->svcctx;
 
+	if (ctx->new_ckchs) {
+		/* the transaction is over with its store, which is freed below,
+		 * e.g. if the client left before the end of the commit
+		 */
+		ckchs_transaction.new_ckchs = NULL;
+		ckchs_transaction.old_ckchs = NULL;
+		ckchs_transaction.path = NULL;
+	}
 	ckch_store_update_cleanup(ctx->new_ckchs);
 
 	ha_free(&ctx->err);
@@ -2934,7 +2993,7 @@ int ckch_inst_rebuild(struct ckch_store *ckch_store, struct ckch_inst *ckchi,
 	if ((*new_inst)->is_server_instance) {
 		retval = ssl_sock_prep_srv_ctx_and_inst(ckchi->server, (*new_inst)->ctx, (*new_inst));
 		if (retval)
-			return 1;
+			goto error;
 	}
 
 	/* create the link to the crtlist_entry */
@@ -2946,11 +3005,19 @@ int ckch_inst_rebuild(struct ckch_store *ckch_store, struct ckch_inst *ckchi,
 		if (!sc0->order) { /* we initialized only the first SSL_CTX because it's the same in the other sni_ctx's */
 			errcode |= ssl_sock_prep_ctx_and_inst(ckchi->bind_conf, ckchi->ssl_conf, sc0->ctx, *new_inst, err);
 			if (errcode & ERR_CODE)
-				return 1;
+				goto error;
 		}
 	}
 
 	return 0;
+
+ error:
+	/* the instance is not linked anywhere yet, and its contexts would
+	 * keep what they reference, e.g. the certificate and its key, for ever
+	 */
+	ckch_inst_free(*new_inst);
+	*new_inst = NULL;
+	return 1;
 }
 
 /*
@@ -3041,7 +3108,15 @@ void ckch_store_replace(struct ckch_store *old_ckchs, struct ckch_store *new_ckc
 		__ckch_inst_free_locked(ckchi);
 	}
 
+	/*
+	 * We update the JWT entry before calling ckch_store_free so that we
+	 * don't end up with a short window during which the entry does not
+	 * exist.
+	 */
+	jwt_tree_update_entry_from_store(new_ckchs, 1);
+
 	ckch_store_free(old_ckchs);
+
 	ebst_insert(&ckchs_tree, &new_ckchs->node);
 }
 
@@ -3194,7 +3269,7 @@ int ckch_store_load_payload(char *path, char *payload, char **err)
 	 * manipulate ckch_store and ckch_inst */
 	if (HA_SPIN_TRYLOCK(CKCH_LOCK, &ckch_lock)) {
 		memprintf(err, "Can't update the certificate!\nOperations on certificates are currently locked!\n");
-		goto end;
+		return ERR_ALERT | ERR_FATAL;
 	}
 
 	pathbuf = alloc_trash_chunk();
@@ -3423,6 +3498,14 @@ int ckch_store_create(char *path, char **err)
 		goto error;
 	}
 
+	/* Create empty entry into JWT-specific tree */
+	if (jwt_tree_create_entry_from_store(store, err)) {
+		memprintf(err,"%scould not create jwt tree entry for '%s'.", err && *err ? *err : "", store->path);
+		ckch_store_free(store);
+		store = NULL;
+		goto error;
+	}
+
 	/* insert into the ckchs tree */
 	ebst_insert(&ckchs_tree, &store->node);
 	memprintf(err, "New empty certificate store '%s'!\n", path);
@@ -3496,6 +3579,10 @@ static int cli_parse_del_cert(char **args, char *payload, struct appctx *appctx,
 	}
 
 	ebmb_delete(&store->node);
+	/* The store is removed from the ckch tree, remove its JWT entry too.
+	 * Note that a store in use for JWT validation cannot be deleted, but an
+	 * empty entry may remain after a "del ssl jwt" command. */
+	jwt_tree_delete_entry(store->path);
 	ckch_store_free(store);
 
 	memprintf(&err, "Certificate '%s' deleted!\n", filename);
@@ -3947,6 +4034,13 @@ static void cli_release_commit_cafile(struct appctx *appctx)
 {
 	struct commit_cacrlfile_ctx *ctx = appctx->svcctx;
 	struct cafile_entry *new_cafile_entry = ctx->new_entry;
+
+	/* the transaction is over, e.g. if the client left before the end of the commit */
+	if (ctx->state != CACRL_ST_FIN) {
+		cafile_transaction.new_cafile_entry = NULL;
+		cafile_transaction.old_cafile_entry = NULL;
+		cafile_transaction.path = NULL;
+	}
 
 	/* Remove the uncommitted cafile_entry from the tree. */
 	if (new_cafile_entry) {
@@ -4446,6 +4540,13 @@ static void cli_release_commit_crlfile(struct appctx *appctx)
 {
 	struct commit_cacrlfile_ctx *ctx = appctx->svcctx;
 	struct cafile_entry *new_crlfile_entry = ctx->new_entry;
+
+	/* the transaction is over, e.g. if the client left before the end of the commit */
+	if (ctx->state != CACRL_ST_FIN) {
+		crlfile_transaction.new_crlfile_entry = NULL;
+		crlfile_transaction.old_crlfile_entry = NULL;
+		crlfile_transaction.path = NULL;
+	}
 
 	/* Remove the uncommitted cafile_entry from the tree. */
 	if (new_crlfile_entry) {
@@ -5365,12 +5466,11 @@ int ckch_conf_parse(char **args, int cur_arg, struct ckch_conf *f, int *found, c
 
 				goto out;
 array_err:
-				while (r && *r) {
-					char *prev = *r;
-					r++;
-					free(prev);
+				if (r) {
+					for (n = 0; r[n]; n++)
+						free(r[n]);
+					free(r);
 				}
-				free(r);
 
 
 			} else if (ckch_conf_kws[i].type == PARSE_TYPE_INT) {
@@ -5552,6 +5652,17 @@ static int crtstore_parse_load(char **args, int section_type, struct proxy *curp
 		goto out;
 	}
 
+	/* Create the JWT tree entry. It is created even when the "jwt" option is
+	 * not enabled, so that the certificate is known to the JWT tree and
+	 * JWT_VRFY_UNAVAIL_CERT can be returned instead of
+	 * JWT_VRFY_UNKNOWN_CERT. */
+	if (jwt_tree_create_entry_from_store(c, err)) {
+		memprintf(err,"parsing [%s:%d] : '%s' in section 'crt-store': could not create jwt tree entry for '%s'.",
+			  file, linenum, args[0], c->path);
+		err_code |= ERR_ALERT | ERR_FATAL;
+		goto out;
+	}
+
 out:
 	/* free ckch_conf content */
 	if (err_code & ERR_FATAL)
@@ -5637,7 +5748,7 @@ static int cfg_parse_crtstore(const char *file, int linenum, char **args, int kw
 		}
 	}
 
-	best = cfg_find_best_match(args[0], &cfg_keywords.list, CFG_CRTSTORE, NULL);
+	best = cfg_find_best_match(args[0], &cfg_keywords.list, CFG_CRTSTORE);
 	if (best)
 		ha_alert("parsing [%s:%d] : unknown keyword '%s' in '%s' section; did you mean '%s' maybe ?\n", file, linenum, args[0], cursection, best);
 	else

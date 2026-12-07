@@ -46,7 +46,6 @@
 #include <haproxy/sink.h>
 #include <haproxy/stick_table.h>
 #include <haproxy/time.h>
-#include <haproxy/tools.h>
 #include <haproxy/uri_auth-t.h>
 #include <haproxy/vars.h>
 #include <haproxy/xxhash.h>
@@ -93,6 +92,9 @@ static struct sample_fetch_kw_list sample_fetches = {
 static struct sample_conv_kw_list sample_convs = {
 	.list = LIST_HEAD_INIT(sample_convs.list)
 };
+
+/* the sources must never reach the content properties (SMP_USE__*) */
+BUG_ON_STATIC(SMP_SRC_ENTRIES > 31);
 
 const unsigned int fetch_cap[SMP_SRC_ENTRIES] = {
 	[SMP_SRC_CONST] = (SMP_VAL_FE_CON_ACC | SMP_VAL_FE_SES_ACC | SMP_VAL_FE_REQ_CNT |
@@ -903,7 +905,7 @@ int smp_dup(struct sample *smp)
 
 	case SMP_T_STR:
 		buf = (smp->data.type == SMP_T_STR ? &smp->data.u.str : &smp->data.u.meth.str);
-		trash = get_trash_chunk_sz(buf->data+1);
+		trash = get_best_trash_chunk(buf, buf->data+1);
 		if (!trash)
 			return 0;
 		trash->data = buf->data;
@@ -933,6 +935,55 @@ int smp_dup(struct sample *smp)
 	}
 
 	/* remove const flag */
+	smp->flags &= ~SMP_F_CONST;
+	return 1;
+}
+
+/* Prepares a sample of type STR or BIN to receive the output of a
+ * transformation of its own contents which never produces more bytes than it
+ * consumes (e.g. case conversion, character deletion). The caller must first
+ * save the input's area pointer. On success, the function returns 1 and the
+ * sample's buffer describes the output area: its <data> is set to the number
+ * of input bytes to process, and the "const" flag is cleared. The caller then
+ * writes the output into this area and updates <data> accordingly. The type is
+ * left unchanged, and the trailing zero of strings will be appended by any
+ * further call to smp_is_rw(). If the sample is R/W, the output area is the
+ * input one, so that the caller must be careful never to write ahead of where
+ * it reads. Otherwise it is a new trash chunk at least as large as the input,
+ * avoiding the copy that smp_make_rw() would perform. As with smp_dup(), the
+ * input length may be truncated to the trash size (minus one for strings).
+ * Returns 0 on failure or for other types, in which case the sample is left
+ * unmodified.
+ */
+int smp_prepare_out(struct sample *smp)
+{
+	struct buffer *trash;
+	size_t len;
+
+	if (smp->data.type != SMP_T_STR && smp->data.type != SMP_T_BIN)
+		return 0;
+
+	if (smp_is_rw(smp))
+		return 1;
+
+	len = smp->data.u.str.data;
+	if (smp->data.type == SMP_T_STR) {
+		trash = get_best_trash_chunk(&smp->data.u.str, len + 1);
+		if (!trash)
+			return 0;
+		if (len > trash->size - 1)
+			len = trash->size - 1;
+	}
+	else {
+		trash = get_trash_chunk_sz(len);
+		if (!trash)
+			return 0;
+		if (len > trash->size)
+			len = trash->size;
+	}
+
+	trash->data = len;
+	smp->data.u.str = *trash;
 	smp->flags &= ~SMP_F_CONST;
 	return 1;
 }
@@ -1462,7 +1513,6 @@ int smp_resolve_args(struct proxy *p, char **err)
 		case ARGC_UBK:   where = "in use_backend expression in"; break;
 		case ARGC_USRV:  where = "in use-server or balance expression in"; break;
 		case ARGC_HERR:  where = "in http-error directive in"; break;
-		case ARGC_OT:    where = "in ot-scope directive in"; break;
 		case ARGC_OPT:   where = "in option directive in"; break;
 		case ARGC_TCO:   where = "in tcp-request connection expression in"; break;
 		case ARGC_TSE:   where = "in tcp-request session expression in"; break;
@@ -1539,7 +1589,7 @@ int smp_resolve_args(struct proxy *p, char **err)
 			}
 
 			/* TODO CLI set-var should not prevent server deletion as var value is instantly resolved. */
-			srv->flags |= SRV_F_NON_PURGEABLE;
+			srv->flags |= SRV_F_NAME_REFD;
 
 			chunk_destroy(&arg->data.str);
 			arg->unresolved = 0;
@@ -1934,7 +1984,7 @@ static int sample_conv_base64url2bin(const struct arg *arg_p, struct sample *smp
 
 static int sample_conv_bin2base64(const struct arg *arg_p, struct sample *smp, void *private)
 {
-	struct buffer *trash = get_trash_chunk_sz((smp->data.u.str.data+2) * 4 / 3);
+	struct buffer *trash = get_best_trash_chunk(&smp->data.u.str, (smp->data.u.str.data+2) * 4 / 3);
 	int b64_len;
 
 	if (!trash)
@@ -1954,7 +2004,7 @@ static int sample_conv_bin2base64(const struct arg *arg_p, struct sample *smp, v
 
 static int sample_conv_bin2base64url(const struct arg *arg_p, struct sample *smp, void *private)
 {
-	struct buffer *trash = get_trash_chunk_sz((smp->data.u.str.data+2) * 4 / 3);
+	struct buffer *trash = get_best_trash_chunk(&smp->data.u.str, (smp->data.u.str.data+2) * 4 / 3);
 	int b64_len;
 
 	if (!trash)
@@ -2150,7 +2200,7 @@ static int sample_conv_be2hex_check(struct arg *args, struct sample_conv *conv,
  */
 static int sample_conv_be2hex(const struct arg *args, struct sample *smp, void *private)
 {
-	struct buffer *trash = get_trash_chunk_sz(smp->data.u.str.data * 2);
+	struct buffer *trash = get_best_trash_chunk(&smp->data.u.str, smp->data.u.str.size);
 	int chunk_size = args[1].data.sint;
 	const int last = args[2].data.sint ? smp->data.u.str.data - chunk_size + 1 : smp->data.u.str.data;
 	int i;
@@ -2163,7 +2213,7 @@ static int sample_conv_be2hex(const struct arg *args, struct sample *smp, void *
 	trash->data = 0;
 	if (args[0].data.str.data == 0 && args[2].data.sint == 0)
 		chunk_size = smp->data.u.str.data;
-	if (2 * (size_t)chunk_size > trash->size)
+	if (2 * (size_t)chunk_size + args[0].data.str.data > trash->size)
 		return 0;
 	max_size = trash->size - 2 * (size_t)chunk_size;
 
@@ -2182,15 +2232,6 @@ static int sample_conv_be2hex(const struct arg *args, struct sample *smp, void *
 			trash->area[trash->data++] = hextab[(c >> 4) & 0xF];
 			trash->area[trash->data++] = hextab[c & 0xF];
 		}
-
-		if (trash->data >= max_size) {
-			struct buffer *trash2 = get_larger_trash_chunk(trash);
-
-			if (!trash2)
-				break;
-			max_size += trash2->size - trash->size;
-			trash = trash2;
-		}
 	}
 
 	smp->data.u.str = *trash;
@@ -2199,9 +2240,165 @@ static int sample_conv_be2hex(const struct arg *args, struct sample *smp, void *
 	return 1;
 }
 
+/* Comparison functions used by qsort() in the be_sort() converter below. They
+ * compare two big-endian unsigned integers of a fixed width. Since the values
+ * are unsigned and stored in network byte order, comparing their bytes from
+ * the most significant one gives the numerical order, which is exactly what
+ * memcmp() does.
+ */
+static int sample_conv_be_sort_cmp1(const void *a, const void *b)
+{
+	return memcmp(a, b, 1);
+}
+
+static int sample_conv_be_sort_cmp2(const void *a, const void *b)
+{
+	return memcmp(a, b, 2);
+}
+
+static int sample_conv_be_sort_cmp4(const void *a, const void *b)
+{
+	return memcmp(a, b, 4);
+}
+
+static int sample_conv_be_sort_cmp8(const void *a, const void *b)
+{
+	return memcmp(a, b, 8);
+}
+
+static int sample_conv_be_sort_check(struct arg *args, struct sample_conv *conv,
+                                     const char *file, int line, char **err)
+{
+	switch (args[0].data.sint) {
+	case 1:
+	case 2:
+	case 4:
+	case 8:
+		break;
+	default:
+		memprintf(err, "element size must be 1, 2, 4 or 8 (got %lld)", args[0].data.sint);
+		return 0;
+	}
+
+	return 1;
+}
+
+/* Sorts in ascending order the big-endian unsigned integers of <elem_size>
+ * bytes found in the binary input sample. The input length must be a multiple
+ * of <elem_size>, otherwise the conversion fails. This may be used to
+ * normalize a list of binary values before hashing it, e.g. the cipher list of
+ * a TLS client hello.
+ * Arguments: elem_size (1, 2, 4 or 8)
+ */
+static int sample_conv_be_sort(const struct arg *args, struct sample *smp, void *private)
+{
+	struct buffer *trash = get_best_trash_chunk(&smp->data.u.str, smp->data.u.str.data);
+	size_t elem_size = args[0].data.sint;
+	int (*cmp)(const void *, const void *);
+
+	if (!trash)
+		return 0;
+
+	if (smp->data.u.str.data % elem_size)
+		return 0;
+
+	switch (elem_size) {
+	case 1:
+		cmp = sample_conv_be_sort_cmp1;
+		break;
+	case 2:
+		cmp = sample_conv_be_sort_cmp2;
+		break;
+	case 4:
+		cmp = sample_conv_be_sort_cmp4;
+		break;
+	default:
+		cmp = sample_conv_be_sort_cmp8;
+		break;
+	}
+
+	memcpy(trash->area, smp->data.u.str.area, smp->data.u.str.data);
+	trash->data = smp->data.u.str.data;
+
+	qsort(trash->area, trash->data / elem_size, elem_size, cmp);
+
+	smp->data.u.str = *trash;
+	smp->data.type = SMP_T_BIN;
+	smp->flags &= ~SMP_F_CONST;
+	return 1;
+}
+
+/* check and/or preset the optional argument of has_ctl() */
+static int sample_conv_hasctl_check(struct arg *args, struct sample_conv *conv,
+                                    const char *file, int line, char **err)
+{
+	char *endarg;
+	long long arg_int;
+
+	if (args[0].type != ARGT_STR || !*args[0].data.str.area) {
+		/* default to match any ctl char \x00-\x1f and \x7f, except tab (0x09) */
+		args[0].data.str.area = "0x1FFFFFDFF";
+	}
+	else if (strcmp(args[0].data.str.area, "any") == 0) {
+		/* any means any, thus \x00-\x1f and \x7f */
+		args[0].data.str.area = "0x1FFFFFFFF";
+	}
+	else if (strcmp(args[0].data.str.area, "http") == 0) {
+		/* default HTTP control chars: CR, LF, NUL */
+		args[0].data.str.area = "0x2401";
+	}
+
+
+	arg_int = strtoll(args[0].data.str.area, &endarg, 0);
+	if (*endarg) {
+		memprintf(err,
+			  "cannot parse value '%s', problem at position %d; expecting an integer value (decimal or hex with '0x' prefix).\n",
+			  args[0].data.str.area,
+			  (int)(endarg - args[0].data.str.area));
+		return 0;
+	}
+
+	if (arg_int & ~0x1FFFFFFFFLL) {
+		memprintf(err, "unsupported excess bits 0x%llx in argument value %s",
+			  arg_int & ~0x1FFFFFFFFLL,
+			  args[0].data.str.area);
+		return 0;
+	}
+
+	args[0].type = ARGT_SINT;
+	args[0].data.sint = arg_int;
+	return 1;
+}
+
+/* Checks an input sample (binary or string) for control chars among those set
+ * in the mask in args[0], where one bit corresponds to one char for the first
+ * 32, and the 33th corresponds to 0x7F. This is used to detect some forbidden
+ * chars in header values. The result is a boolean indicating if any such char
+ * was found.
+ */
+static int sample_conv_hasctl(const struct arg *args, struct sample *smp, void *private)
+{
+	const char *end = smp->data.u.str.area + smp->data.u.str.data;
+	long long mask = args[0].data.sint;
+	unsigned char c;
+	const char *p;
+
+	for (p = smp->data.u.str.area; p < end; p++) {
+		c = *p;
+		if ((c < 0x20 && (mask & (1ULL << c))) ||
+		    (c == 0x7f && (mask & (1ULL << 32))))
+			break;
+	}
+
+	smp->data.type = SMP_T_BOOL;
+	smp->data.u.sint = p < end; // true if found
+	smp->flags &= ~SMP_F_CONST;
+	return 1;
+}
+
 static int sample_conv_bin2hex(const struct arg *arg_p, struct sample *smp, void *private)
 {
-	struct buffer *trash = get_trash_chunk_sz(smp->data.u.str.data*2);
+	struct buffer *trash = get_best_trash_chunk(&smp->data.u.str, smp->data.u.str.data*2);
 	unsigned char c;
 	int ptr = 0;
 
@@ -2221,7 +2418,7 @@ static int sample_conv_bin2hex(const struct arg *arg_p, struct sample *smp, void
 
 static int sample_conv_bin2base2(const struct arg *arg_p, struct sample *smp, void *private)
 {
-	struct buffer *trash = get_trash_chunk_sz(smp->data.u.str.data);
+	struct buffer *trash = get_best_trash_chunk(&smp->data.u.str, smp->data.u.str.data*8);
 	unsigned char c;
 	int ptr = 0;
 	int bit = 0;
@@ -2233,14 +2430,6 @@ static int sample_conv_bin2base2(const struct arg *arg_p, struct sample *smp, vo
 		c = smp->data.u.str.area[ptr++];
                 for (bit = 7; bit >= 0; bit--)
                         trash->area[trash->data++] = c & (1 << bit) ? '1' : '0';
-
-		if (trash->data >= trash->size - 8) {
-			struct buffer *trash2 = get_larger_trash_chunk(trash);
-
-			if (!trash2)
-				break;
-			trash = trash2;
-		}
 	}
 	smp->data.u.str = *trash;
 	smp->data.type = SMP_T_STR;
@@ -2287,29 +2476,25 @@ static int sample_conv_length(const struct arg *arg_p, struct sample *smp, void 
 
 static int sample_conv_str2lower(const struct arg *arg_p, struct sample *smp, void *private)
 {
-	int i;
+	const char *src = smp->data.u.str.area;
 
-	if (!smp_make_rw(smp))
+	/* output sample may alias <src>, we never write ahead of where we read */
+	if (!smp_prepare_out(smp))
 		return 0;
 
-	for (i = 0; i < smp->data.u.str.data; i++) {
-		if ((smp->data.u.str.area[i] >= 'A') && (smp->data.u.str.area[i] <= 'Z'))
-			smp->data.u.str.area[i] += 'a' - 'A';
-	}
+	memlower(smp->data.u.str.area, src, smp->data.u.str.data);
 	return 1;
 }
 
 static int sample_conv_str2upper(const struct arg *arg_p, struct sample *smp, void *private)
 {
-	int i;
+	const char *src = smp->data.u.str.area;
 
-	if (!smp_make_rw(smp))
+	/* output sample may alias <src>, we never write ahead of where we read */
+	if (!smp_prepare_out(smp))
 		return 0;
 
-	for (i = 0; i < smp->data.u.str.data; i++) {
-		if ((smp->data.u.str.area[i] >= 'a') && (smp->data.u.str.area[i] <= 'z'))
-			smp->data.u.str.area[i] += 'A' - 'a';
-	}
+	memupper(smp->data.u.str.area, src, smp->data.u.str.data);
 	return 1;
 }
 
@@ -2321,7 +2506,7 @@ static int sample_conv_reverse(const struct arg *arg_p, struct sample *smp, void
 	int input_len = smp->data.u.str.data;
 	int i;
 
-	trash = get_trash_chunk_sz(input_len + 1);
+	trash = get_best_trash_chunk(&smp->data.u.str, input_len+1);
 	if (!trash)
 		return 0;
 
@@ -2361,7 +2546,7 @@ static int sample_conv_reverse_dom(const struct arg *arg_p, struct sample *smp, 
 	if (input[0] == '.')
 		return 0;
 
-	trash = get_trash_chunk_sz(input_len + 1);
+	trash = get_best_trash_chunk(&smp->data.u.str, input_len+1);
 	if (!trash)
 		return 0;
 
@@ -2582,14 +2767,20 @@ error:
 static int sample_conv_us_ltime(const struct arg *args, struct sample *smp, void *private)
 {
 	struct buffer *temp;
-	time_t curr_date = smp->data.u.sint / 1000000; /* convert us to s */
-	uint64_t ns = (smp->data.u.sint % 1000000) * 1000; /*  us part to ns */
+	long long date = smp->data.u.sint;
+	time_t curr_date;
+	uint64_t ns;
 
-	/* add offset */
+	/* add offset, which is expressed in the same unit as the input */
 	if (args[1].type == ARGT_SINT)
-		curr_date += args[1].data.sint;
+		date += args[1].data.sint;
+
+	curr_date = date / 1000000; /* convert us to s */
+	ns = (date % 1000000) * 1000; /*  us part to ns */
 
 	temp = conv_time_common(args[0].data.str.area, curr_date, ns, 1);
+	if (!temp)
+		return 0;
 	smp->data.u.str = *temp;
 	smp->data.type = SMP_T_STR;
 	return 1;
@@ -2601,14 +2792,20 @@ static int sample_conv_us_ltime(const struct arg *args, struct sample *smp, void
 static int sample_conv_ms_ltime(const struct arg *args, struct sample *smp, void *private)
 {
 	struct buffer *temp;
-	time_t curr_date = smp->data.u.sint / 1000; /* convert ms to s */
-	uint64_t ns = (smp->data.u.sint % 1000) * 1000000; /*  ms part to ns */
+	long long date = smp->data.u.sint;
+	time_t curr_date;
+	uint64_t ns;
 
-	/* add offset */
+	/* add offset, which is expressed in the same unit as the input */
 	if (args[1].type == ARGT_SINT)
-		curr_date += args[1].data.sint;
+		date += args[1].data.sint;
+
+	curr_date = date / 1000; /* convert ms to s */
+	ns = (date % 1000) * 1000000; /*  ms part to ns */
 
 	temp = conv_time_common(args[0].data.str.area, curr_date, ns, 1);
+	if (!temp)
+		return 0;
 	smp->data.u.str = *temp;
 	smp->data.type = SMP_T_STR;
 	return 1;
@@ -2656,14 +2853,20 @@ static int sample_conv_sdbm(const struct arg *arg_p, struct sample *smp, void *p
 static int sample_conv_us_utime(const struct arg *args, struct sample *smp, void *private)
 {
 	struct buffer *temp;
-	time_t curr_date = smp->data.u.sint / 1000000; /* convert us to s */
-	uint64_t ns = (smp->data.u.sint % 1000000) * 1000; /*  us part to ns */
+	long long date = smp->data.u.sint;
+	time_t curr_date;
+	uint64_t ns;
 
-	/* add offset */
+	/* add offset, which is expressed in the same unit as the input */
 	if (args[1].type == ARGT_SINT)
-		curr_date += args[1].data.sint;
+		date += args[1].data.sint;
+
+	curr_date = date / 1000000; /* convert us to s */
+	ns = (date % 1000000) * 1000; /*  us part to ns */
 
 	temp = conv_time_common(args[0].data.str.area, curr_date, ns, 0);
+	if (!temp)
+		return 0;
 	smp->data.u.str = *temp;
 	smp->data.type = SMP_T_STR;
 	return 1;
@@ -2675,14 +2878,20 @@ static int sample_conv_us_utime(const struct arg *args, struct sample *smp, void
 static int sample_conv_ms_utime(const struct arg *args, struct sample *smp, void *private)
 {
 	struct buffer *temp;
-	time_t curr_date = smp->data.u.sint / 1000; /* convert ms to s */
-	uint64_t ns = (smp->data.u.sint % 1000) * 1000000; /*  ms part to ns */
+	long long date = smp->data.u.sint;
+	time_t curr_date;
+	uint64_t ns;
 
-	/* add offset */
+	/* add offset, which is expressed in the same unit as the input */
 	if (args[1].type == ARGT_SINT)
-		curr_date += args[1].data.sint;
+		date += args[1].data.sint;
+
+	curr_date = date / 1000; /* convert ms to s */
+	ns = (date % 1000) * 1000000; /*  ms part to ns */
 
 	temp = conv_time_common(args[0].data.str.area, curr_date, ns, 0);
+	if (!temp)
+		return 0;
 	smp->data.u.str = *temp;
 	smp->data.type = SMP_T_STR;
 	return 1;
@@ -2856,7 +3065,9 @@ static int sample_conv_json(const struct arg *arg_p, struct sample *smp, void *p
 
 	input_type = arg_p->data.sint;
 
-	temp = get_trash_chunk();
+	temp = get_best_trash_chunk(&smp->data.u.str, smp->data.u.str.size);
+	if (!temp)
+		return 0;
 	temp->data = 0;
 
 	p = smp->data.u.str.area;
@@ -2941,11 +3152,8 @@ static int sample_conv_json(const struct arg *arg_p, struct sample *smp, void *p
 		}
 
 		/* Check length */
-		if (temp->data + len > temp->size) {
-			temp = get_larger_trash_chunk(temp);
-			if (!temp)
-				return 0;
-		}
+		if (temp->data + len > temp->size)
+			return 0;
 
 		/* Copy string. */
 		memcpy(temp->area + temp->data, str, len);
@@ -2996,17 +3204,17 @@ static int sample_conv_bytes(const struct arg *arg_p, struct sample *smp, void *
 
 		if (smp_arg1.data.u.sint > (smp->data.u.str.data - start_idx)) {
 			// arg1 value is greater than the remaining length
-			if (smp->opt & SMP_OPT_FINAL) {
-				// truncate to remaining length
-				length = smp->data.u.str.data - start_idx;
-				goto end;
-			}
-			goto wait;
+			if (!(smp->opt & SMP_OPT_FINAL))
+				goto wait;
+			// keep all remaining data
 		}
-		length = smp_arg1.data.u.sint;
+		else
+			length = smp_arg1.data.u.sint;
 	}
 
 	// update the output using the start_idx and length
+	if (smp->data.u.str.size)
+		smp->data.u.str.size -= start_idx;
 	smp->data.u.str.area += start_idx;
 	smp->data.u.str.data = length;
 
@@ -3232,8 +3440,22 @@ found:
 static int sample_conv_param_check(struct arg *arg, struct sample_conv *conv,
                                    const char *file, int line, char **err)
 {
+	if (arg[1].type == ARGT_STR && arg[1].data.str.data == 4 &&
+	    strncmp(arg[1].data.str.area, "0x", 2) == 0) {
+		/* 0x can be decoded */
+		char *err = NULL;
+		int i = strtol(arg[1].data.str.area, &err, 0);
+
+		if (!err || !*err) {
+			arg[1].data.str.area[0] = i;
+			arg[1].data.str.data = 1;
+			return 1;
+		}
+		/* otherwise fall back to the error message */
+	}
+
 	if (arg[1].type == ARGT_STR && arg[1].data.str.data != 1) {
-		memprintf(err, "Delimiter must be exactly 1 character.");
+		memprintf(err, "Delimiter must be either exactly 1 character, or 0xHH for an ASCII code .");
 		return 0;
 	}
 
@@ -3335,7 +3557,6 @@ static int sample_conv_regsub(const struct arg *arg_p, struct sample *smp, void 
 	struct my_regex *reg = arg_p[0].data.reg;
 	regmatch_t pmatch[MAX_MATCH];
 	struct buffer *trash = get_trash_chunk_sz(smp->data.u.str.data);
-	struct buffer *tmp;
 	struct buffer *output;
 	int flag, max;
 	int found;
@@ -3358,13 +3579,6 @@ static int sample_conv_regsub(const struct arg *arg_p, struct sample *smp, void 
 
 		if (!found)
 			pmatch[0].rm_so = end - start;
-
-		/* If too many data to copy try to get a larger chunk */
-		if (pmatch[0].rm_so > b_room(trash)) {
-			tmp = get_larger_trash_chunk(trash);
-			if (tmp)
-				trash = tmp;
-		}
 
 		/* copy the heading non-matching part (which may also be the tail if nothing matches) */
 		max = trash->size - trash->data;
@@ -3389,13 +3603,6 @@ static int sample_conv_regsub(const struct arg *arg_p, struct sample *smp, void 
 		}
 		output->data = max;
 
-		/* If too many data to copy try to get a larger chunk */
-		if (output->data > b_room(trash)) {
-			tmp = get_larger_trash_chunk(trash);
-			if (tmp)
-				trash = tmp;
-		}
-
 		/* replace the matching part */
 		max = trash->size - trash->data;
 		if (max) {
@@ -3411,13 +3618,6 @@ static int sample_conv_regsub(const struct arg *arg_p, struct sample *smp, void 
 		/* stop here if we're done with this string */
 		if (start >= end)
 			break;
-
-		/* If too many data to copy try to get a larger chunk */
-		if (!b_room(trash)) {
-			tmp = get_larger_trash_chunk(trash);
-			if (tmp)
-				trash = tmp;
-		}
 
 		/* We have a special case for matches of length 0 (eg: "x*y*").
 		 * These ones are considered to match in front of a character,
@@ -3788,7 +3988,8 @@ static int sample_conv_concat(const struct arg *arg_p, struct sample *smp, void 
 		var = ist2(b_orig(&tmp.data.u.str), b_data(&tmp.data.u.str));
 	}
 
-	trash = alloc_trash_chunk_sz(smp->data.u.str.data + arg_p[0].data.str.data + istlen(var) + arg_p[2].data.str.data);
+	trash = alloc_best_trash_chunk(&smp->data.u.str,
+				       smp->data.u.str.data + arg_p[0].data.str.data + istlen(var) + arg_p[2].data.str.data);
 	if (!trash)
 		return 0;
 
@@ -3872,7 +4073,8 @@ static int sample_conv_add_item(const struct arg *arg_p, struct sample *smp, voi
 		var = ist2(b_orig(&tmp.data.u.str), b_data(&tmp.data.u.str));
 	}
 
-	tmpbuf = alloc_trash_chunk_sz(smp->data.u.str.data + arg_p[0].data.str.data + istlen(var) + arg_p[2].data.str.data);
+	tmpbuf = alloc_best_trash_chunk(&smp->data.u.str,
+					smp->data.u.str.data + arg_p[0].data.str.data + istlen(var) + arg_p[2].data.str.data);
 	if (!tmpbuf)
 		return 0;
 
@@ -3994,6 +4196,12 @@ static int sample_conv_host_only(const struct arg *arg_p, struct sample *smp, vo
 	char *end = smp->data.u.str.area + smp->data.u.str.data - 1;
 	char *p;
 
+	/* an empty input may come with a NULL area */
+	if (!smp->data.u.str.data) {
+		smp->data.type = SMP_T_STR;
+		return 1;
+	}
+
 	for (p = end; p >= beg; p--) {
 		if (*p == ':' || *p == ']')
 			break;
@@ -4019,6 +4227,13 @@ static int sample_conv_port_only(const struct arg *arg_p, struct sample *smp, vo
 	char *beg = smp->data.u.str.area;
 	char *end = smp->data.u.str.area + smp->data.u.str.data - 1;
 	char *p;
+
+	/* see sample_conv_host_only() */
+	if (!smp->data.u.str.data) {
+		smp->data.type = SMP_T_SINT;
+		smp->data.u.sint = 0;
+		return 1;
+	}
 
 	for (p = end; p >= beg; p--) {
 		if (*p == ':' || *p == ']')
@@ -4247,6 +4462,13 @@ static int sample_conv_ungrpc(const struct arg *arg_p, struct sample *smp, void 
 
 	while (grpc_left > GRPC_MSG_HEADER_SZ) {
 		size_t grpc_msg_len, left;
+		unsigned char *msg_end;
+		unsigned char compressed;
+
+		/* the Compressed-Flag may only be 0 or 1 */
+		compressed = *pos;
+		if (compressed > 1)
+			return 0;
 
 		grpc_msg_len = left = ntohl(read_u32(pos + GRPC_MSG_COMPRESS_FLAG_SZ));
 
@@ -4256,9 +4478,20 @@ static int sample_conv_ungrpc(const struct arg *arg_p, struct sample *smp, void 
 		if (grpc_left < left)
 			return 0;
 
-		if (protobuf_field_lookup(arg_p, smp, &pos, &left))
+		/* protobuf_field_lookup() walks the message and advances <pos>,
+		 * but on failure it leaves it wherever it stopped, for instance
+		 * on the value of a length-delimited field whose type does not
+		 * match, or at the end of a narrowed sub-message. The next
+		 * message must be decoded from the end of the current one, so
+		 * remember that position rather than relying on the lookup.
+		 */
+		msg_end = pos + grpc_msg_len;
+
+		/* a compressed message cannot be parsed as protobuf, skip it */
+		if (!compressed && protobuf_field_lookup(arg_p, smp, &pos, &left))
 			return 1;
 
+		pos = msg_end;
 		grpc_left -= grpc_msg_len;
 	}
 
@@ -4547,6 +4780,8 @@ static int sample_conv_ltrim(const struct arg *arg_p, struct sample *smp, void *
 		l--;
 	}
 
+	if (smp->data.u.str.size)
+		smp->data.u.str.size -= p - smp->data.u.str.area;
 	smp->data.u.str.area = p;
 	smp->data.u.str.data = l;
 	return 1;
@@ -4569,6 +4804,303 @@ static int sample_conv_rtrim(const struct arg *arg_p, struct sample *smp, void *
 	}
 
 	smp->data.u.str.data = l;
+	return 1;
+}
+
+/* flags for the "tr" converter, stored as an integer in its first argument */
+#define TR_F_DELETE     0x01 /* 'd': delete chars from the set */
+#define TR_F_COMPLEMENT 0x02 /* 'c': use the complement of the set */
+
+/* character classes supported by the "tr" converter, ASCII only */
+static const struct {
+	const char *name;
+	int (*fct)(int c);
+} tr_classes[] = {
+	{ "alnum",  isalnum  }, { "alpha",  isalpha  }, { "blank",  isblank  },
+	{ "cntrl",  iscntrl  }, { "digit",  isdigit  }, { "graph",  isgraph  },
+	{ "lower",  islower  }, { "print",  isprint  }, { "punct",  ispunct  },
+	{ "space",  isspace  }, { "upper",  isupper  }, { "xdigit", isxdigit },
+};
+
+/* Prepares <ctx> to walk over the characters of the "tr" set definition
+ * <set> using tr_set_next().
+ */
+void tr_set_init(struct tr_set_ctx *ctx, const struct buffer *set)
+{
+	ctx->ptr = set->area;
+	ctx->end = set->area + set->data;
+	ctx->cls = NULL;
+	ctx->cur = 1;
+	ctx->last = 0;
+}
+
+/* Reads one possibly escaped character from <ctx>, which must not be empty,
+ * and returns it. Supported escapes are the same as for the unix "tr" utility:
+ * octal values of up to 3 digits (\NNN), \a, \b, \f, \n, \r, \t, \v, and any
+ * other char preceded by a backslash stands for itself (e.g. "\\" or "\-").
+ */
+int tr_read_char(struct tr_set_ctx *ctx)
+{
+	const char *p = ctx->ptr;
+	int c = (uchar)*p++;
+	int i;
+
+	if (c == '\\' && p < ctx->end) {
+		c = (uchar)*p++;
+		if (c >= '0' && c <= '7') {
+			c -= '0';
+			for (i = 1; i < 3 && p < ctx->end && *p >= '0' && *p <= '7' &&
+			     c * 8 + (*p - '0') <= 255; i++)
+				c = c * 8 + (*p++ - '0');
+		}
+		else switch (c) {
+		case 'a': c = '\a'; break;
+		case 'b': c = '\b'; break;
+		case 'f': c = '\f'; break;
+		case 'n': c = '\n'; break;
+		case 'r': c = '\r'; break;
+		case 't': c = '\t'; break;
+		case 'v': c = '\v'; break;
+		}
+	}
+	ctx->ptr = p;
+	return c;
+}
+
+/* Returns the next character of the "tr" set being walked over in <ctx>, in
+ * the order they appear, with ranges ("a-z") and classes ("[:alpha:]")
+ * expanded in ascending order. Returns -1 once the end is reached, or -2 on
+ * error with <err> filled.
+ */
+int tr_set_next(struct tr_set_ctx *ctx, char **err)
+{
+	const char *p;
+	uint i;
+	int c;
+
+	while (1) {
+		/* continue to walk over the current range or class first */
+		while (ctx->cur <= ctx->last) {
+			c = ctx->cur++;
+			if (!ctx->cls || (c < 0x80 && ctx->cls(c)))
+				return c;
+		}
+
+		if (ctx->ptr >= ctx->end)
+			return -1;
+
+		if (ctx->end - ctx->ptr >= 4 && ctx->ptr[0] == '[' && ctx->ptr[1] == ':') {
+			/* possibly a "[:class:]" */
+			for (p = ctx->ptr + 2; p + 1 < ctx->end; p++)
+				if (p[0] == ':' && p[1] == ']')
+					break;
+
+			if (p + 1 < ctx->end) {
+				for (i = 0; i < sizeof(tr_classes) / sizeof(*tr_classes); i++) {
+					if (strlen(tr_classes[i].name) == (size_t)(p - (ctx->ptr + 2)) &&
+					    memcmp(tr_classes[i].name, ctx->ptr + 2, p - (ctx->ptr + 2)) == 0)
+						break;
+				}
+
+				if (i == sizeof(tr_classes) / sizeof(*tr_classes)) {
+					memprintf(err, "unknown character class '%.*s'",
+					          (int)(p + 2 - ctx->ptr), ctx->ptr);
+					return -2;
+				}
+				ctx->cls = tr_classes[i].fct;
+				ctx->cur = 0;
+				ctx->last = 0x7f;
+				ctx->ptr = p + 2;
+				continue;
+			}
+		}
+
+		p = ctx->ptr;
+		c = tr_read_char(ctx);
+		if (ctx->end - ctx->ptr >= 2 && *ctx->ptr == '-') {
+			/* range: "-" is not the last char */
+			ctx->ptr++;
+			ctx->last = tr_read_char(ctx);
+			if (ctx->last < c) {
+				memprintf(err, "range '%.*s' is in reverse order",
+				          (int)(ctx->ptr - p), p);
+				return -2;
+			}
+			ctx->cls = NULL;
+			ctx->cur = c + 1;
+		}
+		return c;
+	}
+}
+
+/* Checks the "tr" converter's arguments and turns them into their final form.
+ * As with the unix "tr" utility, the arguments are an optional string of flags
+ * starting with '-', the set of chars to match, and the replacement set, which
+ * is mandatory unless the 'd' flag is set. A lone '-' as the first argument
+ * is a set. Upon success, arg[0] becomes an integer carrying the TR_F_* flags,
+ * arg[1] becomes a 256-byte table indexed by input chars, and arg[2] is
+ * released. In delete mode, the table indicates which chars to keep (1) or
+ * delete (0), otherwise it indicates the output char.
+ */
+static int sample_conv_tr_check(struct arg *args, struct sample_conv *conv,
+                                const char *file, int line, char **err)
+{
+	struct tr_set_ctx set1, set2;
+	const struct buffer *s1, *s2;
+	uchar in_set1[256];
+	uchar *table = NULL;
+	int flags = 0;
+	int c, r, last_r;
+	size_t i;
+
+	if (args[0].data.str.data > 1 && args[0].data.str.area[0] == '-') {
+		for (i = 1; i < args[0].data.str.data; i++) {
+			if (args[0].data.str.area[i] == 'd')
+				flags |= TR_F_DELETE;
+			else if (args[0].data.str.area[i] == 'c')
+				flags |= TR_F_COMPLEMENT;
+			else {
+				memprintf(err, "invalid flag '%c' in '%.*s', only 'c' and 'd' are supported"
+				          " (a set starting with '-' must be written '\\-...')",
+				          args[0].data.str.area[i], (int)args[0].data.str.data,
+				          args[0].data.str.area);
+				goto fail;
+			}
+		}
+		s1 = &args[1].data.str;
+		s2 = (args[2].type == ARGT_STR) ? &args[2].data.str : NULL;
+	}
+	else if (args[2].type == ARGT_STR) {
+		memprintf(err, "too many sets, flags must start with '-' (e.g. '-d')");
+		goto fail;
+	}
+	else {
+		s1 = &args[0].data.str;
+		s2 = &args[1].data.str;
+	}
+
+	if (flags & TR_F_DELETE) {
+		if (s2 && s2->data) {
+			memprintf(err, "a replacement set is not supported with flag 'd'");
+			goto fail;
+		}
+	}
+	else if (!s2 || !s2->data) {
+		memprintf(err, "a non-empty replacement set is required without flag 'd'");
+		goto fail;
+	}
+
+	table = malloc(256);
+	if (!table) {
+		memprintf(err, "out of memory");
+		goto fail;
+	}
+
+	memset(in_set1, 0, sizeof(in_set1));
+	tr_set_init(&set1, s1);
+	while ((c = tr_set_next(&set1, err)) >= 0)
+		in_set1[c] = 1;
+
+	if (c == -2)
+		goto fail;
+
+	if (flags & TR_F_DELETE) {
+		for (c = 0; c < 256; c++)
+			table[c] = !(in_set1[c] ^ !!(flags & TR_F_COMPLEMENT));
+	}
+	else {
+		/* chars from set1 are mapped to the char at the same position
+		 * in set2, whose last char is repeated as needed. The set1 chars
+		 * are walked over in ascending order when complemented.
+		 */
+		for (c = 0; c < 256; c++)
+			table[c] = c;
+
+		tr_set_init(&set1, s1);
+		tr_set_init(&set2, s2);
+		last_r = -1;
+		c = -1;
+		while (1) {
+			if (flags & TR_F_COMPLEMENT) {
+				while (++c < 256 && in_set1[c])
+					;
+				if (c == 256)
+					break;
+			}
+			else if ((c = tr_set_next(&set1, err)) < 0)
+				break; /* no error possible, it was already parsed */
+
+			r = tr_set_next(&set2, err);
+			if (r == -2)
+				goto fail;
+			if (r == -1)
+				r = last_r; /* set2 is not empty, last_r is valid */
+			last_r = r;
+			table[c] = r;
+		}
+
+		/* check the remaining part of set2 for errors */
+		while ((r = tr_set_next(&set2, err)) >= 0)
+			;
+		if (r == -2)
+			goto fail;
+	}
+
+	chunk_destroy(&args[0].data.str);
+	args[0].type = ARGT_SINT;
+	args[0].data.sint = flags;
+
+	if (args[2].type == ARGT_STR) {
+		chunk_destroy(&args[2].data.str);
+		args[2].type = ARGT_STOP;
+	}
+
+	chunk_destroy(&args[1].data.str);
+	args[1].data.str.area = (char *)table;
+	args[1].data.str.size = 256;
+	args[1].data.str.data = 256;
+	return 1;
+
+ fail:
+	free(table);
+	return 0;
+}
+
+/* This sample function works like the unix "tr" utility: depending on the
+ * flags in arg[0], it either deletes chars or translates them, using the
+ * 256-byte table prepared in arg[1] by sample_conv_tr_check(). The sample
+ * type is preserved.
+ */
+static int sample_conv_tr(const struct arg *arg_p, struct sample *smp, void *private)
+{
+	const uchar *table = (const uchar *)arg_p[1].data.str.area;
+	const uchar *src = (const uchar *)smp->data.u.str.area;
+	uchar *dst;
+	size_t in, out, len;
+	uchar c;
+
+	/* <dst> may alias <src>, we never write ahead of where we read */
+	if (!smp_prepare_out(smp))
+		return 0;
+
+	dst = (uchar *)smp->data.u.str.area;
+	len = smp->data.u.str.data;
+
+	if (arg_p[0].data.sint & TR_F_DELETE) {
+		/* always copy the char but only advance over kept ones, this
+		 * avoids unpredictable branches.
+		 */
+		for (in = out = 0; in < len; in++) {
+			c = src[in];
+			dst[out] = c;
+			out += table[c];
+		}
+		smp->data.u.str.data = out;
+	}
+	else {
+		for (in = 0; in < len; in++)
+			dst[in] = table[src[in]];
+	}
 	return 1;
 }
 
@@ -4604,7 +5136,6 @@ static int sample_check_json_query(struct arg *arg, struct sample_conv *conv,
  */
 static int sample_conv_json_query(const struct arg *args, struct sample *smp, void *private)
 {
-	struct buffer *trash = get_trash_chunk();
 	const char *token; /* holds the temporary string from mjson_find */
 	int token_size;    /* holds the length of <token> */
 
@@ -4615,15 +5146,21 @@ static int sample_conv_json_query(const struct arg *args, struct sample *smp, vo
 	switch (token_type) {
 		case MJSON_TOK_NUMBER:
 			if (args[1].type == ARGT_SINT) {
-				smp->data.u.sint = strtoll(token, NULL, 0);
+				double double_val;
 
-				if (smp->data.u.sint < JSON_INT_MIN || smp->data.u.sint > JSON_INT_MAX)
+				/* <token> is not NUL-terminated, use mjson_get_number() */
+				if (mjson_get_number(smp->data.u.str.area, smp->data.u.str.data, args[0].data.str.area, &double_val) == 0)
 					return 0;
 
+				if (!(double_val >= JSON_INT_MIN && double_val <= JSON_INT_MAX))
+					return 0;
+
+				smp->data.u.sint = (long long)double_val;
 				smp->data.type = SMP_T_SINT;
 
 				return 1;
 			} else {
+				struct buffer *trash = get_trash_chunk();
 				double double_val;
 
 				if (mjson_get_number(smp->data.u.str.area, smp->data.u.str.data, args[0].data.str.area, &double_val) == 0)
@@ -4646,19 +5183,21 @@ static int sample_conv_json_query(const struct arg *args, struct sample *smp, vo
 
 			return 1;
 		case MJSON_TOK_STRING: {
+			struct buffer *trash = get_trash_chunk_sz(token_size);
 			int len;
 
-		retry:
+			if (!trash)
+				return 0;
 			len = mjson_get_string(smp->data.u.str.area, smp->data.u.str.data, args[0].data.str.area, trash->area, trash->size);
 
 			if (len == -1) {
-				trash = get_larger_trash_chunk(trash);
-				if (trash)
-					goto retry;
-
 				/* invalid string */
 				return 0;
 			}
+
+			/* mjson might return an embedded \0 that is not valid as a string */
+			if (memchr(trash->area, 0, len))
+				return 0;
 
 			trash->data = len;
 			smp->data.u.str = *trash;
@@ -4667,13 +5206,12 @@ static int sample_conv_json_query(const struct arg *args, struct sample *smp, vo
 			return 1;
 		}
                case MJSON_TOK_ARRAY: {
+		       struct buffer *trash = get_trash_chunk_sz(token_size);
+
+			if (!trash)
+				return 0;
                        // We copy the complete array, including square brackets into the return buffer
                        // result looks like: ["manage-account","manage-account-links","view-profile"]
-		       if (token_size > trash->size) {
-			       trash = get_larger_trash_chunk(trash);
-			       if (!trash)
-				       return 0;
-		       }
                        trash->data = b_putblk(trash, token, token_size);
                        smp->data.u.str = *trash;
                        smp->data.type = SMP_T_STR;
@@ -4704,9 +5242,20 @@ static int sample_conv_jwt_verify_check(struct arg *args, struct sample_conv *co
 {
 	enum jwt_alg alg = JWT_ALG_DEFAULT;
 	int retval = 0;
+	int expect_cert = 0;
+	int expect_secret = 0;
 
 	vars_check_arg(&args[0], NULL);
 	vars_check_arg(&args[1], NULL);
+
+	if (strcmp(conv->kw, "jwt_verify_cert") == 0)
+		expect_cert = 1;
+	else if (strcmp(conv->kw, "jwt_verify_secret") == 0)
+		expect_secret = 1;
+	else if (!deprecated_directives_allowed){
+		ha_warning("parsing [%s:%d]: 'jwt_verify' converter is deprecated, "
+			   "use 'jwt_verify_secret' or 'jwt_verify_cert' instead.\n", file, line);
+	}
 
 	if (args[0].type == ARGT_STR) {
 		alg = jwt_parse_alg(args[0].data.str.area, args[0].data.str.data);
@@ -4719,15 +5268,40 @@ static int sample_conv_jwt_verify_check(struct arg *args, struct sample_conv *co
 
 	if (args[1].type == ARGT_STR) {
 		switch (alg) {
+			case JWS_ALG_NONE:
+				/* The "none" algorithm does not use any key, the
+				 * second parameter is simply ignored. Whether the
+				 * algorithm is allowed or not is checked at runtime
+				 * through the global "jwt.allow_none_alg" option.
+				 */
+				retval = 1;
+				break;
 			case JWS_ALG_HS256:
 			case JWS_ALG_HS384:
 			case JWS_ALG_HS512:
 			/* don't try to load a file with HMAC algorithms */
+				if (expect_cert) {
+					memprintf(err, "Can't use HMAC-based tokens with %s converter", conv->kw);
+					return 0;
+				}
 				retval = 1;
 				break;
 			default:
+				if (expect_secret) {
+					if (args[0].type != ARGT_VAR) {
+						memprintf(err, "Can't use non-HMAC-based tokens with %s converter", conv->kw);
+						return 0;
+					}
+					/* The algorithm is stored in a variable, it
+					 * might be "none" or an HMAC one at runtime and
+					 * the second parameter is a secret, so there is
+					 * nothing to load.
+					 */
+					retval = 1;
+					break;
+				}
 				retval = (jwt_tree_load_cert(args[1].data.str.area, args[1].data.str.data,
-				                             0, file, line, err) == 0);
+				                             file, line, err) == 0);
 				/* The second arg might be an HMAC secret but
 				 * the 'alg' is stored in a var */
 				if (!retval && args[0].type == ARGT_VAR)
@@ -4745,51 +5319,8 @@ static int sample_conv_jwt_verify_check(struct arg *args, struct sample_conv *co
 	return retval;
 }
 
-static int sample_conv_jwt_verify_cert_check(struct arg *args, struct sample_conv *conv,
-                                             const char *file, int line, char **err)
-{
-	enum jwt_alg alg = JWT_ALG_DEFAULT;
-	int retval = 0;
-
-	vars_check_arg(&args[0], NULL);
-	vars_check_arg(&args[1], NULL);
-
-	if (args[0].type == ARGT_STR) {
-		alg = jwt_parse_alg(args[0].data.str.area, args[0].data.str.data);
-
-		if (alg == JWT_ALG_DEFAULT) {
-			memprintf(err, "unknown JWT algorithm: %s", args[0].data.str.area);
-			return 0;
-		}
-	}
-
-	if (args[1].type == ARGT_STR) {
-		switch (alg) {
-			case JWS_ALG_HS256:
-			case JWS_ALG_HS384:
-			case JWS_ALG_HS512:
-				/* We can't have a certificate as second parameter for
-				 * HMAC-signed JWT tokens */
-				memprintf(err, "HMAC-signed tokens can't be processed by this converter");
-				break;
-			default:
-				retval = (jwt_tree_load_cert(args[1].data.str.area, args[1].data.str.data,
-				                             1, file, line, err) == 0);
-				break;
-		}
-	} else if (args[1].type == ARGT_VAR) {
-		/* We will try to resolve the var during runtime because the
-		 * processing might work if it actually points to an already
-		 * existing ckch_store.
-		 */
-		retval = 1;
-	}
-
-	return retval;
-}
-
 /* Check that a JWT's signature is correct */
-static int sample_conv_jwt_verify(const struct arg *args, struct sample *smp, void *private)
+static int sample_conv_jwt_verify(const struct arg *args, struct sample *smp, jwt_verify_mode mode)
 {
 	struct sample alg_smp, key_smp;
 	enum jwt_vrfy_status ret;
@@ -4822,13 +5353,29 @@ static int sample_conv_jwt_verify(const struct arg *args, struct sample *smp, vo
 	if (chunk_printf(alg, "%.*s", (int)b_data(&alg_smp.data.u.str), b_orig(&alg_smp.data.u.str)) <= 0)
 		goto end;
 
+	/* The key may be a binary HMAC secret, which must be retrieved and
+	 * copied as-is since both a cast to string and printf() would stop at
+	 * the first NUL byte. Variables of other types are still converted to
+	 * strings. The key may also be a public key path, hence the trailing
+	 * zero.
+	 */
 	smp_set_owner(&key_smp, smp->px, smp->sess, smp->strm, smp->opt);
-	if (!sample_conv_var2smp_str(&args[1], &key_smp))
+	if (args[1].type == ARGT_VAR) {
+		if (!vars_get_by_desc(&args[1].data.var, &key_smp, NULL))
+			goto end;
+		if (key_smp.data.type != SMP_T_BIN &&
+		    (!sample_casts[key_smp.data.type][SMP_T_STR] ||
+		     !sample_casts[key_smp.data.type][SMP_T_STR](&key_smp)))
+			goto end;
+	}
+	else if (!sample_conv_var2smp_str(&args[1], &key_smp))
 		goto end;
-	if (chunk_printf(key, "%.*s", (int)b_data(&key_smp.data.u.str), b_orig(&key_smp.data.u.str)) <= 0)
+	if (!b_data(&key_smp.data.u.str) || b_data(&key_smp.data.u.str) >= b_size(key) ||
+	    !chunk_cpy(key, &key_smp.data.u.str))
 		goto end;
+	key->area[key->data] = 0;
 
-	ret = jwt_verify(input, alg, key, 0);
+	ret = jwt_verify(input, alg, key, mode);
 
 	smp->data.type = SMP_T_SINT;
 	smp->data.u.sint = ret;
@@ -4840,59 +5387,21 @@ end:
 	free_trash_chunk(alg);
 	free_trash_chunk(key);
 	return retval;
+}
+
+static int sample_conv_jwt_verify_legacy(const struct arg *args, struct sample *smp, void *private)
+{
+	return sample_conv_jwt_verify(args, smp, JWT_VRFY_MODE_DFLT);
+}
+
+static int sample_conv_jwt_verify_secret(const struct arg *args, struct sample *smp, void *private)
+{
+	return sample_conv_jwt_verify(args, smp, JWT_VRFY_MODE_SECRET);
 }
 
 static int sample_conv_jwt_verify_cert(const struct arg *args, struct sample *smp, void *private)
 {
-	struct sample alg_smp, key_smp;
-	enum jwt_vrfy_status ret;
-	struct buffer *input = NULL;
-	struct buffer *alg = NULL;
-	struct buffer *key = NULL;
-	int retval = 0;
-
-	/* The two following calls to 'sample_conv_var2smp_str' will both make
-	 * use of the preallocated trash buffer (via get_trash_chunk call in
-	 * smp_dup) which would end up erasing the contents of the 'smp' input
-	 * buffer.
-	 */
-	input = alloc_trash_chunk_sz(smp->data.u.str.data);
-	if (!input)
-		return 0;
-	alg = alloc_trash_chunk();
-	if (!alg)
-		goto end;
-	key = alloc_trash_chunk();
-	if (!key)
-		goto end;
-
-	if (!chunk_cpy(input, &smp->data.u.str))
-		goto end;
-
-	smp_set_owner(&alg_smp, smp->px, smp->sess, smp->strm, smp->opt);
-	if (!sample_conv_var2smp_str(&args[0], &alg_smp))
-		goto end;
-	if (chunk_printf(alg, "%.*s", (int)b_data(&alg_smp.data.u.str), b_orig(&alg_smp.data.u.str)) <= 0)
-		goto end;
-
-	smp_set_owner(&key_smp, smp->px, smp->sess, smp->strm, smp->opt);
-	if (!sample_conv_var2smp_str(&args[1], &key_smp))
-		goto end;
-	if (chunk_printf(key, "%.*s", (int)b_data(&key_smp.data.u.str), b_orig(&key_smp.data.u.str)) <= 0)
-		goto end;
-
-	ret = jwt_verify(input, alg, key, 1);
-
-	smp->data.type = SMP_T_SINT;
-	smp->data.u.sint = ret;
-
-	retval = 1;
-
-end:
-	free_trash_chunk(input);
-	free_trash_chunk(alg);
-	free_trash_chunk(key);
-	return retval;
+	return sample_conv_jwt_verify(args, smp, JWT_VRFY_MODE_CERT);
 }
 
 
@@ -4922,13 +5431,18 @@ static int sample_conv_jwt_member_query(const struct arg *args, struct sample *s
 
 	ret = base64urldec(items[member].start, items[member].length,
 	                   decoded_header->area, decoded_header->size);
-	if (ret == -1)
+	if (ret < 0)
+		goto end;
+
+	/* mjson might return an embedded \0 that is not valid as a string */
+	if (memchr(decoded_header->area, 0, ret))
 		goto end;
 
 	decoded_header->data = ret;
 	if (args[0].type != ARGT_STR) {
 		smp->data.u.str = *decoded_header;
 		smp->data.type = SMP_T_STR;
+		retval = 1;
 		goto end;
 	}
 
@@ -5124,6 +5638,36 @@ smp_fetch_hostname(const struct arg *args, struct sample *smp, const char *kw, v
 	smp->flags = SMP_F_CONST;
 	smp->data.u.str.area = hostname;
 	smp->data.u.str.data = strlen(hostname);
+	return 1;
+}
+
+/* returns the unique identifier of the master process. Fails when there is no
+ * master, i.e. when not running in master-worker mode.
+ */
+static int
+smp_fetch_master_id(const struct arg *args, struct sample *smp, const char *kw, void *private)
+{
+	if (!global.master_id)
+		return 0;
+
+	smp->data.type = SMP_T_STR;
+	smp->flags = SMP_F_CONST;
+	smp->data.u.str.area = global.master_id;
+	smp->data.u.str.data = strlen(global.master_id);
+	return 1;
+}
+
+/* returns the unique identifier of the current worker process */
+static int
+smp_fetch_worker_id(const struct arg *args, struct sample *smp, const char *kw, void *private)
+{
+	if (!global.worker_id)
+		return 0;
+
+	smp->data.type = SMP_T_STR;
+	smp->flags = SMP_F_CONST;
+	smp->data.u.str.area = global.worker_id;
+	smp->data.u.str.data = strlen(global.worker_id);
 	return 1;
 }
 
@@ -5478,6 +6022,21 @@ smp_fetch_uptime(const struct arg *args, struct sample *smp, const char *kw, voi
 }
 
 
+/* Check if HTTP/2 support was compiled and was not disabled on frontends by
+ * the "tune.h2.fe.enabled" global option.
+ */
+static int smp_fetch_h2_enabled(const struct arg *args, struct sample *smp, const char *kw, void *private)
+{
+	smp->data.type = SMP_T_BOOL;
+	smp->flags = 0;
+#ifdef USE_H2
+	smp->data.u.sint = !(global.tune.options2 & GTUNE2_DISABLE_H2_FE);
+#else
+	smp->data.u.sint = 0;
+#endif
+	return 1;
+}
+
 /* Check if QUIC support was compiled and was not disabled by "tune.quic.listen" global option */
 static int smp_fetch_quic_enabled(const struct arg *args, struct sample *smp, const char *kw, void *private)
 {
@@ -5488,7 +6047,7 @@ static int smp_fetch_quic_enabled(const struct arg *args, struct sample *smp, co
 #else
 	smp->data.u.sint = 0;
 #endif
-	return smp->data.u.sint;
+	return 1;
 }
 
 /* Timing events re{q,s}.timer.  */
@@ -5783,7 +6342,9 @@ static struct sample_fetch_kw_list smp_kws = {ILH, {
 	{ "env",          smp_fetch_env,   ARG1(1,STR),  NULL, SMP_T_STR,  SMP_USE_CONST },
 	{ "date",         smp_fetch_date,  ARG2(0,SINT,STR), smp_check_date_unit, SMP_T_SINT, SMP_USE_CONST },
 	{ "date_us",      smp_fetch_date_us,  0,         NULL, SMP_T_SINT, SMP_USE_CONST },
+	{ "h2_enabled",   smp_fetch_h2_enabled, 0,       NULL, SMP_T_BOOL, SMP_USE_CONST },
 	{ "hostname",     smp_fetch_hostname, 0,         NULL, SMP_T_STR,  SMP_USE_CONST },
+	{ "master_id",    smp_fetch_master_id, 0,        NULL, SMP_T_STR,  SMP_USE_CONST },
 	{ "nbproc",       smp_fetch_nbproc,0,            NULL, SMP_T_SINT, SMP_USE_CONST },
 	{ "pid",          smp_fetch_pid,   0,            NULL, SMP_T_SINT, SMP_USE_CONST },
 	{ "proc",         smp_fetch_proc,  0,            NULL, SMP_T_SINT, SMP_USE_CONST },
@@ -5794,6 +6355,7 @@ static struct sample_fetch_kw_list smp_kws = {ILH, {
 	{ "stopping",     smp_fetch_stopping, 0,         NULL, SMP_T_BOOL, SMP_USE_INTRN },
 	{ "uptime",       smp_fetch_uptime,   0,         NULL, SMP_T_SINT, SMP_USE_CONST },
 	{ "uuid",         smp_fetch_uuid,  ARG1(0, SINT),      smp_check_uuid, SMP_T_STR, SMP_USE_CONST },
+	{ "worker_id",    smp_fetch_worker_id, 0,        NULL, SMP_T_STR,  SMP_USE_CONST },
 
 	{ "cpu_calls",    smp_fetch_cpu_calls,  0,       NULL, SMP_T_SINT, SMP_USE_INTRN },
 	{ "cpu_ns_avg",   smp_fetch_cpu_ns_avg, 0,       NULL, SMP_T_SINT, SMP_USE_INTRN },
@@ -5833,6 +6395,8 @@ static struct sample_conv_kw_list sample_conv_kws = {ILH, {
 	{ "be2dec",  sample_conv_be2dec,       ARG3(1,STR,SINT,SINT), sample_conv_2dec_check,   SMP_T_BIN,  SMP_T_STR  },
 	{ "le2dec",  sample_conv_le2dec,       ARG3(1,STR,SINT,SINT), sample_conv_2dec_check,   SMP_T_BIN,  SMP_T_STR  },
 	{ "be2hex",  sample_conv_be2hex,       ARG3(1,STR,SINT,SINT), sample_conv_be2hex_check, SMP_T_BIN,  SMP_T_STR  },
+	{ "be_sort", sample_conv_be_sort,      ARG1(1,SINT),          sample_conv_be_sort_check, SMP_T_BIN, SMP_T_BIN  },
+	{ "has_ctl", sample_conv_hasctl,       ARG1(0,STR),           sample_conv_hasctl_check, SMP_T_BIN,  SMP_T_BOOL },
 	{ "hex",     sample_conv_bin2hex,      0,                     NULL,                     SMP_T_BIN,  SMP_T_STR  },
 	{ "hex2i",   sample_conv_hex2int,      0,                     NULL,                     SMP_T_STR,  SMP_T_SINT },
 	{ "ipmask",  sample_conv_ipmask,       ARG2(1,MSK4,MSK6),     NULL,                     SMP_T_ADDR, SMP_T_ADDR },
@@ -5896,14 +6460,16 @@ static struct sample_conv_kw_list sample_conv_kws = {ILH, {
 	{ "cut_crlf", sample_conv_cut_crlf,           0, NULL, SMP_T_STR,  SMP_T_STR  },
 	{ "ltrim",    sample_conv_ltrim,    ARG1(1,STR), NULL, SMP_T_STR,  SMP_T_STR  },
 	{ "rtrim",    sample_conv_rtrim,    ARG1(1,STR), NULL, SMP_T_STR,  SMP_T_STR  },
+	{ "tr",       sample_conv_tr,       ARG3(2,STR,STR,STR), sample_conv_tr_check, SMP_T_BIN, SMP_T_BIN },
 	{ "json_query", sample_conv_json_query, ARG2(1,STR,STR),  sample_check_json_query , SMP_T_STR, SMP_T_ANY },
 
 #ifdef USE_OPENSSL
 	/* JSON Web Token converters */
 	{ "jwt_header_query",  sample_conv_jwt_header_query,  ARG2(0,STR,STR), sample_conv_jwt_query_check,   SMP_T_BIN, SMP_T_ANY },
 	{ "jwt_payload_query", sample_conv_jwt_payload_query, ARG2(0,STR,STR), sample_conv_jwt_query_check,   SMP_T_BIN, SMP_T_ANY },
-	{ "jwt_verify",        sample_conv_jwt_verify,        ARG2(2,STR,STR), sample_conv_jwt_verify_check,  SMP_T_BIN, SMP_T_SINT },
-	{ "jwt_verify_cert",   sample_conv_jwt_verify_cert,   ARG2(2,STR,STR), sample_conv_jwt_verify_cert_check,  SMP_T_BIN, SMP_T_SINT },
+	{ "jwt_verify",        sample_conv_jwt_verify_legacy, ARG2(2,STR,STR), sample_conv_jwt_verify_check,  SMP_T_BIN, SMP_T_SINT },
+	{ "jwt_verify_secret", sample_conv_jwt_verify_secret, ARG2(2,STR,STR), sample_conv_jwt_verify_check,  SMP_T_BIN, SMP_T_SINT },
+	{ "jwt_verify_cert",   sample_conv_jwt_verify_cert,   ARG2(2,STR,STR), sample_conv_jwt_verify_check,  SMP_T_BIN, SMP_T_SINT },
 #endif
 	{ "when",              sample_conv_when,              ARG3(1,STR,STR,STR), check_when_cond,               SMP_T_ANY, SMP_T_ANY  },
 	{ NULL, NULL, 0, 0, 0 },

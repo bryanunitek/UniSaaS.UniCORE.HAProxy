@@ -19,6 +19,7 @@
 #include <haproxy/acme-t.h>
 
 #include <haproxy/acme_resolvers.h>
+#include <haproxy/event_hdl.h>
 #include <haproxy/base64.h>
 #include <haproxy/intops.h>
 #include <haproxy/cfgparse.h>
@@ -35,8 +36,13 @@
 #include <haproxy/ssl_gencert.h>
 #include <haproxy/ssl_sock.h>
 #include <haproxy/ssl_utils.h>
-#include <haproxy/tools.h>
 #include <haproxy/trace.h>
+#ifdef USE_LUA
+#include <lua.h>
+#include <lauxlib.h>
+#include <haproxy/hlua.h>
+#include <haproxy/hlua_fcn.h>
+#endif
 
 #define TRACE_SOURCE &trace_acme
 
@@ -45,6 +51,7 @@
 static EVP_PKEY *tmp_pkey = NULL;
 static X509 *tmp_x509 = NULL;
 
+#if defined(USE_TRACE)
 
 static void acme_trace(enum trace_level level, uint64_t mask, const struct trace_source *src,
                        const struct ist where, const struct ist func,
@@ -152,6 +159,7 @@ static void acme_trace(enum trace_level level, uint64_t mask, const struct trace
 		}
 	}
 }
+#endif
 
 struct eb_root acme_tasks = EB_ROOT_UNIQUE;
 __decl_thread(HA_RWLOCK_T acme_lock);
@@ -349,7 +357,7 @@ static int cfg_parse_acme(const char *file, int linenum, char **args, int kwm)
 		}
 	}
 
-	best = cfg_find_best_match(args[0], &cfg_keywords.list, CFG_ACME, NULL);
+	best = cfg_find_best_match(args[0], &cfg_keywords.list, CFG_ACME);
 	if (best)
 		ha_alert("parsing [%s:%d] : unknown keyword '%s' in '%s' section; did you mean '%s' maybe ?\n", file, linenum, args[0], cursection, best);
 	else
@@ -855,6 +863,7 @@ static int cfg_postsection_acme()
 	char *path;
 	char store_path[PATH_MAX]; /* complete path with crt_base */
 	struct stat st;
+	int fd;
 
 	/* if dns-persist-01 is set, add an extra INITIAL_DNS check */
 	if (strcasecmp(cur_acme->challenge, "dns-persist-01") == 0)
@@ -999,6 +1008,16 @@ static int cfg_postsection_acme()
 
 		if ((bio = BIO_new_file(store->path, "w+")) == NULL) {
 			ha_alert("acme: cannot create the file '%s', check your permissions.\n", cur_acme->account.file);
+			err_code |= ERR_ALERT | ERR_FATAL | ERR_ABORT;
+			goto out;
+		}
+
+		/* the file is created with the process' umask applied, which
+		 * commonly leaves it world-readable; this is an unencrypted
+		 * private key, restrict it before writing anything into it.
+		 */
+		if (BIO_get_fd(bio, &fd) > 0 && fchmod(fd, S_IRUSR | S_IWUSR) == -1) {
+			ha_alert("acme: cannot set the permissions of the file '%s'.\n", cur_acme->account.file);
 			err_code |= ERR_ALERT | ERR_FATAL | ERR_ABORT;
 			goto out;
 		}
@@ -1263,8 +1282,8 @@ static void acme_del_challenge_map(const char *map, const char *challenge)
 {
 	struct pat_ref *ref;
 
-	/* when no map configured, return without error */
-	if (!map)
+	/* no map configured, or no challenge token was retrieved */
+	if (!map || !challenge)
 		return;
 
 	ref = pat_ref_lookup(map);
@@ -1308,6 +1327,11 @@ int acme_http_req(struct task *task, struct acme_ctx *ctx, struct ist url, enum 
 
 	if (httpclient_req_gen(hc, hc->req.url, hc->req.meth, hdrs, payload) != ERR_NONE)
 		goto error;
+
+	/* The response payload is not consumed on the fly. It is retrieved at
+	 * the end of the response.
+	 */
+	hc->options |= HTTPCLIENT_O_RES_ACCUM;
 
 	hc->ops.res_end = acme_httpclient_end;
 
@@ -1450,6 +1474,27 @@ error:
 	return ret;
 }
 
+/* mfree callback for EVENT_HDL_SUB_ACME_DEPLOY: frees heap-allocated fields */
+static void acme_deploy_event_mfree(const void *data)
+{
+	struct event_hdl_cb_data_acme_deploy *e = (struct event_hdl_cb_data_acme_deploy *)data;
+
+	ha_free(&e->safe.crtname);
+	ha_free(&e->safe.domain);
+	ha_free(&e->safe.thumbprint);
+	ha_free(&e->safe.dns_record);
+	ha_free(&e->safe.provider);
+	ha_free(&e->safe.vars);
+}
+
+/* mfree callback for EVENT_HDL_SUB_ACME_NEWCERT: frees the heap-allocated path */
+static void acme_newcert_event_mfree(const void *data)
+{
+	const struct event_hdl_cb_data_acme_newcert *e = data;
+
+	free(e->safe.crtname);
+}
+
 /*
  * Update every certificate instances for the new store
  *
@@ -1502,6 +1547,15 @@ int acme_update_certificate(struct task *task, struct acme_ctx *ctx, char **errm
 	dpapi = sink_find("dpapi");
 	if (dpapi)
 		sink_write(dpapi, LOG_HEADER_NONE, 0, line, 3);
+
+	{
+		struct event_hdl_cb_data_acme_newcert cb_data = { };
+
+		cb_data.safe.crtname = strdup(ctx->store->path);
+		if (cb_data.safe.crtname)
+			event_hdl_publish(NULL, EVENT_HDL_SUB_ACME_NEWCERT,
+			                  EVENT_HDL_CB_DATA_DM(&cb_data, acme_newcert_event_mfree));
+	}
 
 	ctx->store = NULL;
 
@@ -2015,6 +2069,7 @@ int acme_res_auth(struct task *task, struct acme_ctx *ctx, struct acme_auth *aut
 	t2->data = ret;
 
 	mjson_get_bool(hc->res.buf.area, hc->res.buf.data, "$.wildcard", &wildcard);
+	auth->wildcard = wildcard;
 
 	auth->dns = istdup(ist2(t2->area, t2->data));
 
@@ -2028,6 +2083,7 @@ int acme_res_auth(struct task *task, struct acme_ctx *ctx, struct acme_auth *aut
 	/* if auth is already valid we need to skip solving challenges */
 	if (strncasecmp("valid", trash.area, trash.data) == 0) {
 		auth->validated = 1;
+		auth->ready = ctx->cfg->cond_ready; /* no challenge needed, satisfy all readiness conditions */
 		goto out;
 	}
 
@@ -2149,8 +2205,8 @@ int acme_res_auth(struct task *task, struct acme_ctx *ctx, struct acme_auth *aut
 			auth->token = istdup(ist2(dns_record->area, dns_record->data));
 
 			if (ctx->cfg->cond_ready & ACME_RDY_CLI)
-				send_log(NULL, LOG_NOTICE,"acme: %s: dns-01 requires to set the \"_acme-challenge.%.*s\" TXT record to \"%.*s\" and use the \"acme challenge_ready %s domain %.*s\" command over the CLI\n",
-			                                             ctx->store->path, (int)auth->dns.len, auth->dns.ptr, (int)auth->token.len, auth->token.ptr, ctx->store->path, (int)auth->dns.len, auth->dns.ptr);
+				send_log(NULL, LOG_NOTICE,"acme: %s: dns-01 requires to set the \"_acme-challenge.%.*s\" TXT record to \"%.*s\" and use the \"acme challenge_ready %s domain %s%.*s\" command over the CLI\n",
+				                                             ctx->store->path, (int)auth->dns.len, auth->dns.ptr, (int)auth->token.len, auth->token.ptr, ctx->store->path, auth->wildcard ? "*." : "", (int)auth->dns.len, auth->dns.ptr);
 
 			/* dump to the "dpapi" sink */
 			line[nmsg++] = ist("acme deploy ");
@@ -2181,6 +2237,23 @@ int acme_res_auth(struct task *task, struct acme_ctx *ctx, struct acme_auth *aut
 			dpapi = sink_find("dpapi");
 			if (dpapi)
 				sink_write(dpapi, LOG_HEADER_NONE, 0, line, nmsg);
+
+			{
+				struct event_hdl_cb_data_acme_deploy cb_data = { };
+
+				cb_data.safe.crtname    = strdup(ctx->store->path);
+				cb_data.safe.domain     = isttest(auth->dns) ? strndup(auth->dns.ptr, auth->dns.len) : NULL;
+				cb_data.safe.wildcard   = auth->wildcard;
+				cb_data.safe.thumbprint = ctx->cfg->account.thumbprint ? strdup(ctx->cfg->account.thumbprint) : NULL;
+				cb_data.safe.dns_record = strndup(dns_record->area, dns_record->data);
+				cb_data.safe.provider   = ctx->cfg->provider ? strdup(ctx->cfg->provider) : NULL;
+				cb_data.safe.vars       = ctx->cfg->vars ? strdup(ctx->cfg->vars) : NULL;
+				if (cb_data.safe.crtname && cb_data.safe.dns_record)
+					event_hdl_publish(NULL, EVENT_HDL_SUB_ACME_DEPLOY,
+					                  EVENT_HDL_CB_DATA_DM(&cb_data, acme_deploy_event_mfree));
+				else
+					acme_deploy_event_mfree(&cb_data);
+			}
 		}
 		else if (strcasecmp(ctx->cfg->challenge, "http-01") == 0) {
 			/* only useful for http-01 */
@@ -2942,20 +3015,24 @@ re:
 			for (auth = ctx->auths; auth != NULL; auth = auth->next) {
 				if (auth->ready == ctx->cfg->cond_ready)
 					continue;
-				/* for dns-01, verify the TXT record content matches the
-				 * expected token. for dns-persist-01, only check that
-				 * the record exists since the resolver cannot read
-				 * multiple strings within a single TXT entry */
+				/* For dns-01, at least one TXT record must match the expected
+				 * token. For dns-persist-01, only check that a record exists.
+				 */
 				if (auth->rslv->result == RSLV_STATUS_VALID) {
 					if (strcasecmp(ctx->cfg->challenge, "dns-01") == 0) {
-						if (isteq(auth->rslv->txt, auth->token)) {
+						struct acme_rslv_txt *txt;
+
+						for (txt = auth->rslv->txt; txt != NULL; txt = txt->next) {
+							if (isteq(txt->value, auth->token))
+								break;
+						}
+						if (txt) {
 							auth->ready |= ACME_RDY_DNS;
 						} else {
 							send_log(NULL, LOG_NOTICE,
-							"acme: %s: dns-01: TXT record mismatch for \"_acme-challenge.%.*s\": expected \"%.*s\", got \"%.*s\"\n",
+							"acme: %s: dns-01: no matching TXT record for \"_acme-challenge.%.*s\": expected \"%.*s\"\n",
 							         ctx->store->path, (int)auth->dns.len, auth->dns.ptr,
-							         (int)auth->token.len, auth->token.ptr,
-							         (int)auth->rslv->txt.len, auth->rslv->txt.ptr);
+							         (int)auth->token.len, auth->token.ptr);
 							all_ready = 0;
 						}
 					} else if (strcasecmp(ctx->cfg->challenge, "dns-persist-01") == 0) {
@@ -3505,16 +3582,66 @@ err:
 	return cli_dynerr(appctx, errmsg);
 }
 
+/*
+ * Change the readiness of an ACME challenge per couple <crt>+<dns>
+ * Return:
+ * - -2 if the crt was not found
+ * - -1 if an non-ready couple crt+dns wasn't not found
+ * - 0 if the challenges are ready for the certificate
+ * - > 0 with the number of remaining challenge to enable
+ */
+int acme_challenge_ready(const char *crt, const char *dns)
+{
+	struct ebmb_node *node = NULL;
+	struct acme_ctx *ctx = NULL;
+	struct acme_auth *auth = NULL;
+	int wildcard = strncmp(dns, "*.", 2) == 0;
+	struct ist domain = ist(dns + (wildcard ? 2 : 0));
+	int found = 0;
+	int remain = 0;
+
+	HA_RWLOCK_WRLOCK(OTHER_LOCK, &acme_lock);
+	node = ebst_lookup(&acme_tasks, crt);
+	if (!node) {
+		HA_RWLOCK_WRUNLOCK(OTHER_LOCK, &acme_lock);
+		return -2;
+	}
+
+	ctx = ebmb_entry(node, struct acme_ctx, node);
+	if (ctx->cfg->cond_ready & ACME_RDY_CLI)
+		auth = ctx->auths;
+	while (auth) {
+		if (auth->wildcard == wildcard && isteq(domain, auth->dns)) {
+			if ((auth->ready & ACME_RDY_CLI) == 0) {
+				auth->ready |= ACME_RDY_CLI;
+				found++;
+			}
+		}
+		if ((auth->ready & ACME_RDY_CLI) == 0)
+			remain++;
+		auth = auth->next;
+	}
+	/* no remaining challenge to ready: wake the task only if it is
+	 * currently suspended in ACME_CLI_WAIT, not in the middle of an
+	 * HTTP exchange.
+	 */
+	if (!remain && ctx->state == ACME_CLI_WAIT)
+		task_wakeup(ctx->task, TASK_WOKEN_MSG);
+
+	HA_RWLOCK_WRUNLOCK(OTHER_LOCK, &acme_lock);
+
+	if (!found)
+		return -1;
+
+	return remain;
+}
+
 static int cli_acme_chall_ready_parse(char **args, char *payload, struct appctx *appctx, void *private)
 {
 	char *msg = NULL;
 	const char *crt;
 	const char *dns;
-	struct acme_ctx *ctx = NULL;
-	struct acme_auth *auth = NULL;
-	int found = 0;
-	int remain = 0;
-	struct ebmb_node *node = NULL;
+	int ret;
 
 	if (!cli_has_level(appctx, ACCESS_LVL_ADMIN))
 		return 1;
@@ -3527,39 +3654,13 @@ static int cli_acme_chall_ready_parse(char **args, char *payload, struct appctx 
 	crt = args[2];
 	dns = args[4];
 
-	HA_RWLOCK_WRLOCK(OTHER_LOCK, &acme_lock);
-	node = ebst_lookup(&acme_tasks, crt);
-	if (node) {
-		ctx = ebmb_entry(node, struct acme_ctx, node);
-		if (ctx->cfg->cond_ready & ACME_RDY_CLI)
-			auth = ctx->auths;
-		while (auth) {
-			if (strncmp(dns, auth->dns.ptr, auth->dns.len) == 0) {
-				if (!(auth->ready & ACME_RDY_CLI)) {
-					auth->ready |= ACME_RDY_CLI;
-					found++;
-				} else {
-					memprintf(&msg, "ACME challenge for crt \"%s\" and dns \"%s\" was already READY !\n", crt, dns);
-				}
-			}
-			if ((auth->ready & ACME_RDY_CLI) == 0)
-				remain++;
-			auth = auth->next;
-		}
-	}
-	HA_RWLOCK_WRUNLOCK(OTHER_LOCK, &acme_lock);
-	if (!found) {
-		if (!msg)
-			memprintf(&msg, "Couldn't find an ACME task using crt \"%s\" and dns \"%s\" to set as ready!\n", crt, dns);
-		goto err;
-	} else {
-		if (!remain) {
-			if (ctx)
-				task_wakeup(ctx->task, TASK_WOKEN_MSG);
-			return cli_dynmsg(appctx, LOG_INFO, memprintf(&msg, "%d '%s' challenge(s) ready! All challenges ready, starting challenges validation!", found, dns));
-		} else {
-			return cli_dynmsg(appctx, LOG_INFO, memprintf(&msg, "%d '%s' challenge(s) ready! Remaining challenges to deploy: %d", found, dns, remain));
-		}
+	ret = acme_challenge_ready(crt, dns);
+	if (ret < 0) {
+		return cli_dynerr(appctx, memprintf(&msg, "Couldn't find an ACME task using crt \"%s\" and dns \"%s\" to set as ready!\n", crt, dns));
+	} else if (ret == 0) {
+		return cli_dynmsg(appctx, LOG_INFO, memprintf(&msg, "'%s' challenges ready! All challenges ready, starting challenges validation!", crt));
+	} else if (ret > 0) {
+		return cli_dynmsg(appctx, LOG_INFO, memprintf(&msg, "'%s' challenge(s) ready! Remaining challenges to deploy: %d", crt, ret));
 	}
 
 err:
@@ -3668,6 +3769,130 @@ static void __acme_init(void)
 	HA_RWLOCK_INIT(&acme_lock);
 }
 INITCALL0(STG_REGISTER, __acme_init);
+
+#ifdef USE_LUA
+
+#define CLASS_ACME_EVENT "AcmeEvent"
+static int class_acme_event_ref;
+
+/* Push a new AcmeEvent object for an ACME_DEPLOY event onto the Lua stack.
+ * The object exposes crtname, domain, wildcard, thumbprint, dns_record fields, and
+ * optionally provider and vars if they were configured.
+ */
+static void hlua_fcn_new_acme_event_deploy(lua_State *L, const struct event_hdl_cb_data_acme_deploy *e)
+{
+	lua_newtable(L);
+
+	lua_rawgeti(L, LUA_REGISTRYINDEX, class_acme_event_ref);
+	lua_setmetatable(L, -2);
+
+	lua_pushstring(L, e->safe.crtname ? e->safe.crtname : "");
+	lua_setfield(L, -2, "crtname");
+
+	lua_pushstring(L, e->safe.domain ? e->safe.domain : "");
+	lua_setfield(L, -2, "domain");
+
+	lua_pushboolean(L, e->safe.wildcard);
+	lua_setfield(L, -2, "wildcard");
+
+	lua_pushstring(L, e->safe.thumbprint ? e->safe.thumbprint : "");
+	lua_setfield(L, -2, "thumbprint");
+
+	lua_pushstring(L, e->safe.dns_record ? e->safe.dns_record : "");
+	lua_setfield(L, -2, "dns_record");
+
+	if (e->safe.provider) {
+		lua_pushstring(L, e->safe.provider);
+		lua_setfield(L, -2, "provider");
+	}
+
+	if (e->safe.vars) {
+		lua_pushstring(L, e->safe.vars);
+		lua_setfield(L, -2, "vars");
+	}
+}
+
+/* Push a new AcmeEvent object for an ACME_NEWCERT event onto the Lua stack.
+ * The object exposes a <crtname> field with the certificate store name.
+ */
+static void hlua_fcn_new_acme_event_newcert(lua_State *L, const char *crtname)
+{
+	lua_newtable(L);
+
+	lua_rawgeti(L, LUA_REGISTRYINDEX, class_acme_event_ref);
+	lua_setmetatable(L, -2);
+
+	lua_pushstring(L, crtname);
+	lua_setfield(L, -2, "crtname");
+}
+
+/*
+ * ACME.challenge_ready(crt, dns)
+ *
+ * Marks the ACME challenge for domain <dns> in certificate <crt> as ready.
+ * Returns the number of remaining challenges, or 0 if all challenges are
+ * ready and validation has been triggered.
+ * Raises a Lua error if the certificate or domain is not found.
+ */
+__LJMP static int hlua_acme_challenge_ready(lua_State *L)
+{
+	const char *crt;
+	const char *dns;
+	int ret;
+
+	if (lua_gettop(L) != 2)
+		WILL_LJMP(luaL_error(L, "'ACME.challenge_ready' needs 2 arguments."));
+
+	crt = MAY_LJMP(luaL_checkstring(L, 1));
+	dns = MAY_LJMP(luaL_checkstring(L, 2));
+
+	ret = acme_challenge_ready(crt, dns);
+	if (ret == -2)
+		WILL_LJMP(luaL_error(L, "ACME.challenge_ready: certificate '%s' not found", crt));
+	if (ret == -1)
+		WILL_LJMP(luaL_error(L, "ACME.challenge_ready: domain '%s' not found for certificate '%s'", dns, crt));
+
+	lua_pushinteger(L, ret);
+	return 1;
+}
+
+static int acme_hlua_init_state(lua_State *L, char **errmsg)
+{
+	/* Register AcmeEvent class */
+	lua_newtable(L);
+	class_acme_event_ref = hlua_register_metatable(L, CLASS_ACME_EVENT);
+
+	lua_newtable(L);
+	hlua_class_function(L, "challenge_ready", hlua_acme_challenge_ready);
+	lua_setglobal(L, "ACME");
+	return ERR_NONE;
+}
+
+REGISTER_HLUA_STATE_INIT(acme_hlua_init_state);
+
+/* Push ACME event data as a Lua table for core.event_sub() handlers.
+ * Called from hlua_event_hdl_cb_push_args() when the event family is ACME.
+ */
+void acme_hlua_event_push_args(struct hlua *hlua, struct event_hdl_sub_type event, void *data)
+{
+	if (!lua_checkstack(hlua->T, 3))
+		WILL_LJMP(luaL_error(hlua->T, "Lua out of memory error."));
+
+	if (event_hdl_sub_type_equal(EVENT_HDL_SUB_ACME_DEPLOY, event)) {
+		struct event_hdl_cb_data_acme_deploy *e_acme = data;
+
+		hlua->nargs += 1;
+		MAY_LJMP(hlua_fcn_new_acme_event_deploy(hlua->T, e_acme));
+	}
+	else if (event_hdl_sub_type_equal(EVENT_HDL_SUB_ACME_NEWCERT, event)) {
+		struct event_hdl_cb_data_acme_newcert *e_acme = data;
+
+		hlua->nargs += 1;
+		MAY_LJMP(hlua_fcn_new_acme_event_newcert(hlua->T, e_acme->safe.crtname));
+	}
+}
+
+#endif /* USE_LUA */
 
 #endif /* ! HAVE_ACME */
 

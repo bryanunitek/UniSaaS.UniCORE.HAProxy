@@ -25,6 +25,10 @@
 #include <limits.h>
 #include <unistd.h>
 #include <fcntl.h>
+/* for CLONE_FILES, tested by HA_HAVE_UNSHARE below */
+#ifdef _POSIX_PRIORITY_SCHEDULING
+#include <sched.h>
+#endif
 /* This is needed on Linux for Netfilter includes */
 #include <sys/param.h>
 #include <sys/types.h>
@@ -148,6 +152,14 @@ typedef struct { } empty_t;
  */
 #ifndef MSG_DONTWAIT
 #define MSG_DONTWAIT	0
+#endif
+
+/*
+ * Not every OS defines MSG_CMSG_CLOEXEC, so get a fallback version, to
+ * be tested when using it.
+ */
+#ifndef MSG_CMSG_CLOEXEC
+#define MSG_CMSG_CLOEXEC	0
 #endif
 
 /* Only Linux defines MSG_MORE */
@@ -275,8 +287,28 @@ typedef struct { } empty_t;
 #endif
 #endif
 
-/* dl_iterate_phdr() is available in GLIBC 2.2.4 and up. Let's round up to 2.3.x */
-#if defined(USE_DL) && defined(__GNU_LIBRARY__) && (__GLIBC__ > 2 || __GLIBC__ == 2 && __GLIBC_MINOR__ >= 3)
+/* The compiler does not tell the OS version on Solaris, and dl_iterate_phdr()
+ * is missing from Solaris 10, but <err.h> appeared with Solaris 11 and is
+ * used there as the witness of a system new enough for it. Note that the
+ * __has_include() test must stay nested, as a single expression is a syntax
+ * error on the compilers that lack the builtin.
+ */
+#if defined(__sun) && defined(__has_include)
+#if __has_include(<err.h>)
+#define HA_SOLARIS_11
+#endif
+#endif
+
+/* dl_iterate_phdr() first appeared in glibc 2.2.4, FreeBSD 7.0, NetBSD 6.0
+ * and OpenBSD 3.7; the Solaris gate got it in early 2010 (PSARC 2010/015),
+ * before the illumos fork, so every Solaris 11 and illumos release has it.
+ * The glibc test below still requires 2.3 as the patch level of 2.2 is not
+ * visible to the preprocessor.
+ */
+#if defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || \
+    defined(HA_SOLARIS_11) || \
+    (defined(USE_DL) && defined(__GNU_LIBRARY__) && \
+     (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 3)))
 #define HA_HAVE_DL_ITERATE_PHDR
 #define HA_HAVE_DUMP_LIBS
 #endif
@@ -345,6 +377,11 @@ typedef struct { } empty_t;
 /* only Linux defines IPPROTO_MPTCP */
 #ifndef IPPROTO_MPTCP
 #define IPPROTO_MPTCP 262
+#endif
+
+#if defined(CLONE_FILES) && !defined(__NetBSD__)
+/* NetBSD defines CLONE_FILES but don't have unshare */
+#define HA_HAVE_UNSHARE
 #endif
 
 #endif /* _HAPROXY_COMPAT_H */

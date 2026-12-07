@@ -53,13 +53,57 @@
 #include <haproxy/stconn.h>
 #include <haproxy/stick_table.h>
 #include <haproxy/stream.h>
+#include <haproxy/sym.h>
 #include <haproxy/task.h>
 #include <haproxy/tcp_rules.h>
 #include <haproxy/thread.h>
-#include <haproxy/tools.h>
 #include <haproxy/trace.h>
+#include <haproxy/twork.h>
 #include <haproxy/vars.h>
+#include <haproxy/ssl_ocsp.h>
+#include <limits.h>
 
+
+struct pool_head *pool_head_strm_memslot = NULL;
+
+/* Logical size, independent of pool rounding and debugging overhead. */
+static int stream_memslot_size;
+
+/* Reserve <size> bytes per stream during initialization, before streams exist.
+ * Return a pointer-aligned byte offset (possibly zero), or -1 on failure.
+ */
+int stream_reserve_memslot(int size)
+{
+	struct pool_head *pool;
+	unsigned int aligned;
+	int offset;
+
+	if (size <= 0 || size > INT_MAX - (int)(sizeof(void *) - 1))
+		return -1;
+	aligned = ((unsigned int)size + sizeof(void *) - 1) & ~(sizeof(void *) - 1);
+	if (aligned > (unsigned int)(INT_MAX - stream_memslot_size))
+		return -1;
+	/* Pools have a fixed block size, so each reservation needs a larger pool.
+	 * Create it first to preserve earlier reservations if allocation fails.
+	 * No streams exist yet, so the previous pool can then be destroyed.
+	 */
+	pool = create_pool("strm_memslot", stream_memslot_size + aligned, 0);
+	if (!pool)
+		return -1;
+	pool_destroy(pool_head_strm_memslot);
+	pool_head_strm_memslot = pool;
+	offset = stream_memslot_size;
+	stream_memslot_size += aligned;
+	return offset;
+}
+
+/* Return the address of the reserved slot at <offset> in stream <s>. Requires
+ * allocated storage and a valid offset returned by stream_reserve_memslot().
+ */
+void *stream_get_memslot(struct stream *s, int offset)
+{
+	return s->memory_slot + offset;
+}
 
 DECLARE_TYPED_POOL(pool_head_stream, "stream", struct stream);
 DECLARE_POOL(pool_head_uniqueid, "uniqueid", UNIQUEID_LEN);
@@ -70,6 +114,8 @@ unsigned stream_epoch = 0;
 /* List of all use-service keywords. */
 static struct list service_keywords = LIST_HEAD_INIT(service_keywords);
 
+
+#if defined(USE_TRACE)
 
 /* trace source and events */
 static void strm_trace(enum trace_level level, uint64_t mask,
@@ -99,9 +145,6 @@ static const struct trace_event strm_trace_events[] = {
 
 	{ .mask = STRM_EV_TCP_ANA,      .name = "tcp_ana",      .desc = "TCP analyzers" },
 	{ .mask = STRM_EV_TCP_ERR,      .name = "tcp_err",      .desc = "error during TCP analysis" },
-
-	{ .mask = STRM_EV_FLT_ANA,      .name = "flt_ana",      .desc = "Filter analyzers" },
-	{ .mask = STRM_EV_FLT_ERR,      .name = "flt_err",      .desc = "error during filter analysis" },
 	{}
 };
 
@@ -272,6 +315,7 @@ static void strm_trace(enum trace_level level, uint64_t mask, const struct trace
 		htx_dump(&trace_buf, htx, full);
 	}
 }
+#endif
 
 /* Upgrade an existing stream for stream connector <sc>. Return < 0 on error. This
  * is only valid right after a TCP to H1 upgrade. The stream should be
@@ -348,7 +392,7 @@ void *stream_new(struct session *sess, struct stconn *sc, struct buffer *input)
 	struct stream *s;
 	struct task *t;
 
-	DBG_TRACE_ENTER(STRM_EV_STRM_NEW);
+	TRACE_ENTER(STRM_EV_STRM_NEW);
 	if (unlikely((s = pool_alloc(pool_head_stream)) == NULL))
 		goto out_fail_alloc;
 
@@ -395,6 +439,14 @@ void *stream_new(struct session *sess, struct stconn *sc, struct buffer *input)
 	s->waiting_entity.ptr = NULL;
 
 	s->stkctr = NULL;
+
+	/* Memory reserved by addons during configuration parsing. */
+	s->memory_slot = NULL;
+	if (pool_head_strm_memslot) {
+		if (unlikely((s->memory_slot = pool_zalloc(pool_head_strm_memslot)) == NULL))
+			goto out_fail_alloc;
+	}
+
 	if (pool_head_stk_ctr) {
 		s->stkctr = pool_alloc(pool_head_stk_ctr);
 		if (!s->stkctr)
@@ -433,7 +485,7 @@ void *stream_new(struct session *sess, struct stconn *sc, struct buffer *input)
 	s->task = t;
 	s->pending_events = s->new_events = STRM_EVT_NONE;
 	s->conn_retries = 0;
-	s->max_retries = 0;
+	s->max_retries = ((sess->fe->cap & PR_CAP_BE) ? sess->fe->conn_retries : 0);
 	s->conn_exp = TICK_ETERNITY;
 	s->conn_err_type = STRM_ET_NONE;
 	s->prev_conn_state = SC_ST_INI;
@@ -552,6 +604,8 @@ void *stream_new(struct session *sess, struct stconn *sc, struct buffer *input)
 	s->resolv_ctx.hostname_dn_len = 0;
 	s->resolv_ctx.parent = NULL;
 
+	s->ocsp_clt_check_ctx = NULL;
+
 	s->connect_timeout = TICK_ETERNITY;
 	s->queue_timeout = TICK_ETERNITY;
 	s->tarpit_timeout = TICK_ETERNITY;
@@ -587,7 +641,7 @@ void *stream_new(struct session *sess, struct stconn *sc, struct buffer *input)
 	 * stream is fully initialized before calling task_wakeup. So
 	 * the caller must handle the task_wakeup
 	 */
-	DBG_TRACE_LEAVE(STRM_EV_STRM_NEW, s);
+	TRACE_LEAVE(STRM_EV_STRM_NEW, s);
 	task_wakeup(s->task, TASK_WOKEN_INIT);
 	return s;
 
@@ -602,8 +656,10 @@ void *stream_new(struct session *sess, struct stconn *sc, struct buffer *input)
  out_fail_alloc:
 	if (s)
 		pool_free(pool_head_stk_ctr, s->stkctr);
+	if (s)
+		pool_free(pool_head_strm_memslot, s->memory_slot);
 	pool_free(pool_head_stream, s);
-	DBG_TRACE_DEVEL("leaving on error", STRM_EV_STRM_NEW|STRM_EV_STRM_ERR);
+	TRACE_DEVEL("leaving on error", STRM_EV_STRM_NEW|STRM_EV_STRM_ERR);
 	return NULL;
 }
 
@@ -616,8 +672,9 @@ void stream_free(struct stream *s)
 	struct proxy *fe = sess->fe;
 	struct bref *bref, *back;
 	int i;
+	int flush_pools = 0;
 
-	DBG_TRACE_POINT(STRM_EV_STRM_FREE, s);
+	TRACE_POINT(STRM_EV_STRM_FREE, s);
 
 	/* detach the stream from its own task before even releasing it so
 	 * that walking over a task list never exhibits a dying stream.
@@ -711,6 +768,11 @@ void stream_free(struct stream *s)
 		s->resolv_ctx.requester = NULL;
 	}
 
+#ifdef HAVE_SSL_OCSP
+	clear_ocsp_clt_check_ctx(&s->ocsp_clt_check_ctx);
+	ha_free(&s->ocsp_clt_check_ctx);
+#endif
+
 	if (fe) {
 		if (s->req_cap) {
 			struct cap_hdr *h;
@@ -724,6 +786,15 @@ void stream_free(struct stream *s)
 			for (h = fe->rsp_cap; h; h = h->next)
 				pool_free(h->pool, s->res_cap[h->index]);
 			pool_free(fe->rsp_cap_pool, s->res_cap);
+		}
+
+		/* Flush frontend capture pools if it is stopping. Global pools
+		 * will be too flushed at the end.
+		 */
+		if (unlikely(fe->flags & (PR_FL_DISABLED|PR_FL_STOPPED))) {
+			flush_pools = 1;
+			pool_flush(fe->req_cap_pool);
+			pool_flush(fe->rsp_cap_pool);
 		}
 	}
 
@@ -767,23 +838,26 @@ void stream_free(struct stream *s)
 		}
 	}
 
+	stream_set_target(s, NULL);
+
+	pool_free(pool_head_strm_memslot, s->memory_slot);
 	pool_free(pool_head_stream, s);
 
 	/* We may want to free the maximum amount of pools if the proxy is stopping */
-	if (fe && unlikely(fe->flags & (PR_FL_DISABLED|PR_FL_STOPPED))) {
+	if (flush_pools) {
 		pool_flush(pool_head_buffer);
 		pool_flush(pool_head_large_buffer);
 		pool_flush(pool_head_http_txn);
 		pool_flush(pool_head_pcli_txn);
 		pool_flush(pool_head_requri);
 		pool_flush(pool_head_capture);
+		pool_flush(pool_head_strm_memslot);
 		pool_flush(pool_head_stream);
 		pool_flush(pool_head_session);
 		pool_flush(pool_head_connection);
 		pool_flush(pool_head_pendconn);
-		pool_flush(fe->req_cap_pool);
-		pool_flush(fe->rsp_cap_pool);
 	}
+
 }
 
 
@@ -996,7 +1070,7 @@ void back_establish(struct stream *s)
 	struct channel *rep = &s->res;
 	uint8_t do_log = 0;
 
-	DBG_TRACE_ENTER(STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
+	TRACE_ENTER(STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
 	/* First, centralize the timers information, and clear any irrelevant
 	 * timeout.
 	 */
@@ -1009,7 +1083,7 @@ void back_establish(struct stream *s)
 		s->req.flags |= CF_WRITE_EVENT;
 		s->res.flags |= CF_READ_EVENT;
 		s->conn_err_type = STRM_ET_DATA_ERR;
-		DBG_TRACE_STATE("read/write error", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
+		TRACE_STATE("read/write error", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
 	}
 
 	if (objt_server(s->target))
@@ -1063,10 +1137,10 @@ void back_establish(struct stream *s)
 	 * left to send, or can't, switch to SC_ST_DIS now. */
 	if ((s->scb->flags & (SC_FL_EOS|SC_FL_ABRT_DONE)) || (s->scf->flags & SC_FL_SHUT_DONE)) {
 		s->scb->state = SC_ST_DIS;
-		DBG_TRACE_STATE("response channel shutdwn for read/write", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
+		TRACE_STATE("response channel shutdwn for read/write", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
 	}
 
-	DBG_TRACE_LEAVE(STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
+	TRACE_LEAVE(STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
 }
 
 /* Set correct stream termination flags in case no analyser has done it. It
@@ -1096,12 +1170,20 @@ void sess_set_term_flags(struct stream *s)
 	}
 }
 
-/* This function parses the use-service action ruleset. It executes
+/* This function executes the use-service action ruleset. It executes
  * the associated ACL and set an applet as a stream or txn final node.
- * it returns ACT_RET_ERR if an error occurs, the proxy left in
- * consistent state. It returns ACT_RET_STOP in success case because
- * use-service must be a terminal action. Returns ACT_RET_YIELD
- * if the initialisation function require more data.
+ * It returns ACT_RET_ERR if an error occurs, the proxy left in
+ * consistent state, or ACT_RET_STOP in success case because use-service
+ * must be a terminal action.
+ *
+ * The applet is not woken up here. sc_applet_create() attaches it to the
+ * back stream connector in a dormant state: it remains in SC_ST_INI
+ * state and it is not scheduled. This way, the request analysis is not
+ * disturbed by the applet: it will not try to consume the request
+ * before the analysis ends and it cannot produce a premature response.
+ * The applet is woken up by back_handle_st_req(), when the request
+ * analysis is over and the stream connector switches to the ready
+ * state.
  */
 enum act_return process_use_service(struct act_rule *rule, struct proxy *px,
                                     struct session *sess, struct stream *s, int flags)
@@ -1109,20 +1191,18 @@ enum act_return process_use_service(struct act_rule *rule, struct proxy *px,
 {
 	struct appctx *appctx;
 
-	/* Initialises the applet if it is required. */
-	if (flags & ACT_OPT_FIRST) {
-		/* Register applet. this function schedules the applet. */
-		s->target = &rule->applet.obj_type;
-		appctx = sc_applet_create(s->scb, objt_applet(s->target));
-		if (unlikely(!appctx))
-			return ACT_RET_ERR;
+	/* Register the applet. It is attached to the back stream connector,
+	 * in a dormant state, and it will be woken up when the request
+	 * analysis is over.
+	 */
+	stream_set_target(s, &rule->applet.obj_type);
+	appctx = sc_applet_create(s->scb, objt_applet(s->target));
+	if (unlikely(!appctx))
+		return ACT_RET_ERR;
 
-		/* Finish initialisation of the context. */
-		if (appctx_init(appctx) == -1)
-			return ACT_RET_ERR;
-	}
-	else
-		appctx = __sc_appctx(s->scb);
+	/* Finish initialisation of the context. */
+	if (appctx_init(appctx) == -1)
+		return ACT_RET_ERR;
 
 	if (rule->from != ACT_F_HTTP_REQ) {
 		/* report it if the request was intercepted by the frontend */
@@ -1133,9 +1213,6 @@ enum act_return process_use_service(struct act_rule *rule, struct proxy *px,
 		s->flags |= SF_ASSIGNED;
 	}
 
-	/* Now we can schedule the applet. */
-	applet_need_more_data(appctx);
-	appctx_wakeup(appctx);
 	return ACT_RET_STOP;
 }
 
@@ -1192,7 +1269,7 @@ static int process_switching_rules(struct stream *s, struct channel *req, int an
 	req->analysers &= ~an_bit;
 	req->analyse_exp = TICK_ETERNITY;
 
-	DBG_TRACE_ENTER(STRM_EV_STRM_ANA, s);
+	TRACE_ENTER(STRM_EV_STRM_ANA, s);
 
 	/* now check whether we have some switching rules for this request */
 	if (!(s->flags & SF_BE_ASSIGNED)) {
@@ -1239,7 +1316,7 @@ static int process_switching_rules(struct stream *s, struct channel *req, int an
 		if (!backend) {
 			if ((s->flags & SF_IGNORE)) {
 				/* TCP stream upgrade to HTTP/2. */
-				DBG_TRACE_DEVEL("leaving with no backend because of a destructive upgrade", STRM_EV_STRM_ANA, s);
+				TRACE_DEVEL("leaving with no backend because of a destructive upgrade", STRM_EV_STRM_ANA, s);
 				return 0;
 			}
 
@@ -1258,19 +1335,27 @@ static int process_switching_rules(struct stream *s, struct channel *req, int an
 			goto sw_failed;
 	}
 
-	/* Se the max connection retries for the stream. may be overwritten later */
-	s->max_retries = s->be->conn_retries;
-
-	/* Set the queue and connect timeouts. May be overwritten later */
-	s->connect_timeout = s->be->timeout.connect;
-	s->queue_timeout = s->be->timeout.queue;
-
-	/* we don't want to run the TCP or HTTP filters again if the backend has not changed */
 	if (fe == s->be) {
+		/* we don't want to run the TCP or HTTP filters again if the backend has not changed */
 		s->req.analysers &= ~AN_REQ_INSPECT_BE;
 		s->req.analysers &= ~AN_REQ_HTTP_PROCESS_BE;
 		s->req.analysers &= ~AN_REQ_FLT_START_BE;
 	}
+	else {
+		/* Set the max connection retries for the stream. may be overwritten later */
+		s->max_retries = s->be->conn_retries;
+		s->scb->ioto = TICK_ETERNITY;
+		s->connect_timeout = TICK_ETERNITY;
+		s->queue_timeout = TICK_ETERNITY;
+		s->tunnel_timeout = TICK_ETERNITY;
+	}
+
+
+	/* Set the queue and connect timeouts if not set. May be overwritten later if backend has changed */
+	if (!tick_isset(s->connect_timeout))
+		s->connect_timeout = s->be->timeout.connect;
+	if (!tick_isset(s->queue_timeout))
+		s->queue_timeout = s->be->timeout.queue;
 
 	/* as soon as we know the backend, we must check if we have a matching forced or ignored
 	 * persistence rule, and report that in the stream.
@@ -1288,7 +1373,7 @@ static int process_switching_rules(struct stream *s, struct channel *req, int an
 		break;
 	}
 
-	DBG_TRACE_LEAVE(STRM_EV_STRM_ANA, s);
+	TRACE_LEAVE(STRM_EV_STRM_ANA, s);
 	return 1;
 
  sw_failed:
@@ -1304,7 +1389,7 @@ static int process_switching_rules(struct stream *s, struct channel *req, int an
 		s->txn.http->status = 500;
 	s->req.analysers &= AN_REQ_FLT_END;
 	s->req.analyse_exp = TICK_ETERNITY;
-	DBG_TRACE_DEVEL("leaving on error", STRM_EV_STRM_ANA|STRM_EV_STRM_ERR, s);
+	TRACE_DEVEL("leaving on error", STRM_EV_STRM_ANA|STRM_EV_STRM_ERR, s);
 	return 0;
 }
 
@@ -1318,7 +1403,7 @@ static int process_server_rules(struct stream *s, struct channel *req, int an_bi
 	struct session *sess = s->sess;
 	struct server_rule *rule;
 
-	DBG_TRACE_ENTER(STRM_EV_STRM_ANA, s);
+	TRACE_ENTER(STRM_EV_STRM_ANA, s);
 
 	if (!(s->flags & SF_ASSIGNED)) {
 		list_for_each_entry(rule, &px->server_rules, list) {
@@ -1355,7 +1440,7 @@ static int process_server_rules(struct stream *s, struct channel *req, int an_bi
 
 	req->analysers &= ~an_bit;
 	req->analyse_exp = TICK_ETERNITY;
-	DBG_TRACE_LEAVE(STRM_EV_STRM_ANA, s);
+	TRACE_LEAVE(STRM_EV_STRM_ANA, s);
 	return 1;
 }
 
@@ -1412,7 +1497,7 @@ static int process_sticking_rules(struct stream *s, struct channel *req, int an_
 	struct session *sess  = s->sess;
 	struct sticking_rule  *rule;
 
-	DBG_TRACE_ENTER(STRM_EV_STRM_ANA, s);
+	TRACE_ENTER(STRM_EV_STRM_ANA, s);
 
 	list_for_each_entry(rule, &px->sticking_rules, list) {
 		struct stktable_key *key;
@@ -1466,7 +1551,7 @@ static int process_sticking_rules(struct stream *s, struct channel *req, int an_
 
 	req->analysers &= ~an_bit;
 	req->analyse_exp = TICK_ETERNITY;
-	DBG_TRACE_LEAVE(STRM_EV_STRM_ANA, s);
+	TRACE_LEAVE(STRM_EV_STRM_ANA, s);
 	return 1;
 }
 
@@ -1482,7 +1567,7 @@ static int process_store_rules(struct stream *s, struct channel *rep, int an_bit
 	int i;
 	int nbreq = s->store_count;
 
-	DBG_TRACE_ENTER(STRM_EV_STRM_ANA, s);
+	TRACE_ENTER(STRM_EV_STRM_ANA, s);
 
 	list_for_each_entry(rule, &px->storersp_rules, list) {
 		struct stktable_key *key;
@@ -1575,7 +1660,7 @@ static int process_store_rules(struct stream *s, struct channel *rep, int an_bit
 	rep->analysers &= ~an_bit;
 	rep->analyse_exp = TICK_ETERNITY;
 
-	DBG_TRACE_LEAVE(STRM_EV_STRM_ANA, s);
+	TRACE_LEAVE(STRM_EV_STRM_ANA, s);
 	return 1;
 }
 
@@ -1865,7 +1950,7 @@ struct task *process_stream(struct task *t, void *context, unsigned int state)
 	scf = s->scf;
 	scb = s->scb;
 
-	DBG_TRACE_ENTER(STRM_EV_STRM_PROC, s);
+	TRACE_ENTER(STRM_EV_STRM_PROC, s);
 
 	/* This flag must explicitly be set every time */
 	req->flags &= ~CF_WAKE_WRITE;
@@ -1963,7 +2048,7 @@ struct task *process_stream(struct task *t, void *context, unsigned int state)
 			sc_abort(scf);
 			sc_shutdown(scf);
 			if (!(req->analysers) && !(res->analysers)) {
-				COUNT_IF(1, "Report a client abort (no analysers)");
+				COUNT("Report a client abort (no analysers)");
 				if (s->be_tgcounters)
 					_HA_ATOMIC_INC(&s->be_tgcounters->cli_aborts);
 				if (sess->fe_tgcounters)
@@ -1989,7 +2074,7 @@ struct task *process_stream(struct task *t, void *context, unsigned int state)
 			if (s->sv_tgcounters)
 				_HA_ATOMIC_INC(&s->sv_tgcounters->failed_resp);
 			if (!(req->analysers) && !(res->analysers)) {
-				COUNT_IF(1, "Report a client abort (no analysers)");
+				COUNT("Report a client abort (no analysers)");
 				if (s->be_tgcounters)
 					_HA_ATOMIC_INC(&s->be_tgcounters->srv_aborts);
 				if (sess->fe_tgcounters)
@@ -2033,7 +2118,7 @@ struct task *process_stream(struct task *t, void *context, unsigned int state)
 	rp_prod_last = scb->state;
 
 	/* Check for connection closure */
-	DBG_TRACE_POINT(STRM_EV_STRM_PROC, s);
+	TRACE_POINT(STRM_EV_STRM_PROC, s);
 
 	/* nothing special to be done on client side */
 	if (unlikely(scf->state == SC_ST_DIS)) {
@@ -2044,7 +2129,8 @@ struct task *process_stream(struct task *t, void *context, unsigned int state)
 		 */
 		if (unlikely((global.mode & MODE_DEBUG) &&
 			     (!(global.mode & MODE_QUIET) ||
-			      (global.mode & MODE_VERBOSE)))) {
+			      (global.mode & MODE_VERBOSE)) &&
+			     !(sess->fe->cap & PR_CAP_INT))) {
 			chunk_printf(&trash, "%08x:%s.clicls[%04x:%04x]\n",
 				     s->uniq_id, s->be->id,
 				     (unsigned short)conn_fd(sc_conn(scf)),
@@ -2081,7 +2167,8 @@ struct task *process_stream(struct task *t, void *context, unsigned int state)
 		 */
 		if (unlikely((global.mode & MODE_DEBUG) &&
 			     (!(global.mode & MODE_QUIET) ||
-			      (global.mode & MODE_VERBOSE)))) {
+			      (global.mode & MODE_VERBOSE)) &&
+			     !(sess->fe->cap & PR_CAP_INT))) {
 			if (s->prev_conn_state == SC_ST_EST) {
 				chunk_printf(&trash, "%08x:%s.srvcls[%04x:%04x]\n",
 					     s->uniq_id, s->be->id,
@@ -2300,6 +2387,7 @@ struct task *process_stream(struct task *t, void *context, unsigned int state)
 			/* Report it if the client got an error or a read timeout expired */
 			req->analysers &= AN_REQ_FLT_END;
 			channel_auto_close(req);
+			req->analyse_exp = TICK_ETERNITY;
 			if (scf->flags & SC_FL_ERROR) {
 				if (s->be_tgcounters)
 					_HA_ATOMIC_INC(&s->be_tgcounters->cli_aborts);
@@ -2310,7 +2398,7 @@ struct task *process_stream(struct task *t, void *context, unsigned int state)
 				if (s->sv_tgcounters)
 					_HA_ATOMIC_INC(&s->sv_tgcounters->cli_aborts);
 				s->flags |= SF_ERR_CLICL;
-				COUNT_IF(1, "Report unhandled client error");
+				COUNT("Report unhandled client error");
 			}
 			else if (req->flags & CF_READ_TIMEOUT) {
 				if (s->be_tgcounters)
@@ -2322,7 +2410,7 @@ struct task *process_stream(struct task *t, void *context, unsigned int state)
 				if (s->sv_tgcounters)
 					_HA_ATOMIC_INC(&s->sv_tgcounters->cli_aborts);
 				s->flags |= SF_ERR_CLITO;
-				COUNT_IF(1, "Report unhandled client timeout (RD)");
+				COUNT("Report unhandled client timeout (RD)");
 			}
 			else {
 				if (s->be_tgcounters)
@@ -2334,7 +2422,7 @@ struct task *process_stream(struct task *t, void *context, unsigned int state)
 				if (s->sv_tgcounters)
 					_HA_ATOMIC_INC(&s->sv_tgcounters->srv_aborts);
 				s->flags |= SF_ERR_SRVTO;
-				COUNT_IF(1, "Report unhandled server timeout (WR)");
+				COUNT("Report unhandled server timeout (WR)");
 			}
 			sess_set_term_flags(s);
 
@@ -2354,6 +2442,7 @@ struct task *process_stream(struct task *t, void *context, unsigned int state)
 		else if ((scb->flags & SC_FL_ERROR) || res->flags & (CF_READ_TIMEOUT|CF_WRITE_TIMEOUT)) {
 			/* Report it if the server got an error or a read timeout expired */
 			res->analysers &= AN_RES_FLT_END;
+			res->analyse_exp = TICK_ETERNITY;
 			channel_auto_close(res);
 			if (scb->flags & SC_FL_ERROR) {
 				if (s->be_tgcounters)
@@ -2365,7 +2454,7 @@ struct task *process_stream(struct task *t, void *context, unsigned int state)
 				if (s->sv_tgcounters)
 					_HA_ATOMIC_INC(&s->sv_tgcounters->srv_aborts);
 				s->flags |= SF_ERR_SRVCL;
-				COUNT_IF(1, "Report unhandled server error");
+				COUNT("Report unhandled server error");
 			}
 			else if (res->flags & CF_READ_TIMEOUT) {
 				if (s->be_tgcounters)
@@ -2377,7 +2466,7 @@ struct task *process_stream(struct task *t, void *context, unsigned int state)
 				if (s->sv_tgcounters)
 					_HA_ATOMIC_INC(&s->sv_tgcounters->srv_aborts);
 				s->flags |= SF_ERR_SRVTO;
-				COUNT_IF(1, "Report unhandled server timeout (RD)");
+				COUNT("Report unhandled server timeout (RD)");
 			}
 			else {
 				if (s->be_tgcounters)
@@ -2389,7 +2478,7 @@ struct task *process_stream(struct task *t, void *context, unsigned int state)
 				if (s->sv_tgcounters)
 					_HA_ATOMIC_INC(&s->sv_tgcounters->cli_aborts);
 				s->flags |= SF_ERR_CLITO;
-				COUNT_IF(1, "Report unhandled client timeout (WR)");
+				COUNT("Report unhandled client timeout (WR)");
 			}
 			sess_set_term_flags(s);
 		}
@@ -2536,7 +2625,7 @@ struct task *process_stream(struct task *t, void *context, unsigned int state)
 				b_free(&req->buf);
 				offer_buffers(s, 1);
 				req->buf = sbuf;
-				DBG_TRACE_DEVEL("request moved to a small buffer", STRM_EV_STRM_PROC, s);
+				TRACE_DEVEL("request moved to a small buffer", STRM_EV_STRM_PROC, s);
 			}
 
 		} while (scb->state == SC_ST_ASS);
@@ -2750,17 +2839,18 @@ struct task *process_stream(struct task *t, void *context, unsigned int state)
 		s->pending_events &= ~STRM_EVT_TIMER;
 		stream_release_buffers(s);
 
-		DBG_TRACE_DEVEL("queuing", STRM_EV_STRM_PROC, s);
+		TRACE_DEVEL("queuing", STRM_EV_STRM_PROC, s);
 		return t; /* nothing more to do */
 	}
 
-	DBG_TRACE_DEVEL("releasing", STRM_EV_STRM_PROC, s);
+	TRACE_DEVEL("releasing", STRM_EV_STRM_PROC, s);
 
 	if (s->flags & SF_BE_ASSIGNED)
 		_HA_ATOMIC_DEC(&s->be->beconn);
 
 	if (unlikely((global.mode & MODE_DEBUG) &&
-		     (!(global.mode & MODE_QUIET) || (global.mode & MODE_VERBOSE)))) {
+		     (!(global.mode & MODE_QUIET) || (global.mode & MODE_VERBOSE)) &&
+	             !(sess->fe->cap & PR_CAP_INT))) {
 		chunk_printf(&trash, "%08x:%s.closed[%04x:%04x]\n",
 			     s->uniq_id, s->be->id,
 			     (unsigned short)conn_fd(sc_conn(scf)),
@@ -3432,17 +3522,37 @@ void list_services(FILE *out)
 #define CLI_SHOWSESS_F_BACKEND  0x00000008   /* show only streams attached to this backend */
 #define CLI_SHOWSESS_F_FRONTEND 0x00000010   /* show only streams attached to this frontend */
 
+struct show_sess_req;
+
 struct show_sess_ctx {
 	struct bref bref;	/* back-reference from the session being dumped */
 	void *target;		/* session we want to dump, or NULL for all */
 	void *filter;           /* element to filter on (e.g. server if CLI_SHOWSESS_F_SERVER) */
+	struct show_sess_req *req; /* in-flight prefetch, or NULL */
 	unsigned int thr;       /* the thread number being explored (0..MAX_THREADS-1) */
 	unsigned int uid;	/* if non-null, the uniq_id of the session being dumped */
 	unsigned int min_age;   /* minimum age of streams to dump */
 	unsigned int flags;     /* CLI_SHOWSESS_* */
+	struct stream *pf_done; /* stream last prefetched, dumped as-is */
 	int section;		/* section of the session being dumped */
 	int pos;		/* last position of the current session's buffer */
 };
+
+/* max src/dst resolutions per prefetch round, bounds its run time */
+#ifndef SHOW_SESS_PREFETCH_BATCH
+#define SHOW_SESS_PREFETCH_BATCH 100
+#endif
+
+/* prefetch of a foreign group's stream addresses, run on the owning thread;
+ * outlives the applet, hence separately allocated.
+ */
+struct show_sess_req {
+	struct twork twk;      /* posted to the owning thread */
+	struct bref bref;      /* pins the prefetch's start stream */
+	struct appctx *appctx; /* applet to wake, NULL once it gave up */
+};
+
+DECLARE_STATIC_POOL(pool_head_show_sess_req, "show_sess_req", sizeof(struct show_sess_req));
 
 /* This function appends a complete dump of a stream state onto the buffer,
  * possibly anonymizing using the specified anon_key. The caller is responsible
@@ -3458,9 +3568,21 @@ static void __strm_dump_to_buffer(struct buffer *buf, const struct show_sess_ctx
 	struct tm tm;
 	extern const char *monthname[12];
 	char pn[INET6_ADDRSTRLEN];
-	struct connection *conn;
+	struct sedesc *sdf, *sdb;
+	struct connection *connf, *connb;
 	struct appctx *tmpctx;
 	uint64_t request_ts;
+	uint strm_tgid = ha_thread_info[strm->task->tid].tgid;
+	const struct fdtab *strm_fdtab = ha_tgroup_ctx[strm_tgid - 1].fdtab;
+
+	/* note: seb, connf and connb may be NULL */
+
+	scf = strm->scf;
+	scb = strm->scb;
+	sdf = scf->sedesc;
+	sdb = scb->sedesc;
+	connf = objt_conn(strm_orig(strm));
+	connb = sdb ? sc_conn(strm->scb) : NULL;
 
 	pfx = pfx ? pfx : "";
 
@@ -3484,17 +3606,15 @@ static void __strm_dump_to_buffer(struct buffer *buf, const struct show_sess_ctx
 	chunk_appendf(buf, " id=%u proto=%s",
 		     strm->uniq_id, strm_li(strm) ? strm_li(strm)->rx.proto->name : "?");
 
-	conn = objt_conn(strm_orig(strm));
-
 	/* be careful not to allocate RAM from a signal handler! */
-	if (conn && !conn->src && !(th_ctx->flags & TH_FL_IN_ANY_HANDLER))
-		conn_get_src(conn);
+	if (connf && !connf->src && !(th_ctx->flags & TH_FL_IN_ANY_HANDLER))
+		conn_get_src(connf);
 
-	switch (conn && conn->src ? addr_to_str(conn->src, pn, sizeof(pn)) : AF_UNSPEC) {
+	switch (connf && connf->src ? addr_to_str(connf->src, pn, sizeof(pn)) : AF_UNSPEC) {
 	case AF_INET:
 	case AF_INET6:
 		chunk_appendf(buf, " source=%s:%d\n",
-		              HA_ANON_STR(anon_key, pn), get_host_port(conn->src));
+		              HA_ANON_STR(anon_key, pn), get_host_port(connf->src));
 		break;
 	case AF_UNIX:
 	case AF_CUST_ABNS:
@@ -3527,14 +3647,14 @@ static void __strm_dump_to_buffer(struct buffer *buf, const struct show_sess_ctx
 		     strm_li(strm) ? strm_li(strm)->luid : 0);
 
 	/* be careful not to allocate RAM from a signal handler! */
-	if (conn && !conn->dst && !(th_ctx->flags & TH_FL_IN_ANY_HANDLER))
-		conn_get_dst(conn);
+	if (connf && !connf->dst && !(th_ctx->flags & TH_FL_IN_ANY_HANDLER))
+		conn_get_dst(connf);
 
-	switch (conn && conn->dst ? addr_to_str(conn->dst, pn, sizeof(pn)) : AF_UNSPEC) {
+	switch (connf && connf->dst ? addr_to_str(connf->dst, pn, sizeof(pn)) : AF_UNSPEC) {
 	case AF_INET:
 	case AF_INET6:
 		chunk_appendf(buf, " addr=%s:%d\n",
-			     HA_ANON_STR(anon_key, pn), get_host_port(conn->dst));
+			     HA_ANON_STR(anon_key, pn), get_host_port(connf->dst));
 		break;
 	case AF_UNIX:
 	case AF_CUST_ABNS:
@@ -3555,17 +3675,15 @@ static void __strm_dump_to_buffer(struct buffer *buf, const struct show_sess_ctx
 	else
 		chunk_appendf(buf, "%s  backend=<NONE> (id=-1 mode=-)", pfx);
 
-	conn = sc_conn(strm->scb);
-
 	/* be careful not to allocate RAM from a signal handler! */
-	if (conn && !conn->src && !(th_ctx->flags & TH_FL_IN_ANY_HANDLER))
-		conn_get_src(conn);
+	if (connb && !connb->src && !(th_ctx->flags & TH_FL_IN_ANY_HANDLER))
+		conn_get_src(connb);
 
-	switch (conn && conn->src ? addr_to_str(conn->src, pn, sizeof(pn)) : AF_UNSPEC) {
+	switch (connb && connb->src ? addr_to_str(connb->src, pn, sizeof(pn)) : AF_UNSPEC) {
 	case AF_INET:
 	case AF_INET6:
 		chunk_appendf(buf, " addr=%s:%d\n",
-			     HA_ANON_STR(anon_key, pn), get_host_port(conn->src));
+			     HA_ANON_STR(anon_key, pn), get_host_port(connb->src));
 		break;
 	case AF_UNIX:
 	case AF_CUST_ABNS:
@@ -3587,14 +3705,14 @@ static void __strm_dump_to_buffer(struct buffer *buf, const struct show_sess_ctx
 		chunk_appendf(buf, "%s  server=<NONE> (id=-1)", pfx);
 
 	/* be careful not to allocate RAM from a signal handler! */
-	if (conn && !conn->dst && !(th_ctx->flags & TH_FL_IN_ANY_HANDLER))
-		conn_get_dst(conn);
+	if (connb && !connb->dst && !(th_ctx->flags & TH_FL_IN_ANY_HANDLER))
+		conn_get_dst(connb);
 
-	switch (conn && conn->dst ? addr_to_str(conn->dst, pn, sizeof(pn)) : AF_UNSPEC) {
+	switch (connb && connb->dst ? addr_to_str(connb->dst, pn, sizeof(pn)) : AF_UNSPEC) {
 	case AF_INET:
 	case AF_INET6:
 		chunk_appendf(buf, " addr=%s:%d\n",
-			     HA_ANON_STR(anon_key, pn), get_host_port(conn->dst));
+			     HA_ANON_STR(anon_key, pn), get_host_port(connb->dst));
 		break;
 	case AF_UNIX:
 	case AF_CUST_ABNS:
@@ -3642,56 +3760,62 @@ static void __strm_dump_to_buffer(struct buffer *buf, const struct show_sess_ctx
 		chunk_memcat(buf, "\n", 1);
 	}
 
-	scf = strm->scf;
 	chunk_appendf(buf, "%s  scf=%p flags=0x%08x ioto=%s state=%s endp=%s,%p,0x%08x sub=%d in=%llu out=%llu", pfx,
 		      scf, scf->flags, human_time(scf->ioto, TICKS_TO_MS(1000)), sc_state_str(scf->state),
-		      (sc_ep_test(scf, SE_FL_T_MUX) ? "CONN" : (sc_ep_test(scf, SE_FL_T_APPLET) ? "APPCTX" : "NONE")),
-		      scf->sedesc->se, sc_ep_get(scf), scf->wait_event.events, scf->bytes_in, scf->bytes_out);
-	chunk_appendf(buf, " rex=%s",
-		      sc_ep_rcv_ex(scf) ? human_time(TICKS_TO_MS(sc_ep_rcv_ex(scf) - now_ms), TICKS_TO_MS(1000)) : "<NEVER>");
-	chunk_appendf(buf, " wex=%s",
-		      sc_ep_snd_ex(scf) ? human_time(TICKS_TO_MS(sc_ep_snd_ex(scf) - now_ms), TICKS_TO_MS(1000)) : "<NEVER>");
-	chunk_appendf(buf, " rto=%s",
-		      tick_isset(scf->sedesc->lra) ? human_time(TICKS_TO_MS(tick_add(scf->sedesc->lra, scf->ioto) - now_ms), TICKS_TO_MS(1000)) : "<NEVER>");
-	chunk_appendf(buf, " wto=%s\n",
-		      tick_isset(scf->sedesc->fsb) ? human_time(TICKS_TO_MS(tick_add(scf->sedesc->fsb, scf->ioto) - now_ms), TICKS_TO_MS(1000)) : "<NEVER>");
+		      (sdf && se_fl_test(sdf, SE_FL_T_MUX) ? "CONN" : (sdf && se_fl_test(sdf, SE_FL_T_APPLET) ? "APPCTX" : "NONE")),
+		      sdf ? sdf->se : NULL, sdf ? se_fl_get(sdf) : 0, scf->wait_event.events, scf->bytes_in, scf->bytes_out);
 
-	chunk_appendf(&trash, "%s    iobuf.flags=0x%08x .pipe=%d .buf=%u@%p+%u/%u\n", pfx,
-		      scf->sedesc->iobuf.flags,
-		      scf->sedesc->iobuf.pipe ? scf->sedesc->iobuf.pipe->data : 0,
-		      scf->sedesc->iobuf.buf ? (unsigned int)b_data(scf->sedesc->iobuf.buf): 0,
-		      scf->sedesc->iobuf.buf ? b_orig(scf->sedesc->iobuf.buf): NULL,
-		      scf->sedesc->iobuf.buf ? (unsigned int)b_head_ofs(scf->sedesc->iobuf.buf): 0,
-		      scf->sedesc->iobuf.buf ? (unsigned int)b_size(scf->sedesc->iobuf.buf): 0);
+	if (sdf) {
+		chunk_appendf(buf, " rex=%s",
+		              sdf && sc_ep_rcv_ex(scf) ? human_time(TICKS_TO_MS(sc_ep_rcv_ex(scf) - now_ms), TICKS_TO_MS(1000)) : "<NEVER>");
+		chunk_appendf(buf, " wex=%s",
+		              sdf && sc_ep_snd_ex(scf) ? human_time(TICKS_TO_MS(sc_ep_snd_ex(scf) - now_ms), TICKS_TO_MS(1000)) : "<NEVER>");
+		chunk_appendf(buf, " rto=%s",
+		              sdf && tick_isset(sdf->lra) ? human_time(TICKS_TO_MS(tick_add(sdf->lra, scf->ioto) - now_ms), TICKS_TO_MS(1000)) : "<NEVER>");
+		chunk_appendf(buf, " wto=%s",
+		              sdf && tick_isset(sdf->fsb) ? human_time(TICKS_TO_MS(tick_add(sdf->fsb, scf->ioto) - now_ms), TICKS_TO_MS(1000)) : "<NEVER>");
+	}
 
-	if ((conn = sc_conn(scf)) != NULL) {
-		if (conn->mux && conn->mux->show_sd) {
+	chunk_appendf(buf, "\n");
+
+	if (sdf)
+		chunk_appendf(&trash, "%s    iobuf.flags=0x%08x .pipe=%d .buf=%u@%p+%u/%u\n", pfx,
+		              sdf->iobuf.flags,
+		              sdf->iobuf.pipe ? sdf->iobuf.pipe->data : 0,
+		              sdf->iobuf.buf ? (unsigned int)b_data(sdf->iobuf.buf): 0,
+		              sdf->iobuf.buf ? b_orig(sdf->iobuf.buf): NULL,
+		              sdf->iobuf.buf ? (unsigned int)b_head_ofs(sdf->iobuf.buf): 0,
+		              sdf->iobuf.buf ? (unsigned int)b_size(sdf->iobuf.buf): 0);
+
+	if (connf) {
+		if (connf->mux && connf->mux->show_sd) {
 			char muxpfx[100] = "";
 
 			snprintf(muxpfx, sizeof(muxpfx), "%s      ", pfx);
 			chunk_appendf(buf, "%s     ", pfx);
-			conn->mux->show_sd(buf, scf->sedesc, muxpfx);
+			connf->mux->show_sd(buf, sdf, muxpfx);
 			chunk_appendf(buf, "\n");
 		}
 
 		chunk_appendf(buf,
 		              "%s      co0=%p ctrl=%s xprt=%s mux=%s target=%s:%p\n", pfx,
-			      conn,
-			      conn_get_ctrl_name(conn),
-			      conn_get_xprt_name(conn),
-			      conn_get_mux_name(conn),
-		              obj_type_name(conn->target),
-		              obj_base_ptr(conn->target));
+			      connf,
+			      conn_get_ctrl_name(connf),
+			      conn_get_xprt_name(connf),
+			      conn_get_mux_name(connf),
+		              obj_type_name(connf->target),
+		              obj_base_ptr(connf->target));
 
 		chunk_appendf(buf,
-		              "%s      flags=0x%08x fd=%d fd.state=%02x updt=%d fd.tmask=0x%lx\n", pfx,
-		              conn->flags,
-		              conn_fd(conn),
-		              conn_fd(conn) >= 0 ? fdtab[conn->handle.fd].state : 0,
-		              conn_fd(conn) >= 0 ? !!(fdtab[conn->handle.fd].update_mask & ti->ltid_bit) : 0,
-			      conn_fd(conn) >= 0 ? fdtab[conn->handle.fd].thread_mask: 0);
+		              "%s      flags=0x%08x fd=%u/%d fd.state=%02x updt=%d fd.tmask=0x%lx\n", pfx,
+		              connf->flags,
+		              strm_tgid,
+		              conn_fd(connf),
+		              conn_fd(connf) >= 0 ? strm_fdtab[connf->handle.fd].state : 0,
+		              conn_fd(connf) >= 0 ? !!(strm_fdtab[connf->handle.fd].update_mask & ti->ltid_bit) : 0,
+			      conn_fd(connf) >= 0 ? strm_fdtab[connf->handle.fd].thread_mask: 0);
 	}
-	else if ((tmpctx = sc_appctx(scf)) != NULL) {
+	else if (sdf && (tmpctx = sc_appctx(scf)) != NULL) {
 		chunk_appendf(buf,
 		              "%s      app0=%p st0=%d st1=%d applet=%s tid=%d nice=%d calls=%u rate=%u\n", pfx,
 			      tmpctx,
@@ -3703,56 +3827,63 @@ static void __strm_dump_to_buffer(struct buffer *buf, const struct show_sess_ctx
 			      read_freq_ctr_period_estimate(&tmpctx->call_rate, MS_TO_TICKS(1000)));
 	}
 
-	scb = strm->scb;
 	chunk_appendf(buf, "%s  scb=%p flags=0x%08x ioto=%s state=%s endp=%s,%p,0x%08x sub=%d in=%llu out=%llu", pfx,
 		      scb, scb->flags, human_time(scb->ioto, TICKS_TO_MS(1000)), sc_state_str(scb->state),
-		      (sc_ep_test(scb, SE_FL_T_MUX) ? "CONN" : (sc_ep_test(scb, SE_FL_T_APPLET) ? "APPCTX" : "NONE")),
-		      scb->sedesc->se, sc_ep_get(scb), scb->wait_event.events, scb->bytes_in, scb->bytes_out);
-	chunk_appendf(buf, " rex=%s",
-		      sc_ep_rcv_ex(scb) ? human_time(TICKS_TO_MS(sc_ep_rcv_ex(scb) - now_ms), TICKS_TO_MS(1000)) : "<NEVER>");
-	chunk_appendf(buf, " wex=%s",
-		      sc_ep_snd_ex(scb) ? human_time(TICKS_TO_MS(sc_ep_snd_ex(scb) - now_ms), TICKS_TO_MS(1000)) : "<NEVER>");
-	chunk_appendf(buf, " rto=%s",
-		      tick_isset(scb->sedesc->lra) ? human_time(TICKS_TO_MS(tick_add(scb->sedesc->lra, scb->ioto) - now_ms), TICKS_TO_MS(1000)) : "<NEVER>");
-	chunk_appendf(buf, " wto=%s\n",
-		      tick_isset(scb->sedesc->fsb) ? human_time(TICKS_TO_MS(tick_add(scb->sedesc->fsb, scb->ioto) - now_ms), TICKS_TO_MS(1000)) : "<NEVER>");
+		      (sdb && se_fl_test(sdb, SE_FL_T_MUX) ? "CONN" : (sdb && se_fl_test(sdb, SE_FL_T_APPLET) ? "APPCTX" : "NONE")),
+		      sdb ? sdb->se : NULL, sdb ? se_fl_get(sdb) : 0, scb->wait_event.events, scb->bytes_in, scb->bytes_out);
 
-	chunk_appendf(&trash, "%s    iobuf.flags=0x%08x .pipe=%d .buf=%u@%p+%u/%u\n", pfx,
-		      scb->sedesc->iobuf.flags,
-		      scb->sedesc->iobuf.pipe ? scb->sedesc->iobuf.pipe->data : 0,
-		      scb->sedesc->iobuf.buf ? (unsigned int)b_data(scb->sedesc->iobuf.buf): 0,
-		      scb->sedesc->iobuf.buf ? b_orig(scb->sedesc->iobuf.buf): NULL,
-		      scb->sedesc->iobuf.buf ? (unsigned int)b_head_ofs(scb->sedesc->iobuf.buf): 0,
-		      scb->sedesc->iobuf.buf ? (unsigned int)b_size(scb->sedesc->iobuf.buf): 0);
+	if (sdb) {
+		chunk_appendf(buf, " rex=%s",
+		              sc_ep_rcv_ex(scb) ? human_time(TICKS_TO_MS(sc_ep_rcv_ex(scb) - now_ms), TICKS_TO_MS(1000)) : "<NEVER>");
+		chunk_appendf(buf, " wex=%s",
+		              sc_ep_snd_ex(scb) ? human_time(TICKS_TO_MS(sc_ep_snd_ex(scb) - now_ms), TICKS_TO_MS(1000)) : "<NEVER>");
+		chunk_appendf(buf, " rto=%s",
+		              tick_isset(sdb->lra) ? human_time(TICKS_TO_MS(tick_add(sdb->lra, scb->ioto) - now_ms), TICKS_TO_MS(1000)) : "<NEVER>");
+		chunk_appendf(buf, " wto=%s",
+		              tick_isset(sdb->fsb) ? human_time(TICKS_TO_MS(tick_add(sdb->fsb, scb->ioto) - now_ms), TICKS_TO_MS(1000)) : "<NEVER>");
+	}
 
-	if ((conn = sc_conn(scb)) != NULL) {
-		if (conn->mux && conn->mux->show_sd) {
+	chunk_appendf(buf, "\n");
+
+	if (sdb) {
+		chunk_appendf(&trash, "%s    iobuf.flags=0x%08x .pipe=%d .buf=%u@%p+%u/%u\n", pfx,
+		              sdb->iobuf.flags,
+		              sdb->iobuf.pipe ? sdb->iobuf.pipe->data : 0,
+		              sdb->iobuf.buf ? (unsigned int)b_data(sdb->iobuf.buf): 0,
+		              sdb->iobuf.buf ? b_orig(sdb->iobuf.buf): NULL,
+		              sdb->iobuf.buf ? (unsigned int)b_head_ofs(sdb->iobuf.buf): 0,
+		              sdb->iobuf.buf ? (unsigned int)b_size(sdb->iobuf.buf): 0);
+	}
+
+	if (connb) {
+		if (connb->mux && connb->mux->show_sd) {
 			char muxpfx[100] = "";
 
 			snprintf(muxpfx, sizeof(muxpfx), "%s      ", pfx);
 			chunk_appendf(buf, "%s     ", pfx);
-			conn->mux->show_sd(buf, scb->sedesc, muxpfx);
+			connb->mux->show_sd(buf, sdb, muxpfx);
 			chunk_appendf(buf, "\n");
 		}
 
 		chunk_appendf(buf,
 		              "%s      co1=%p ctrl=%s xprt=%s mux=%s target=%s:%p\n", pfx,
-			      conn,
-			      conn_get_ctrl_name(conn),
-			      conn_get_xprt_name(conn),
-			      conn_get_mux_name(conn),
-		              obj_type_name(conn->target),
-		              obj_base_ptr(conn->target));
+			      connb,
+			      conn_get_ctrl_name(connb),
+			      conn_get_xprt_name(connb),
+			      conn_get_mux_name(connb),
+		              obj_type_name(connb->target),
+		              obj_base_ptr(connb->target));
 
 		chunk_appendf(buf,
-		              "%s      flags=0x%08x fd=%d fd.state=%02x updt=%d fd.tmask=0x%lx\n", pfx,
-		              conn->flags,
-		              conn_fd(conn),
-		              conn_fd(conn) >= 0 ? fdtab[conn->handle.fd].state : 0,
-		              conn_fd(conn) >= 0 ? !!(fdtab[conn->handle.fd].update_mask & ti->ltid_bit) : 0,
-			      conn_fd(conn) >= 0 ? fdtab[conn->handle.fd].thread_mask: 0);
+		              "%s      flags=0x%08x fd=%u/%d fd.state=%02x updt=%d fd.tmask=0x%lx\n", pfx,
+		              connb->flags,
+		              strm_tgid,
+		              conn_fd(connb),
+		              conn_fd(connb) >= 0 ? strm_fdtab[connb->handle.fd].state : 0,
+		              conn_fd(connb) >= 0 ? !!(strm_fdtab[connb->handle.fd].update_mask & ti->ltid_bit) : 0,
+			      conn_fd(connb) >= 0 ? strm_fdtab[connb->handle.fd].thread_mask: 0);
 	}
-	else if ((tmpctx = sc_appctx(scb)) != NULL) {
+	else if (sdb && (tmpctx = sc_appctx(scb)) != NULL) {
 		chunk_appendf(buf,
 		              "%s      app1=%p st0=%d st1=%d applet=%s tid=%d nice=%d calls=%u rate=%u\n", pfx,
 			      tmpctx,
@@ -4041,6 +4172,113 @@ static int cli_parse_show_sess(char **args, char *payload, struct appctx *appctx
 	return 0;
 }
 
+/* Owning-thread side: resolve src/dst for a batch of this thread's streams,
+ * caching them in the connections. The list is this thread's own, hence stable.
+ */
+static union twork_arg show_sess_prefetch(union twork_arg arg)
+{
+	struct show_sess_req *req = arg.ptr;
+	struct list *head = &ha_thread_ctx[tid].streams;
+	struct list *elem = req->bref.ref;
+	int syscalls = 0;
+
+	while (elem != head && syscalls < SHOW_SESS_PREFETCH_BATCH) {
+		struct stream *s = LIST_ELEM(elem, struct stream *, list);
+		struct connection *cf = objt_conn(strm_orig(s));
+		struct connection *cb = s->scb ? sc_conn(s->scb) : NULL;
+
+		if (cf) {
+			if (!cf->src && conn_get_src(cf))
+				syscalls++;
+			if (!cf->dst && conn_get_dst(cf))
+				syscalls++;
+		}
+		if (cb) {
+			if (!cb->src && conn_get_src(cb))
+				syscalls++;
+			if (!cb->dst && conn_get_dst(cb))
+				syscalls++;
+		}
+		elem = elem->n;
+	}
+
+	LIST_DEL_INIT(&req->bref.users);
+	return twk_u64(0);
+}
+
+/* Completion on the posting (CLI) thread: wake the applet, or reclaim the
+ * request if it already gave up. Cannot race the applet's release (same thread).
+ */
+static void show_sess_prefetched(union twork_arg arg, union twork_arg ret)
+{
+	struct show_sess_req *req = arg.ptr;
+	struct appctx *appctx = req->appctx;
+
+	if (appctx) {
+		struct show_sess_ctx *ctx = appctx->svcctx;
+
+		ctx->req = NULL;
+		appctx_wakeup(appctx);
+	}
+	pool_free(pool_head_show_sess_req, req);
+}
+
+/* If <curr_strm> is in another group and misses an address, ask its owning
+ * thread to resolve a batch, then yield. A stream already prefetched for
+ * (ctx->pf_done) is dumped as-is, so a failed resolution can't stall the walk.
+ * Returns 1 if a yield is needed, and 0 otherwise.
+ */
+static int sess_dump_prefetch(struct appctx *appctx, struct show_sess_ctx *ctx,
+                              struct stream *curr_strm)
+{
+	struct connection *cf, *cb;
+	struct show_sess_req *req;
+
+	if (!fd_tables_are_split() ||
+	    ha_thread_info[curr_strm->task->tid].tgid == tgid)
+		return 0;
+
+	/* already prefetched: dump as-is, never loop back here */
+	if (curr_strm == ctx->pf_done) {
+		ctx->pf_done = NULL;
+		return 0;
+	}
+
+	cf = objt_conn(strm_orig(curr_strm));
+	cb = curr_strm->scb ? sc_conn(curr_strm->scb) : NULL;
+	if ((!cf || (cf->src && cf->dst)) && (!cb || (cb->src && cb->dst)))
+		return 0; /* nothing a prefetch could add */
+
+	req = pool_alloc(pool_head_show_sess_req);
+	if (!req)
+		return 0; /* OOM: dump uncached */
+
+	twork_init(&req->twk);
+	LIST_INIT(&req->bref.users);
+	req->appctx = appctx;
+	ctx->req = req;
+
+	/* pin our resume point and the prefetch's start; a freed stream moves
+	 * these back-refs forward rather than leaving them dangling.
+	 */
+	LIST_APPEND(&curr_strm->back_refs, &ctx->bref.users);
+	LIST_APPEND(&curr_strm->back_refs, &req->bref.users);
+	req->bref.ref = &curr_strm->list;
+
+	if (!twork_call_on(&req->twk, curr_strm->task->tid, show_sess_prefetch,
+	                   twk_ptr(req), show_sess_prefetched)) {
+		/* owning thread gone (stopping): dump uncached */
+		LIST_DEL_INIT(&ctx->bref.users);
+		LIST_DEL_INIT(&req->bref.users);
+		ctx->req = NULL;
+		pool_free(pool_head_show_sess_req, req);
+		return 0;
+	}
+
+	ctx->pf_done = curr_strm;
+	return 1;
+}
+
 /* This function dumps all streams' states onto the stream connector's
  * read buffer. It returns 0 if the output buffer is full and it needs
  * to be called again, otherwise non-zero. It proceeds in an isolated
@@ -4050,6 +4288,9 @@ static int cli_io_handler_dump_sess(struct appctx *appctx)
 {
 	struct show_sess_ctx *ctx = appctx->svcctx;
 	struct connection *conn;
+
+	if (ctx->req)
+		return 0; /* a prefetch is in flight, wait for its completion */
 
 	thread_isolate();
 
@@ -4087,6 +4328,7 @@ static int cli_io_handler_dump_sess(struct appctx *appctx)
 
 		if (done) {
 			ctx->thr++;
+			ctx->pf_done = NULL;
 			if (ctx->thr >= global.nbthread)
 				break;
 			ctx->bref.ref = ha_thread_ctx[ctx->thr].streams.n;
@@ -4123,6 +4365,11 @@ static int cli_io_handler_dump_sess(struct appctx *appctx)
 			if (ctx->target != (void *)-1 && ctx->target != curr_strm)
 				goto next_sess;
 
+			if (sess_dump_prefetch(appctx, ctx, curr_strm)) {
+				thread_release();
+				return 0;
+			}
+
 			LIST_APPEND(&curr_strm->back_refs, &ctx->bref.users);
 			/* call the proper dump() function and return if we're missing space */
 			if (!stats_dump_full_strm_to_buffer(appctx, curr_strm))
@@ -4137,6 +4384,11 @@ static int cli_io_handler_dump_sess(struct appctx *appctx)
 			}
 			else
 				goto next_sess;
+		}
+
+		if (sess_dump_prefetch(appctx, ctx, curr_strm)) {
+			thread_release();
+			return 0;
 		}
 
 		chunk_appendf(&trash,
@@ -4203,8 +4455,9 @@ static int cli_io_handler_dump_sess(struct appctx *appctx)
 					TICKS_TO_MS(1000)) : "");
 
 		conn = sc_conn(curr_strm->scf);
-		chunk_appendf(&trash," scf=[%d,%1xh,fd=%d",
-			      curr_strm->scf->state, curr_strm->scf->flags, conn_fd(conn));
+		chunk_appendf(&trash," scf=[%d,%1xh,fd=%u/%d",
+			      curr_strm->scf->state, curr_strm->scf->flags,
+			      ha_thread_info[curr_strm->task->tid].tgid, conn_fd(conn));
 		chunk_appendf(&trash, ",rex=%s",
 			      sc_ep_rcv_ex(curr_strm->scf) ?
 			      human_time(TICKS_TO_MS(sc_ep_rcv_ex(curr_strm->scf) - now_ms),
@@ -4215,8 +4468,9 @@ static int cli_io_handler_dump_sess(struct appctx *appctx)
 					 TICKS_TO_MS(1000)) : "");
 
 		conn = sc_conn(curr_strm->scb);
-		chunk_appendf(&trash, " scb=[%d,%1xh,fd=%d",
-			      curr_strm->scb->state, curr_strm->scb->flags, conn_fd(conn));
+		chunk_appendf(&trash, " scb=[%d,%1xh,fd=%u/%d",
+			      curr_strm->scb->state, curr_strm->scb->flags,
+			      ha_thread_info[curr_strm->task->tid].tgid, conn_fd(conn));
 		chunk_appendf(&trash, ",rex=%s",
 			      sc_ep_rcv_ex(curr_strm->scb) ?
 			      human_time(TICKS_TO_MS(sc_ep_rcv_ex(curr_strm->scb) - now_ms),
@@ -4284,8 +4538,15 @@ static int cli_io_handler_dump_sess(struct appctx *appctx)
 static void cli_release_show_sess(struct appctx *appctx)
 {
 	struct show_sess_ctx *ctx = appctx->svcctx;
+	struct show_sess_req *req = ctx->req;
 
-	if (ctx->thr < global.nbthread) {
+	if (req) {
+		/* in-flight prefetch: detach its completion from this ctx */
+		ctx->req = NULL;
+		req->appctx = NULL;
+	}
+
+	if (ctx->thr < global.nbthread || req) {
 		/* a dump was aborted, either in error or timeout. We need to
 		 * safely detach from the target stream's list. It's mandatory
 		 * to lock because a stream on the target thread could be moving
@@ -4294,6 +4555,12 @@ static void cli_release_show_sess(struct appctx *appctx)
 		thread_isolate();
 		if (!LIST_ISEMPTY(&ctx->bref.users))
 			LIST_DELETE(&ctx->bref.users);
+		if (req && twork_cancel(&req->twk)) {
+			/* cancelled before it ran: unpin and free it ourselves */
+			if (!LIST_ISEMPTY(&req->bref.users))
+				LIST_DELETE(&req->bref.users);
+			pool_free(pool_head_show_sess_req, req);
+		}
 		thread_release();
 	}
 }
@@ -4408,6 +4675,17 @@ static struct action_kw_list stream_http_after_res_actions =  { ILH, {
 }};
 
 INITCALL1(STG_REGISTER, http_after_res_keywords_register, &stream_http_after_res_actions);
+
+static int smp_fetch_cur_max_retries(const struct arg *args, struct sample *smp, const char *km, void *private)
+{
+	smp->flags = SMP_F_VOL_TXN;
+	smp->data.type = SMP_T_SINT;
+	if (!smp->strm)
+		return 0;
+
+	smp->data.u.sint = smp->strm->max_retries;
+	return 1;
+}
 
 static int smp_fetch_cur_connect_timeout(const struct arg *args, struct sample *smp, const char *km, void *private)
 {
@@ -4676,6 +4954,7 @@ static int smp_fetch_redispatched(const struct arg *args, struct sample *smp, co
 static struct sample_fetch_kw_list smp_kws = {ILH, {
 	{ "cur_connect_timeout",smp_fetch_cur_connect_timeout,0, NULL, SMP_T_SINT, SMP_USE_BKEND, },
 	{ "cur_client_timeout", smp_fetch_cur_client_timeout, 0, NULL, SMP_T_SINT, SMP_USE_FTEND, },
+	{ "cur_max_retries",    smp_fetch_cur_max_retries,    0, NULL, SMP_T_SINT, SMP_USE_BKEND, },
 	{ "cur_server_timeout", smp_fetch_cur_server_timeout, 0, NULL, SMP_T_SINT, SMP_USE_BKEND, },
 	{ "cur_queue_timeout",  smp_fetch_cur_queue_timeout,  0, NULL, SMP_T_SINT, SMP_USE_BKEND, },
 	{ "cur_tarpit_timeout", smp_fetch_cur_tarpit_timeout, 0, NULL, SMP_T_SINT, SMP_USE_FTEND | SMP_USE_BKEND, },

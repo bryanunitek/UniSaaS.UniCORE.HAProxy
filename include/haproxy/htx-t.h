@@ -180,9 +180,7 @@ static forceinline char *hsl_show_flags(char *buf, size_t len, const char *delim
 #define HTX_FL_PROCESSING_ERROR  0x00000002 /* Set when a processing error occurred */
 #define HTX_FL_FRAGMENTED        0x00000004 /* Set when the HTX buffer is fragmented */
 #define HTX_FL_UNORDERED         0x00000008 /* Set when the HTX buffer are not ordered */
-#define HTX_FL_EOM               0x00000010 /* Set when end-of-message is reached from the HTTP point of view
-					     * (at worst, on the EOM block is missing)
-					     */
+
 /* This function is used to report flags in debugging tools. Please reflect
  * below any single-bit flag addition above in the same order via the
  * __APPEND_FLAG macro. The new end of the buffer is returned.
@@ -194,7 +192,7 @@ static forceinline char *htx_show_flags(char *buf, size_t len, const char *delim
 	_(0);
 	/* flags */
 	_(HTX_FL_PARSING_ERROR, _(HTX_FL_PROCESSING_ERROR,
-	_(HTX_FL_FRAGMENTED, _(HTX_FL_UNORDERED, _(HTX_FL_EOM)))));
+	_(HTX_FL_FRAGMENTED, _(HTX_FL_UNORDERED))));
 	/* epilogue */
 	_(~0U);
 	return buf;
@@ -211,15 +209,29 @@ enum htx_blk_type {
 	HTX_BLK_DATA   =  4, /* data block */
 	HTX_BLK_TLR    =  5, /* trailer name/value block */
 	HTX_BLK_EOT    =  6, /* end-of-trailers block */
-	/* 7 .. 14 unused */
+	HTX_BLK_RAW_DATA = 7, /* raw data block (tunneled data) */
+	HTX_BLK_NOOP   =  8, /* no-op block, carries nothing, may carry the EOM flag */
 	HTX_BLK_UNUSED = 15, /* unused/removed block */
 };
 
+#define HTX_BLK_FL_NONE 0x00 /* For init purpose */
+#define HTX_BLK_FL_EOM  0x01 /* flag marking the end of the message */
+
 /* One HTX block descriptor */
 struct htx_blk {
-	uint32_t addr; /* relative storage address of the block's payload */
+	uint32_t flags:4;
+	uint32_t addr:28; /* relative storage address of the block's payload */
 	uint32_t info; /* information about the block (type, length) */
 };
+
+/* Maximum length of the name and the value of a header or a trailer. For these
+ * blocks, the <info> field above encodes the name length on 8 bits and the
+ * value length on 20 bits. Above these limits, the lengths would silently
+ * overflow on the other fields, corrupting the block. So these limits must
+ * always be checked when a header or a trailer is added or updated.
+ */
+#define HTX_HDR_NAME_MAX_LEN   255
+#define HTX_HDR_VALUE_MAX_LEN  1048575
 
 /* Composite return value used by some HTX functions */
 struct htx_ret {
@@ -258,7 +270,7 @@ struct htx {
 	uint32_t data;   /* the data size, in bytes. To known to total size used by all allocated
 			  * blocks (blocks and their contents), you need to add size used by blocks,
 			  * i.e. [ used * sizeof(struct htx_blk *) ] */
-
+	uint32_t hdrs_data;
 	int32_t tail;   /* newest inserted block. -1 if the HTX message is empty */
 	int32_t head;   /* oldest inserted block. -1 if the HTX message is empty */
 	int32_t first;  /* position of the first block to (re)start the analyse. -1 if unset. */
@@ -268,8 +280,6 @@ struct htx {
 	uint32_t end_addr;  /* end address of the free space at the beginning */
 
 	uint32_t flags;  /* HTX_FL_* */
-
-	/* XXX 4 bytes unused */
 
 	/* Blocks representing the HTTP message itself */
 	char blocks[VAR_ARRAY] ALIGNED(8);

@@ -30,6 +30,7 @@
 #include <haproxy/applet-t.h>
 #include <haproxy/arg-t.h>
 #include <haproxy/counters.h>
+#include <haproxy/errors.h>
 #include <haproxy/freq_ctr.h>
 #include <haproxy/proxy-t.h>
 #include <haproxy/resolvers-t.h>
@@ -41,10 +42,10 @@
 #include <haproxy/tools.h>
 
 
-__decl_thread(extern HA_SPINLOCK_T idle_conn_srv_lock);
 extern struct idle_conns idle_conns[MAX_THREADS];
-extern struct task *idle_conn_task;
-extern struct mt_list servers_list;
+extern struct task *idle_conn_task[MAX_THREADS];
+extern struct eb_root idle_conn_srv[MAX_THREADS];
+extern struct list servers_to_init;
 extern struct dict server_key_dict;
 
 int srv_downtime(const struct server *s);
@@ -66,6 +67,7 @@ const char *srv_update_check_addr_port(struct server *s, const char *addr, const
 const char *srv_update_agent_addr_port(struct server *s, const char *addr, const char *port);
 struct server *server_find_by_id_unique(struct proxy *bk, int id, uint32_t rid);
 struct server *server_find_by_name(struct proxy *px, const char *name);
+struct server *server_find_by_name2(struct proxy *px, const char *name);
 struct server *server_find_by_addr(struct proxy *px, const char *addr);
 struct server *server_find(struct proxy *bk, const char *name);
 struct server *server_find_unique(struct proxy *bk, const char *name, uint32_t rid);
@@ -74,18 +76,30 @@ uint server_get_next_id(const struct proxy *px, uint from);
 void apply_server_state(void);
 void srv_compute_all_admin_states(struct proxy *px);
 int srv_set_addr_via_libc(struct server *srv, int *err_code);
+int srv_postinit(struct server *srv);
 int srv_init_addr(void);
+
+int parse_be_srv(char *arg, const char **bename, const char **svname,
+                 const char **msg);
+struct server *find_be_srv(const char *bename, const char *svname,
+                           const char **msg);
 struct server *cli_find_server(struct appctx *appctx, char *arg);
+
+int cli_clear_counters_server(struct appctx *appctx, char *arg, int force);
 struct server *new_server(struct proxy *proxy);
 void srv_take(struct server *srv);
-struct server *srv_drop(struct server *srv);
+void srv_drop(struct server *srv);
 void srv_free_params(struct server *srv);
 int srv_preinit(struct server *srv);
 int srv_set_ssl(struct server *s, int use_ssl);
 const char *srv_adm_st_chg_cause(enum srv_adm_st_chg_cause cause);
 const char *srv_op_st_chg_cause(enum srv_op_st_chg_cause cause);
 void srv_event_hdl_publish_check(struct server *srv, struct check *check);
-int srv_check_for_deletion(const char *bename, const char *svname, struct proxy **pb, struct server **ps, const char **pm);
+
+int srv_in_use(const struct server *srv);
+int srv_check_for_deletion(const char *bename, const char *svname, enum pr_del_mode del_mode,
+                           struct proxy **pb, struct server **ps, const char **pm);
+void srv_unregister(struct server *srv);
 
 /* functions related to server name resolution */
 int srv_prepare_for_resolution(struct server *srv, const char *hostname);
@@ -108,6 +122,9 @@ struct task *srv_cleanup_toremove_conns(struct task *task, void *context, unsign
 
 int srv_apply_track(struct server *srv, struct proxy *curproxy);
 
+int _srv_parse_kw(struct server *srv, char **args, int *cur_arg,
+                         struct proxy *curproxy,
+                         int parse_flags);
 /*
  * Registers the server keyword list <kwl> as a list of valid keywords for next
  * parsing sessions.
@@ -251,6 +268,18 @@ static inline int server_is_draining(const struct server *s)
 	return !s->uweight || (s->cur_admin & SRV_ADMF_DRAIN);
 }
 
+/* Cancel the deletion of <s> server. */
+static inline void srv_cancel_purge(struct server *s)
+{
+	/* Only server flag is reset, Cannot remove it from proxy purge list
+	 * without lock. This is performed instead during purge task execution.
+	 */
+	if (s->flags & SRV_F_TO_PURGE) {
+		ha_notice("Server '%s/%s' purge cancelled.\n", s->proxy->id, s->id);
+		s->flags &= ~SRV_F_TO_PURGE;
+	}
+}
+
 /* Puts server <s> into maintenance mode, and propagate that status down to all
  * tracking servers.
  */
@@ -258,6 +287,7 @@ static inline void srv_adm_set_maint(struct server *s)
 {
 	srv_set_admin_flag(s, SRV_ADMF_FMAINT, SRV_ADM_STCHGC_NONE);
 	srv_clr_admin_flag(s, SRV_ADMF_FDRAIN);
+	srv_cancel_purge(s);
 }
 
 /* Puts server <s> into drain mode, and propagate that status down to all
@@ -267,6 +297,7 @@ static inline void srv_adm_set_drain(struct server *s)
 {
 	srv_set_admin_flag(s, SRV_ADMF_FDRAIN, SRV_ADM_STCHGC_NONE);
 	srv_clr_admin_flag(s, SRV_ADMF_FMAINT);
+	srv_cancel_purge(s);
 }
 
 /* Puts server <s> into ready mode, and propagate that status down to all
@@ -276,6 +307,7 @@ static inline void srv_adm_set_ready(struct server *s)
 {
 	srv_clr_admin_flag(s, SRV_ADMF_FDRAIN);
 	srv_clr_admin_flag(s, SRV_ADMF_FMAINT);
+	srv_cancel_purge(s);
 }
 
 static inline void srv_set_init_state(struct server *srv)
@@ -391,17 +423,9 @@ static inline int srv_is_transparent(const struct server *srv)
 static inline void srv_detach(struct server *srv)
 {
 	struct proxy *px = srv->proxy;
-	struct server *prev;
 
-	if (px->srv == srv) {
-		px->srv = srv->next;
-	}
-	else {
-		for (prev = px->srv; prev && prev->next != srv; prev = prev->next)
-			;
-		BUG_ON(!prev); /* Server instance not found in proxy list ? */
-		prev->next = srv->next;
-	}
+	LIST_DEL_INIT(&srv->el_px);
+	LIST_DEL_INIT(&srv->el_alt);
 
 	/* Reset the proxy's ready_srv if it was this one. */
 	HA_ATOMIC_CAS(&px->ready_srv, &srv, NULL);

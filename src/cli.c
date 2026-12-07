@@ -58,11 +58,12 @@
 #include <haproxy/sock.h>
 #include <haproxy/stconn.h>
 #include <haproxy/stream.h>
+#include <haproxy/sym.h>
 #include <haproxy/systemd.h>
 #include <haproxy/task.h>
 #include <haproxy/ticks.h>
 #include <haproxy/time.h>
-#include <haproxy/tools.h>
+#include <haproxy/twork.h>
 #include <haproxy/version.h>
 
 #define MAX_PAYLOAD_PATTERN_SIZE 64
@@ -94,22 +95,72 @@ struct show_env_ctx {
 	int show_one;    /* stop after showing the first one */
 };
 
+/* Currently active CLI sessions. */
+static struct mt_list cli_session_list = MT_LIST_HEAD_INIT(cli_session_list);
+
+/* Limit of concurrent uninterruptible jobs. */
+#define CLI_MAX_JOBS_UNINTR   3
+/* Current number of concurrent uninterruptible jobs. */
+static uint cli_jobs_unintr = 0;
+
+/* Prepare for the execution of a new uninterruptible job.
+ * Returns 0 on success or non zero if concurrent job limit exceeded.
+ */
+int cli_inc_unintr(struct appctx *appctx)
+{
+	if (HA_ATOMIC_FETCH_ADD(&cli_jobs_unintr, 1) >= CLI_MAX_JOBS_UNINTR) {
+		HA_ATOMIC_DEC(&cli_jobs_unintr);
+		return 1;
+	}
+
+	appctx->cli_ctx.cmd_flags |= CLI_CMD_FL_UNINTR;
+	return 0;
+}
+
+/* Notify about the end of an uninterruptible job. */
+void cli_dec_unintr(struct appctx *appctx)
+{
+	if (!(appctx->cli_ctx.cmd_flags & CLI_CMD_FL_UNINTR))
+		return;
+
+	HA_ATOMIC_DEC(&cli_jobs_unintr);
+	appctx->cli_ctx.cmd_flags &= ~CLI_CMD_FL_UNINTR;
+}
+
 /* CLI context for the "show fd" command */
 /* flags for show_fd_ctx->show_mask */
 #define CLI_SHOWFD_F_PI  0x00000001   /* pipes             */
 #define CLI_SHOWFD_F_LI  0x00000002   /* listeners         */
 #define CLI_SHOWFD_F_FE  0x00000004   /* frontend conns    */
 #define CLI_SHOWFD_F_SV  0x00000010   /* server-only conns */
-#define CLI_SHOWFD_F_PX  0x00000020   /* proxy-only conns  */
-#define CLI_SHOWFD_F_BE  0x00000030   /* backend: srv+px   */
-#define CLI_SHOWFD_F_CO  0x00000034   /* conn: be+fe       */
-#define CLI_SHOWFD_F_ANY 0x0000003f   /* any type          */
+#define CLI_SHOWFD_F_CO  0x00000014   /* conn: fe+sv       */
+#define CLI_SHOWFD_F_ANY 0x0000001f   /* any type          */
+
+/*
+ * All that is required for a thread group to dump information about its
+ * fds.
+ */
+struct show_fd_req {
+	struct twork twk;      /* used to post the dump to the owner group */
+	struct appctx *appctx; /* applet to wake up, NULL once it gave up */
+	struct buffer *buf;    /* dump produced for this round */
+	int filled;            /* set once the dump was produced */
+	int done;              /* set if the group has no more FD to dump */
+	int grp;               /* thread group being dumped (1-based) */
+	int fd;                /* next FD to dump in that group */
+	uint match;            /* CLI_SHOWFD_F_xxx */
+	int show_one;          /* only dump <fd> */
+};
+
+DECLARE_STATIC_POOL(pool_head_show_fd_req, "show_fd_req", sizeof(struct show_fd_req));
 
 struct show_fd_ctx {
 	int fd;          /* first FD to show, -1=wildcard */
 	int tgid;        /* 0=unspecified, -1=wildcard, >0=specific tgid */
+	int cur_tgid;    /* thread group being dumped (1-based), 0=not started */
 	int show_one;    /* stop after showing one FD */
 	uint show_mask;  /* CLI_SHOWFD_F_xxx */
+	struct show_fd_req *req; /* dump round in progress or ready to emit */
 };
 
 /* CLI context for the "show cli sockets" command */
@@ -472,8 +523,7 @@ static struct proxy *cli_alloc_fe(const char *name, const char *file, int line)
 		return NULL;
 	}
 
-	fe->next = proxies_list;
-	proxies_list = fe;
+	main_proxies_register(fe);
 	fe->maxconn = 10;                 /* default to 10 concurrent connections */
 	fe->timeout.client = MS_TO_TICKS(10000); /* default timeout of 10 seconds */
 	fe->conf.file = copy_file_name(file);
@@ -779,6 +829,15 @@ static int cli_get_severity_output(struct appctx *appctx)
 	return strm_li(appctx_strm(appctx))->bind_conf->severity_output;
 }
 
+/* Reset the current command info in <appctx> context. */
+static void cli_reset_cmd(struct appctx *appctx)
+{
+	appctx->cli_ctx.kw = NULL;
+	appctx->cli_ctx.io_handler = NULL;
+	appctx->cli_ctx.io_release = NULL;
+	appctx->cli_ctx.cmd_flags = 0;
+}
+
 /* Processes the CLI interpreter on the stats socket. This function is called
  * from the CLI's IO handler running in an appctx context. The function returns
  * 1 if the request was understood, otherwise zero (in which case an error
@@ -789,7 +848,7 @@ static int cli_get_severity_output(struct appctx *appctx)
  * displayed into cli.msg.  If a keyword parser is NULL and an I/O handler is
  * declared, the I/O handler will automatically be used.
  */
-static int cli_process_cmdline(struct appctx *appctx)
+int cli_process_cmdline(struct appctx *appctx)
 {
 	char *args[MAX_CLI_ARGS + 1], *orig, *p, *end, *payload = NULL;
 	char *end_of_cmdline;
@@ -798,7 +857,13 @@ static int cli_process_cmdline(struct appctx *appctx)
 
 	orig = p = b_head(appctx->cli_ctx.cmdline);
 	end = p + strlen(p);
-	end_of_cmdline = (appctx->cli_ctx.payload_pat ? appctx->cli_ctx.payload_pat - strlen(PAYLOAD_PATTERN) : b_tail(appctx->cli_ctx.cmdline)-1);
+	/* The command line chunk is filled from its beginning and never wraps.
+	 * Don't use b_tail() to find its end, it wraps to the beginning of the
+	 * area when the command line fills the whole chunk.
+	 */
+	end_of_cmdline = (appctx->cli_ctx.payload_pat
+			  ? appctx->cli_ctx.payload_pat - strlen(PAYLOAD_PATTERN)
+			  : orig + b_data(appctx->cli_ctx.cmdline) - 1);
 	/*
 	 * Get pointers on words.
 	 * One extra slot is reserved to store a pointer on a null byte.
@@ -914,10 +979,7 @@ static int cli_process_cmdline(struct appctx *appctx)
 	goto end;
 
   fail:
-	appctx->cli_ctx.kw = NULL;
-	appctx->cli_ctx.io_handler = NULL;
-	appctx->cli_ctx.io_release = NULL;
-
+	cli_reset_cmd(appctx);
   end:
 	/* Skip the command */
 	b_del(appctx->cli_ctx.cmdline, end - orig + 1);
@@ -977,9 +1039,12 @@ int cli_init(struct appctx *appctx)
 	appctx->st0 = CLI_ST_PARSE_CMDLINE;
 	appctx->cli_ctx.level = bind_conf->level;
 	appctx->cli_ctx.payload_pat = NULL;
+	appctx->cli_ctx.payload_line = NULL;
 	appctx->cli_ctx.cmdline = NULL;
 	appctx->cli_ctx.payload = BUF_NULL;
 	appctx->cli_ctx.max_payload_sz = global.tune.cli_max_payload_sz;
+	MT_LIST_APPEND(&cli_session_list, &appctx->cli_ctx.sess_el);
+	appctx->cli_ctx.cmd_flags = 0;
 
 	/* Wakeup the applet ASAP. */
         applet_need_more_data(appctx);
@@ -990,9 +1055,15 @@ int cli_init(struct appctx *appctx)
 int cli_try_realloc_payload(struct appctx *appctx, struct buffer *buf, size_t new_size)
 {
 	char *old, *new;
+	unsigned int payload_line_offset = 0;
+
+	BUG_ON(new_size == 0);
 
 	if (new_size > appctx->cli_ctx.max_payload_sz)
 		new_size = appctx->cli_ctx.max_payload_sz;
+
+	if (appctx->cli_ctx.payload_line)
+		payload_line_offset = appctx->cli_ctx.payload_line - b_orig(buf);
 
 	old = (appctx->st1 & APPCTX_CLI_ST1_DYN_PAYLOAD) ? b_orig(buf) : NULL;
 	new = my_realloc2(old, new_size);
@@ -1006,6 +1077,12 @@ int cli_try_realloc_payload(struct appctx *appctx, struct buffer *buf, size_t ne
 		memcpy(new, b_orig(buf), b_data(buf));
 		appctx->st1 |= APPCTX_CLI_ST1_DYN_PAYLOAD;
 	}
+
+	/* The payload buffer may have been reallocated, the beginning of the
+	 * current payload line, if any, must be updated accordingly.
+	 */
+	if (appctx->cli_ctx.payload_line)
+		appctx->cli_ctx.payload_line = new + payload_line_offset;
 	*buf = b_make(new, new_size, 0, b_data(buf));
 	return 0;
 }
@@ -1031,6 +1108,10 @@ int cli_parse_cmdline(struct appctx *appctx)
 	while (1) {
 		struct buffer *buf;
 
+		if (!b_data(&appctx->inbuf))
+			break;
+
+	retry:
 		/* payload doesn't take escapes nor does it end on semi-colons,
 		 * so we use the regular getline. Normal mode however must stop
 		 * on LFs and semi-colons that are not prefixed by a backslash.
@@ -1039,11 +1120,13 @@ int cli_parse_cmdline(struct appctx *appctx)
 		 */
 		buf = (appctx->st1 & APPCTX_CLI_ST1_PAYLOAD) ? &appctx->cli_ctx.payload : appctx->cli_ctx.cmdline;
 		str = b_tail(buf);
-		if (!(appctx->st1 & APPCTX_CLI_ST1_PAYLOAD))
-			len = b_getdelim(&appctx->inbuf, 0, b_data(&appctx->inbuf), str, b_room(buf), "\n;", '\\');
-		else
-			len = b_getline(&appctx->inbuf, 0, b_data(&appctx->inbuf), str, b_room(buf) - 1);
-
+		len = 0;
+		if (b_room(buf)) {
+			if (!(appctx->st1 & APPCTX_CLI_ST1_PAYLOAD))
+				len = b_getdelim(&appctx->inbuf, 0, b_data(&appctx->inbuf), str, b_room(buf), "\n;", '\\');
+			else
+				len = b_getline(&appctx->inbuf, 0, b_data(&appctx->inbuf), str, b_room(buf) - 1);
+		}
 		if (!len) {
 			if (!b_room(buf) || (b_data(&appctx->inbuf) > b_room(buf) - 1)) {
 				if (!(appctx->st1 & APPCTX_CLI_ST1_PAYLOAD)) {
@@ -1063,7 +1146,17 @@ int cli_parse_cmdline(struct appctx *appctx)
 					goto error;
 				}
 
-				/* A bigger payload buffer was allocated, wait for more data */
+				/* A bigger payload buffer was allocated, retry to parse input buffer */
+				goto retry;
+			}
+			/* The input buffer contains the part of a payload line
+			 * and the remaining part is still to be received. Copy
+			 * it to make some space.
+			 */
+			if (appctx->st1 & APPCTX_CLI_ST1_PAYLOAD) {
+				/* save the beginning of the current payload line */
+				if (!appctx->cli_ctx.payload_line)
+					appctx->cli_ctx.payload_line = b_tail(buf);
 				b_xfer(buf, &appctx->inbuf, b_data(&appctx->inbuf));
 				applet_fl_clr(appctx, APPCTX_FL_INBLK_FULL);
 			}
@@ -1084,6 +1177,11 @@ int cli_parse_cmdline(struct appctx *appctx)
 			if (sep == ';') {
 				/* It is not the end of the command line, loop to get the next command */
 				continue;
+			}
+
+			while (*str && (*str == ' ' || *str == '\t')) {
+				str++;
+				len--;
 			}
 
 			if (!len)
@@ -1120,6 +1218,11 @@ int cli_parse_cmdline(struct appctx *appctx)
 			if (strncmp(last_arg, PAYLOAD_PATTERN, strlen(PAYLOAD_PATTERN)) == 0) {
 				ssize_t pat_len = strlen(last_arg) - strlen(PAYLOAD_PATTERN);
 
+				if (str == last_arg) {
+					cli_err(appctx, "The payload cannot be passed without command.\n");
+					goto error;
+				}
+
 				/* A customized pattern can't be more than 64 characters
 				 * if it's more, don't make it a payload
 				 */
@@ -1148,7 +1251,17 @@ int cli_parse_cmdline(struct appctx *appctx)
 
 			/* look for a pattern at the end of the payload
 			 * (take care to exclude the last character because it is a \n)
+			 *
+			 * <str> may be the end of a line received in several part.
+			 * If the beginning of the current payload line was remembered,
+			 * the pattern is searched in the whole assembled line.
 			 */
+			if (appctx->cli_ctx.payload_line) {
+				str = appctx->cli_ctx.payload_line;
+				len = b_tail(buf) - str;
+				appctx->cli_ctx.payload_line = NULL;
+			}
+
 			if (len-1 == strlen(appctx->cli_ctx.payload_pat)) {
 				if (strncmp(str, appctx->cli_ctx.payload_pat, len-1) == 0) {
 					/* end of payload was reached, rewind before the previous \n, if any, and replace it by a \0
@@ -1196,9 +1309,43 @@ void cli_io_handler(struct appctx *appctx)
 {
 	appctx->st1 &= ~APPCTX_CLI_ST1_YIELD;
 
+	if (appctx->st0 == CLI_ST_INIT) {
+		/* Init global CLI sess list attach element. Ensure safe delete in release handler. */
+		MT_LIST_INIT(&appctx->cli_ctx.sess_el);
+	}
+
 	if (unlikely(applet_fl_test(appctx, APPCTX_FL_EOS|APPCTX_FL_ERROR))) {
 		appctx->st0 = CLI_ST_END;
 		goto out;
+	}
+
+	if (unlikely(appctx->cli_ctx.cmd_flags & CLI_CMD_FL_KILLED)) {
+		if (appctx->cli_ctx.io_release) {
+			struct cli_print_ctx *ctx;
+			EXEC_CTX_NO_RET(appctx->cli_ctx.kw->exec_ctx, appctx->cli_ctx.io_release(appctx));
+
+			/* Clear any message allocated during io_release before replacing it with "Killed." */
+			switch (appctx->st0) {
+			case CLI_ST_PRINT_DYN:
+			case CLI_ST_PRINT_DYNERR:
+				ctx = applet_reserve_svcctx(appctx, sizeof(*ctx));
+				ha_free(&ctx->err);
+				break;
+
+			case CLI_ST_PRINT_UMSG:
+			case CLI_ST_PRINT_UMSGERR:
+				usermsgs_clr(NULL);
+				break;
+
+			default:
+				break;
+			}
+		}
+
+		if (appctx->cli_ctx.kw)
+			cli_msg(appctx, LOG_INFO, "Killed.\n");
+		cli_reset_cmd(appctx);
+		appctx->t->expire = TICK_ETERNITY;
 	}
 
 	if (applet_fl_test(appctx, APPCTX_FL_OUTBLK_ALLOC|APPCTX_FL_OUTBLK_FULL) ||
@@ -1312,14 +1459,14 @@ void cli_io_handler(struct appctx *appctx)
 						appctx->st0 = CLI_ST_PROMPT;
 						if (appctx->cli_ctx.io_release) {
 							EXEC_CTX_NO_RET(appctx->cli_ctx.kw->exec_ctx, appctx->cli_ctx.io_release(appctx));
-							appctx->cli_ctx.io_release = NULL;
-							appctx->cli_ctx.kw = NULL;
+							cli_reset_cmd(appctx);
 							/* some release handlers might have
 							 * pending output to print.
 							 */
 							continue;
 						}
-						appctx->cli_ctx.kw = NULL;
+
+						cli_reset_cmd(appctx);
 					}
 				break;
 			default: /* abnormal state */
@@ -1380,6 +1527,7 @@ void cli_io_handler(struct appctx *appctx)
 				if (appctx->st1 & APPCTX_CLI_ST1_DYN_PAYLOAD)
 					free(b_orig(&appctx->cli_ctx.payload));
 				appctx->cli_ctx.payload_pat = NULL;
+				appctx->cli_ctx.payload_line = NULL;
 				appctx->cli_ctx.cmdline = NULL;
 				appctx->cli_ctx.payload = BUF_NULL;
 				appctx->st1 &= ~(APPCTX_CLI_ST1_LASTCMD|APPCTX_CLI_ST1_DYN_PAYLOAD);
@@ -1433,8 +1581,7 @@ static void cli_release_handler(struct appctx *appctx)
 
 	if (appctx->cli_ctx.io_release) {
 		EXEC_CTX_NO_RET(appctx->cli_ctx.kw->exec_ctx, appctx->cli_ctx.io_release(appctx));
-		appctx->cli_ctx.io_release = NULL;
-		appctx->cli_ctx.kw = NULL;
+		cli_reset_cmd(appctx);
 	}
 	else if (appctx->st0 == CLI_ST_PRINT_DYN || appctx->st0 == CLI_ST_PRINT_DYNERR) {
 		struct cli_print_ctx *ctx = applet_reserve_svcctx(appctx, sizeof(*ctx));
@@ -1444,6 +1591,10 @@ static void cli_release_handler(struct appctx *appctx)
 	else if (appctx->st0 == CLI_ST_PRINT_UMSG || appctx->st0 == CLI_ST_PRINT_UMSGERR) {
 		usermsgs_clr(NULL);
 	}
+
+	/* Removes from global list unless release is called early before first cli_io_handler() invocation. */
+	if (appctx->st0 > CLI_ST_INIT)
+		MT_LIST_DELETE(&appctx->cli_ctx.sess_el);
 }
 
 /* This function dumps all environment variables to the buffer. It returns 0
@@ -1483,28 +1634,29 @@ static int cli_io_handler_show_env(struct appctx *appctx)
  * in svcctx, only dumps one entry if ->show_one is non-zero, and (re)starts
  * from ->fd.
  */
-static int cli_io_handler_show_fd(struct appctx *appctx)
+/* Dumps into <out> the FDs of thread group <grp>, starting at *<fd_ptr>, and
+ * stops either when <out> is full or when the group's table is exhausted,
+ * updating *<fd_ptr> on the way. Returns non-zero if the group is done. The
+ * threads are isolated here since this reads a whole FD table, possibly on
+ * behalf of a CLI applet running in another thread group.
+ */
+static int show_fd_dump_group(struct buffer *out, int grp, int *fd_ptr,
+                              uint match, int show_one)
 {
-	struct show_fd_ctx *fdctx = appctx->svcctx;
-	uint match = fdctx->show_mask;
-	int fd = fdctx->fd;
-	int ret = 1;
-
-	chunk_reset(&trash);
+	const struct fdtab *tab = ha_tgroup_ctx[grp - 1].fdtab;
+	const struct polled_mask *pmsk = ha_tgroup_ctx[grp - 1].polled_mask;
+	int fd = *fd_ptr;
+	int done = 1;
 
 	/* isolate the threads once per round. We're limited to a buffer worth
 	 * of output anyway, it cannot last very long.
 	 */
 	thread_isolate();
 
-	/* we have two inner loops here, one for the proxy, the other one for
-	 * the buffer.
-	 */
 	while (fd >= 0 && fd < global.maxsock) {
 		struct fdtab fdt;
 		const struct listener *li = NULL;
 		const struct server *sv = NULL;
-		const struct proxy *px = NULL;
 		const struct connection *conn = NULL;
 		const struct mux_ops *mux = NULL;
 		const struct xprt_ops *xprt = NULL;
@@ -1516,7 +1668,7 @@ static int cli_io_handler_show_fd(struct appctx *appctx)
 		int is_back = 0;
 		int suspicious = 0;
 
-		fdt = fdtab[fd];
+		fdt = tab[fd];
 
 		/* When DEBUG_FD is set, we also report closed FDs that have a
 		 * non-null event count to detect stuck ones.
@@ -1537,7 +1689,6 @@ static int cli_io_handler_show_fd(struct appctx *appctx)
 			xprt_ctx   = conn->xprt_ctx;
 			li         = objt_listener(conn->target);
 			sv         = objt_server(conn->target);
-			px         = objt_proxy(conn->target);
 			is_back    = conn_is_back(conn);
 			if (atleast2(fdt.thread_mask))
 				suspicious = 1;
@@ -1546,7 +1697,7 @@ static int cli_io_handler_show_fd(struct appctx *appctx)
 		}
 #if defined(USE_QUIC)
 		else if (fdt.iocb == quic_conn_sock_fd_iocb) {
-			qc = fdtab[fd].owner;
+			qc = fdt.owner;
 			li = qc ? qc->li : NULL;
 			sv = qc ? (qc->conn ? objt_server(qc->conn->target) : NULL) : NULL;
 			xprt_ctx   = qc ? qc->xprt_ctx : NULL;
@@ -1558,7 +1709,7 @@ static int cli_io_handler_show_fd(struct appctx *appctx)
 			 */
 		}
 		else if (fdt.iocb == quic_lstnr_sock_fd_iocb) {
-			li = objt_listener(fdtab[fd].owner);
+			li = objt_listener(fdt.owner);
 		}
 #endif
 		else if (fdt.iocb == sock_accept_iocb)
@@ -1566,7 +1717,6 @@ static int cli_io_handler_show_fd(struct appctx *appctx)
 
 		if (!(((conn || xprt_ctx) &&
 		       ((match & CLI_SHOWFD_F_SV && sv) ||
-			(match & CLI_SHOWFD_F_PX && px) ||
 			(match & CLI_SHOWFD_F_FE && li))) ||
 		      (!conn &&
 		       ((match & CLI_SHOWFD_F_LI && li) ||
@@ -1598,8 +1748,8 @@ static int cli_io_handler_show_fd(struct appctx *appctx)
 			     (fdt.refc_tgid >> 4) & 0xffff,
 			     (fdt.refc_tgid) & 0xffff,
 			     fdt.thread_mask, fdt.update_mask,
-			     polled_mask[fd].poll_recv,
-			     polled_mask[fd].poll_send,
+			     pmsk[fd].poll_recv,
+			     pmsk[fd].poll_send,
 			     fdt.owner,
 			     fdt.generation,
 			     fdt.nb_takeover,
@@ -1642,9 +1792,7 @@ static int cli_io_handler_show_fd(struct appctx *appctx)
 				}
 			}
 
-			if (px)
-				chunk_appendf(&trash, " px=%s", px->id);
-			else if (sv)
+			if (sv)
 				chunk_appendf(&trash, " sv=%s/%s", sv->proxy->id, sv->id);
 			else if (li)
 				chunk_appendf(&trash, " fe=%s", li->bind_conf->frontend->id);
@@ -1690,29 +1838,218 @@ static int cli_io_handler_show_fd(struct appctx *appctx)
 			chunk_appendf(&trash, ")");
 
 #ifdef DEBUG_FD
-		chunk_appendf(&trash, " evcnt=%u", fdtab[fd].event_count);
-		if (fdtab[fd].event_count >= 1000000)
+		chunk_appendf(&trash, " evcnt=%u", fdt.event_count);
+		if (fdt.event_count >= 1000000)
 			suspicious = 1;
 #endif
 		chunk_appendf(&trash, "%s\n", suspicious ? " !" : "");
 
-		if (applet_putchk(appctx, &trash) == -1) {
-			fdctx->fd = fd;
-			ret = 0;
+		/* the line is complete in the trash, move it to the output
+		 * buffer, or stop here if it wouldn't fit.
+		 */
+		if (b_room(out) < trash.data) {
+			done = 0;
+			goto stop;
+		}
+		chunk_memcat(out, trash.area, trash.data);
+	skip:
+		if (show_one) {
+			/* only this FD was wanted in this group */
+			fd++;
 			break;
 		}
-	skip:
-		if (fdctx->show_one)
-			break;
 
 		fd++;
 	}
-
- end:
-	/* dump complete */
-
+ stop:
 	thread_release();
-	return ret;
+	*fd_ptr = fd;
+	return done;
+}
+
+/* Produces one round of dump for <req>, from the thread group owning the FDs.
+ * <req>->filled is deliberately not set here: it is what tells the applet it
+ * may consume and release the request, and this must not happen before the
+ * work item completed, which only the completion below can tell.
+ */
+static void show_fd_dump_req(struct show_fd_req *req)
+{
+	req->done = show_fd_dump_group(req->buf, req->grp, &req->fd,
+	                               req->match, req->show_one);
+}
+
+/* twork entry point, runs on a thread of the group owning the FDs */
+static union twork_arg show_fd_dump_remote(union twork_arg arg)
+{
+	show_fd_dump_req(arg.ptr);
+	return twk_u64(0);
+}
+
+/* Completion of the above, running on the thread which posted the request,
+ * hence the one running the CLI applet. It cannot race with the applet's
+ * release, so a request the applet gave up on is simply released here.
+ */
+static void show_fd_dumped(union twork_arg arg, union twork_arg ret)
+{
+	struct show_fd_req *req = arg.ptr;
+
+	if (req->appctx) {
+		req->filled = 1;
+		appctx_wakeup(req->appctx);
+	}
+	else {
+		free_trash_chunk(req->buf);
+		pool_free(pool_head_show_fd_req, req);
+	}
+}
+
+/* Allocates a dump round for group <grp> starting at FD <fd>, and attaches it
+ * to the applet's context. Returns NULL on allocation failure.
+ */
+static struct show_fd_req *show_fd_new_req(struct appctx *appctx, int grp, int fd)
+{
+	struct show_fd_ctx *fdctx = appctx->svcctx;
+	struct show_fd_req *req;
+
+	req = pool_alloc(pool_head_show_fd_req);
+	if (!req)
+		return NULL;
+
+	req->buf = alloc_trash_chunk();
+	if (!req->buf) {
+		pool_free(pool_head_show_fd_req, req);
+		return NULL;
+	}
+
+	twork_init(&req->twk);
+	req->appctx   = appctx;
+	req->filled   = 0;
+	req->done     = 0;
+	req->grp      = grp;
+	req->fd       = fd;
+	req->match    = fdctx->show_mask;
+	req->show_one = fdctx->show_one;
+	fdctx->req    = req;
+	return req;
+}
+
+/* releases the applet's current dump round, which must not be in flight */
+static void show_fd_free_req(struct show_fd_ctx *fdctx)
+{
+	struct show_fd_req *req = fdctx->req;
+
+	fdctx->req = NULL;
+	free_trash_chunk(req->buf);
+	pool_free(pool_head_show_fd_req, req);
+}
+
+static int cli_io_handler_show_fd(struct appctx *appctx)
+{
+	struct show_fd_ctx *fdctx = appctx->svcctx;
+	int fd = fdctx->fd;
+	int grp, last_grp;
+
+	/* With per-thread-group FD tables, each thread group has its own
+	 * table: a specific tgid only dumps that group's table, while both
+	 * the wildcard and the unspecified forms visit all the groups in
+	 * turn. With a shared table, all the groups' tables alias the same
+	 * one, so a single pass is always enough and the requested tgid
+	 * makes no difference.
+	 */
+	if (fdctx->tgid > 0)
+		grp = last_grp = fdctx->tgid;
+	else if (fd_tables_are_split()) {
+		grp = 1;
+		last_grp = global.nbtgroups;
+	}
+	else
+		grp = last_grp = 1;
+
+	if (fdctx->cur_tgid)
+		grp = fdctx->cur_tgid;
+
+	while (grp <= last_grp) {
+		struct show_fd_req *req = fdctx->req;
+
+		if (req) {
+			/* a round is in progress, it knows where we are */
+			grp = req->grp;
+		}
+		else {
+			req = show_fd_new_req(appctx, grp, fd);
+			if (!req)
+				return 1;
+
+			/* keep the context in sync, we may return at any time
+			 * below and come back on another thread.
+			 */
+			fdctx->fd = fd;
+			fdctx->cur_tgid = grp;
+
+			if (fd_tables_are_split() && grp != tgid) {
+				/* those FDs are only valid in their owner group,
+				 * which dumps them for us. It needs to run, so
+				 * this must not be done under isolation.
+				 */
+				if (twork_call_tgroup(&req->twk, grp, show_fd_dump_remote,
+				                      twk_ptr(req), show_fd_dumped))
+					return 0; /* the owner group will wake us up */
+
+				/* that group is not running, skip it */
+				req->filled = 1;
+				req->done = 1;
+			}
+			else {
+				show_fd_dump_req(req);
+				req->filled = 1;
+			}
+		}
+
+		if (!req->filled)
+			return 0; /* still being dumped by its owner group */
+
+		if (b_data(req->buf) && applet_putchk(appctx, req->buf) == -1) {
+			/* no more room, we'll send this round again later */
+			fdctx->fd = fd;
+			fdctx->cur_tgid = grp;
+			return 0;
+		}
+
+		fd = req->fd;
+		if (req->done) {
+			/* this group is done, proceed with the next one */
+			grp++;
+			if (!fdctx->show_one)
+				fd = 0;
+		}
+		show_fd_free_req(fdctx);
+		fdctx->fd = fd;
+		fdctx->cur_tgid = grp;
+	}
+
+	/* dump complete */
+	return 1;
+}
+
+/* Releases the "show fd" context, cancelling a dump possibly in progress in
+ * another thread group. This runs on the same thread as the completion, so
+ * either the request is cancelled and we own it, or the completion will
+ * release it once it runs.
+ */
+static void cli_release_show_fd(struct appctx *appctx)
+{
+	struct show_fd_ctx *fdctx = appctx->svcctx;
+	struct show_fd_req *req = fdctx->req;
+
+	if (!req)
+		return;
+
+	fdctx->req = NULL;
+	req->appctx = NULL;
+	if (twork_cancel(&req->twk)) {
+		free_trash_chunk(req->buf);
+		pool_free(pool_head_show_fd_req, req);
+	}
 }
 
 /*
@@ -1849,7 +2186,7 @@ static int cli_parse_show_fd(char **args, char *payload, struct appctx *appctx, 
 	if (*args[arg] == '!' || *args[arg] == '-')
 		ctx->show_mask = CLI_SHOWFD_F_ANY;
 
-	while (*args[arg] && !isdigit((uchar)*args[arg])) {
+	while (*args[arg] && !isdigit((uchar)*args[arg]) && *args[arg] != '/') {
 		uint flag = 0, inv = 0;
 		c = args[arg];
 		while (*c) {
@@ -1860,9 +2197,8 @@ static int cli_parse_show_fd(char **args, char *payload, struct appctx *appctx, 
 			case 'l': flag = CLI_SHOWFD_F_LI;  break;
 			case 'c': flag = CLI_SHOWFD_F_CO; break;
 			case 'f': flag = CLI_SHOWFD_F_FE;  break;
-			case 'b': flag = CLI_SHOWFD_F_BE; break;
+			case 'b': flag = CLI_SHOWFD_F_SV;  break; // alias back/srv
 			case 's': flag = CLI_SHOWFD_F_SV;  break;
-			case 'd': flag = CLI_SHOWFD_F_PX;  break;
 			default: return cli_err(appctx, "Invalid FD type\n");
 			}
 			c++;
@@ -1879,20 +2215,18 @@ static int cli_parse_show_fd(char **args, char *payload, struct appctx *appctx, 
 		ctx->show_mask = CLI_SHOWFD_F_ANY;
 
 	if (*args[arg]) {
-		c = strchr(args[2], '/');
+		c = strchr(args[arg], '/');
 		if (c) {
 			/* We allow the forms "<tgid>/" and "/<fd>" where the missing
 			 * value is considered a wildcard. So the first form means
 			 * "show me all the fds belonging to <tgid>", while the second
-			 * one means "show the fd <fd> for each thread group". Note
-			 * that the tgid is parsed but ignored for now - this code
-			 * will require changes once we split fd tables.
+			 * one means "show the fd <fd> for each thread group".
 			 */
-			if (c == args[2]) {
+			if (c == args[arg]) {
 				ctx->tgid = -1;
 			} else {
-				ctx->tgid = atoi(args[2]);
-				if (ctx->tgid <= 0 || ctx->tgid > MAX_TGROUPS)
+				ctx->tgid = atoi(args[arg]);
+				if (ctx->tgid <= 0 || ctx->tgid > global.nbtgroups)
 					return cli_err(appctx, "Invalid TGID.\n");
 			}
 			c++;
@@ -1901,7 +2235,7 @@ static int cli_parse_show_fd(char **args, char *payload, struct appctx *appctx, 
 				ctx->show_one = 1;
 			}
 		} else {
-			ctx->fd = atoi(args[2]);
+			ctx->fd = atoi(args[arg]);
 			ctx->show_one = 1;
 		}
 	}
@@ -2220,11 +2554,16 @@ static int cli_parse_set_ratelimit(char **args, char *payload, struct appctx *ap
 static int cli_parse_wait(char **args, char *payload, struct appctx *appctx, void *private)
 {
 	struct cli_wait_ctx *ctx = applet_reserve_svcctx(appctx, sizeof(*ctx));
-	uint wait_ms;
+	uint wait_ms, unintr = 0;
 	const char *err;
 
 	if (!cli_has_level(appctx, ACCESS_LVL_ADMIN))
 		return 1;
+
+	if (strcmp(args[1], "-u") == 0) {
+		unintr = 1;
+		++args;
+	}
 
 	if (!*args[1])
 		return cli_err(appctx, "Expects a duration in milliseconds.\n");
@@ -2239,46 +2578,31 @@ static int cli_parse_wait(char **args, char *payload, struct appctx *appctx, voi
 	}
 
 	if (strcmp(args[2], "srv-removable") == 0) {
-		struct ist be_name, sv_name;
-
-		if (!*args[3])
-			return cli_err(appctx, "Missing server name (<backend>/<server>).\n");
-
-		sv_name = ist(args[3]);
-		be_name = istsplit(&sv_name, '/');
-		if (!istlen(sv_name))
-			return cli_err(appctx, "Require 'backend/server'.\n");
-
-		be_name = istdup(be_name);
-		sv_name = istdup(sv_name);
-		if (!isttest(be_name) || !isttest(sv_name)) {
-			free(istptr(be_name));
-			free(istptr(sv_name));
-			return cli_err(appctx, "Out of memory trying to clone the server name.\n");
-		}
-
-		ctx->args[0] = ist0(be_name);
-		ctx->args[1] = ist0(sv_name);
 		ctx->cond = CLI_WAIT_COND_SRV_UNUSED;
 	}
+	else if (strcmp(args[2], "srv-unknown") == 0) {
+		ctx->cond = CLI_WAIT_COND_SRV_UNKNWN;
+	}
 	else if (strcmp(args[2], "be-removable") == 0) {
-		if (!*args[3])
-			return cli_err(appctx, "Missing backend name.\n");
-		ctx->args[0] = strdup(args[3]);
-		if (!ctx->args[0])
-			return cli_err(appctx, "Out of memory trying to clone the backend name.\n");
 		ctx->cond = CLI_WAIT_COND_BE_UNUSED;
+	}
+	else if (strcmp(args[2], "be-unknown") == 0) {
+		ctx->cond = CLI_WAIT_COND_BE_UNKNWN;
 	}
 	else if (*args[2]) {
 		/* show the command's help either upon request (-h) or error */
-		err = "Usage: wait {-h|<duration>} [condition [args...]]\n"
+		err = "Usage: wait {-h|[-u] <duration>} [condition [args...]]\n"
 			"  - '-h' displays this help\n"
+			"  - '-u' activates uninterruptible mode\n"
 			"  - <duration> is the maximum wait time, optionally suffixed by the unit among\n"
 			"    'us', 'ms', 's', 'm', 'h', and 'd'. ; the default unit is milliseconds.\n"
 			"  - <condition> indicates what to wait for, no longer than the specified\n"
 			"    duration. Supported conditions are:\n"
 			"    - <none> : by default, just sleep for the specified duration.\n"
 			"    - srv-removable <px>/<sv> : wait for this server to become removable.\n"
+			"    - srv-unknown <px>/<sv> : wait for this server name to be available.\n"
+			"    - be-removable <px> : wait for this backend to become removable.\n"
+			"    - be-unknown <px> : wait for this backend name to become available.\n"
 			"";
 
 		if (strcmp(args[2], "-h") == 0)
@@ -2287,8 +2611,46 @@ static int cli_parse_wait(char **args, char *payload, struct appctx *appctx, voi
 			return cli_err(appctx, err);
 	}
 
+	switch (ctx->cond) {
+	case CLI_WAIT_COND_SRV_UNUSED:
+	case CLI_WAIT_COND_SRV_UNKNWN: {
+		const char *bename, *svname;
+
+		if (!*args[3])
+			return cli_err(appctx, "Missing server name (<backend>/<server>).\n");
+
+		if (parse_be_srv(args[3], &bename, &svname, &ctx->msg))
+			return cli_err(appctx, ctx->msg);
+
+		ctx->args[0] = strdup(bename);
+		ctx->args[1] = strdup(svname);
+		if (!ctx->args[0] || !ctx->args[1]) {
+			free(ctx->args[0]);
+			free(ctx->args[1]);
+			return cli_err(appctx, "Out of memory trying to clone the server name.\n");
+		}
+
+		break;
+	}
+
+	case CLI_WAIT_COND_BE_UNUSED:
+	case CLI_WAIT_COND_BE_UNKNWN:
+		if (!*args[3])
+			return cli_err(appctx, "Missing backend name.\n");
+		ctx->args[0] = strdup(args[3]);
+		if (!ctx->args[0])
+			return cli_err(appctx, "Out of memory trying to clone the backend name.\n");
+		break;
+
+	case CLI_WAIT_COND_NONE:
+		break;
+	}
+
 	ctx->start = now_ms;
 	ctx->deadline = tick_add(now_ms, wait_ms);
+
+	if (unintr && cli_inc_unintr(appctx))
+		return cli_err(appctx, "Cannot start a new uninterruptible job.\n");
 
 	/* proceed with the I/O handler */
 	return 0;
@@ -2318,10 +2680,10 @@ static int cli_io_handler_wait(struct appctx *appctx)
 	    ctx->cond == CLI_WAIT_COND_BE_UNUSED) {
 		if (ctx->cond == CLI_WAIT_COND_SRV_UNUSED) {
 			/* check if the server in args[0]/args[1] can be released now */
-			ret = srv_check_for_deletion(ctx->args[0], ctx->args[1], NULL, NULL, &ctx->msg);
+			ret = srv_check_for_deletion(ctx->args[0], ctx->args[1], PR_DEL_MODE_SYNC, NULL, NULL, &ctx->msg);
 		}
 		else {
-			ret = be_check_for_deletion(ctx->args[0], NULL, &ctx->msg);
+			ret = be_check_for_deletion(ctx->args[0], 0, NULL, &ctx->msg);
 		}
 
 		if (ret < 0) {
@@ -2334,6 +2696,51 @@ static int cli_io_handler_wait(struct appctx *appctx)
 			return 1;
 		}
 		/* let's check the timer */
+	}
+	else if (ctx->cond == CLI_WAIT_COND_SRV_UNKNWN) {
+		struct proxy *px;
+		struct server *srv;
+
+		px = proxy_be_by_name(ctx->args[0]);
+		srv = px ? server_find(px, ctx->args[1]) : NULL;
+		if (!px || !srv) {
+			/* immediate success */
+			ctx->error = CLI_WAIT_ERR_DONE;
+			return 1;
+		}
+		else if (!(srv->flags & SRV_F_TO_PURGE)) {
+			/* unrecoverable failure */
+			ctx->error = CLI_WAIT_ERR_FAIL;
+			ctx->msg = "Server not scheduled for purge.\n";
+			return 1;
+		}
+	}
+	else if (ctx->cond == CLI_WAIT_COND_BE_UNKNWN) {
+		struct proxy *px;
+
+		if (proxy_find_by_name(ctx->args[0], PR_CAP_DEF, 0)) {
+			ctx->error = CLI_WAIT_ERR_FAIL;
+			ctx->msg = "Name already used by a default instance.\n";
+			return 1;
+		}
+
+		px = proxy_find_by_name(ctx->args[0], PR_CAP_NONE, 0);
+		if (!px) {
+			/* immediate success */
+			ctx->error = CLI_WAIT_ERR_DONE;
+			return 1;
+		}
+		else if (px->cap & PR_CAP_FE) {
+			ctx->error = CLI_WAIT_ERR_FAIL;
+			ctx->msg = "Name already used by a frontend/listen instance.\n";
+			return 1;
+		}
+		else if (!(px->flags & PR_FL_TO_PURGE)) {
+			/* unrecoverable failure */
+			ctx->error = CLI_WAIT_ERR_FAIL;
+			ctx->msg = "Backend not scheduled for purge.\n";
+			return 1;
+		}
 	}
 
 	/* and here we recalculate the new wait time or abort */
@@ -2361,7 +2768,8 @@ static int cli_io_handler_wait(struct appctx *appctx)
 
  wait:
 	/* Stop waiting upon close/abort/error */
-	if (unlikely(se_fl_test(appctx->sedesc, SE_FL_SHW)) && !b_data(&appctx->inbuf)) {
+	if (!(appctx->cli_ctx.cmd_flags & CLI_CMD_FL_UNINTR) &&
+	    unlikely(se_fl_test(appctx->sedesc, SE_FL_SHW)) && !b_data(&appctx->inbuf)) {
 		ctx->error = CLI_WAIT_ERR_INTR;
 		return 1;
 	}
@@ -2377,6 +2785,8 @@ static void cli_release_wait(struct appctx *appctx)
 	char *msg = NULL;
 	int i;
 
+	cli_dec_unintr(appctx);
+
 	switch (ctx->error) {
 	case CLI_WAIT_ERR_EXP:  memprintf(&msg, "Wait delay expired. %s\n", ctx->msg); break;
 	case CLI_WAIT_ERR_INTR: memprintf(&msg, "Interrupted. %s\n", ctx->msg); break;
@@ -2391,6 +2801,44 @@ static void cli_release_wait(struct appctx *appctx)
 		cli_dynmsg(appctx, LOG_INFO, msg);
 	else
 		cli_dynerr(appctx, msg);
+}
+
+static int cli_parse_kill(char **args, char *payload, struct appctx *appctx, void *private)
+{
+	struct appctx *cli_session;
+	struct mt_list back;
+	char *msg = NULL;
+	int count = 0;
+	int unintr_fltr = 0;
+
+	if (!cli_has_level(appctx, ACCESS_LVL_ADMIN))
+		return 1;
+
+	if (!*args[1])
+		return cli_err(appctx, "Expects an argument.\n");
+
+	if (strcmp(args[1], "unintr") == 0)
+		unintr_fltr = 1;
+	else
+		return cli_err(appctx, "Unsupported target value.\n");
+
+	if (*args[2])
+		return cli_err(appctx, "Invalid extra argument.\n");
+
+	thread_isolate_full();
+
+	MT_LIST_FOR_EACH_ENTRY_LOCKED(cli_session, &cli_session_list, cli_ctx.sess_el, back) {
+		if (unintr_fltr && cli_session->cli_ctx.cmd_flags & CLI_CMD_FL_UNINTR) {
+			cli_session->cli_ctx.cmd_flags |= CLI_CMD_FL_KILLED;
+			appctx_wakeup(cli_session);
+			++count;
+		}
+	}
+
+	thread_release();
+
+	memprintf(&msg, "Killed %d %s.\n", count, count == 1 ? "job" : "jobs");
+	return cli_dynmsg(appctx, LOG_INFO, msg);
 }
 
 /* parse the "expose-fd" argument on the bind lines */
@@ -2453,6 +2901,80 @@ static int bind_parse_severity_output(char **args, int cur_arg, struct proxy *px
 	}
 }
 
+/*
+ * Send one FD, with its relevant informations.
+ */
+static int _getsocks_send_one(int sock, int send_fd, const struct receiver *rx,
+                              struct msghdr *msghdr, unsigned char *tmpbuf,
+                              int *tmpfd, int *nb_queued, int *curoff)
+{
+	const char *ns_name, *if_name;
+	unsigned char ns_nlen, if_nlen;
+
+	ns_name = if_name = "";
+	ns_nlen = if_nlen = 0;
+
+	/* for now we can only retrieve namespaces and interfaces from
+	 * pure listeners.
+	 */
+	if (rx && rx->iocb == sock_accept_iocb) {
+		if (rx->settings->interface) {
+			if_name = rx->settings->interface;
+			if_nlen = strlen(if_name);
+		}
+
+#ifdef USE_NS
+		if (rx->settings->netns) {
+			ns_name = rx->settings->netns->node.key;
+			ns_nlen = rx->settings->netns->name_len;
+		}
+#endif
+	}
+
+	/* put the FD into the CMSG_DATA */
+	tmpfd[(*nb_queued)++] = send_fd;
+
+	/* first block is <ns_name_len> <ns_name> */
+	tmpbuf[(*curoff)++] = ns_nlen;
+	if (ns_nlen)
+		memcpy(tmpbuf + *curoff, ns_name, ns_nlen);
+	*curoff += ns_nlen;
+
+	/* second block is <if_name_len> <if_name> */
+	tmpbuf[(*curoff)++] = if_nlen;
+	if (if_nlen)
+		memcpy(tmpbuf + *curoff, if_name, if_nlen);
+	*curoff += if_nlen;
+
+	/* we used to send the listener options here before 2.3 */
+	memset(tmpbuf + *curoff, 0, sizeof(int));
+	*curoff += sizeof(int);
+
+	/* there's a limit to how many FDs may be sent at once */
+	if (*nb_queued == MAX_SEND_FD) {
+		int ack, ret;
+
+		msghdr->msg_iov->iov_len = *curoff;
+		if (sendmsg(sock, msghdr, 0) != *curoff) {
+			ha_warning("Failed to transfer sockets\n");
+			return 0;
+		}
+
+		/* Wait for an ack */
+		do {
+			ret = recv(sock, &ack, sizeof(ack), 0);
+		} while (ret == -1 && errno == EINTR);
+
+		if (ret <= 0) {
+			ha_warning("Unexpected error while transferring sockets\n");
+			return 0;
+		}
+		*curoff = 0;
+		*nb_queued = 0;
+	}
+	return 1;
+}
+
 /* Send all the bound sockets, always returns 1 */
 static int _getsocks(char **args, char *payload, struct appctx *appctx, void *private)
 {
@@ -2466,8 +2988,10 @@ static int _getsocks(char **args, char *payload, struct appctx *appctx, void *pr
 	struct msghdr msghdr;
 	struct iovec iov;
 	struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
-	const char *ns_name, *if_name;
-	unsigned char ns_nlen, if_nlen;
+	struct receiver **foreign_rxs = NULL;
+	int *foreign_fds = NULL;
+	int nb_foreign = 0;
+	int foreign_idx;
 	int nb_queued;
 	int cur_fd = 0;
 	int *tmpfd;
@@ -2505,12 +3029,23 @@ static int _getsocks(char **args, char *payload, struct appctx *appctx, void *pr
 	if (!(strm_li(s)->bind_conf->level & ACCESS_FD_LISTENERS))
 		goto out;
 	memset(&msghdr, 0, sizeof(msghdr));
+
+	/*
+	 * Collect file descriptors from other thread groups, if they have
+	 * a separate file descriptor table.
+	 */
+	nb_foreign = protocol_getsocks_foreign_fds(&foreign_rxs, &foreign_fds);
+	if (nb_foreign < 0)
+		goto out;
+
 	/*
 	 * First, calculates the total number of FD, so that we can let
 	 * the caller know how much it should expect.
 	 */
 	for (cur_fd = 0;cur_fd < global.maxsock; cur_fd++)
 		tot_fd_nb += !!(fdtab[cur_fd].state & FD_EXPORTED);
+
+	tot_fd_nb += nb_foreign;
 
 	if (tot_fd_nb == 0) {
 		if (already_sent)
@@ -2557,73 +3092,27 @@ static int _getsocks(char **args, char *payload, struct appctx *appctx, void *pr
 	nb_queued = 0;
 	iov.iov_base = tmpbuf;
 	for (cur_fd = 0; cur_fd < global.maxsock; cur_fd++) {
+		const struct receiver *rx = NULL;
+
 		if (!(fdtab[cur_fd].state & FD_EXPORTED))
 			continue;
 
 		/* this FD is now shared between processes */
 		HA_ATOMIC_OR(&fdtab[cur_fd].state, FD_CLONED);
 
-		ns_name = if_name = "";
-		ns_nlen = if_nlen = 0;
+		if (fdtab[cur_fd].iocb == sock_accept_iocb)
+			rx = &((const struct listener *)fdtab[cur_fd].owner)->rx;
 
-		/* for now we can only retrieve namespaces and interfaces from
-		 * pure listeners.
-		 */
-		if (fdtab[cur_fd].iocb == sock_accept_iocb) {
-			const struct listener *l = fdtab[cur_fd].owner;
+		if (!_getsocks_send_one(fd, cur_fd, rx, &msghdr, tmpbuf,
+		                        tmpfd, &nb_queued, &curoff))
+			goto out;
+	}
 
-			if (l->rx.settings->interface) {
-				if_name = l->rx.settings->interface;
-				if_nlen = strlen(if_name);
-			}
-
-#ifdef USE_NS
-			if (l->rx.settings->netns) {
-				ns_name = l->rx.settings->netns->node.key;
-				ns_nlen = l->rx.settings->netns->name_len;
-			}
-#endif
-		}
-
-		/* put the FD into the CMSG_DATA */
-		tmpfd[nb_queued++] = cur_fd;
-
-		/* first block is <ns_name_len> <ns_name> */
-		tmpbuf[curoff++] = ns_nlen;
-		if (ns_nlen)
-			memcpy(tmpbuf + curoff, ns_name, ns_nlen);
-		curoff += ns_nlen;
-
-		/* second block is <if_name_len> <if_name> */
-		tmpbuf[curoff++] = if_nlen;
-		if (if_nlen)
-			memcpy(tmpbuf + curoff, if_name, if_nlen);
-		curoff += if_nlen;
-
-		/* we used to send the listener options here before 2.3 */
-		memset(tmpbuf + curoff, 0, sizeof(int));
-		curoff += sizeof(int);
-
-		/* there's a limit to how many FDs may be sent at once */
-		if (nb_queued == MAX_SEND_FD) {
-			iov.iov_len = curoff;
-			if (sendmsg(fd, &msghdr, 0) != curoff) {
-				ha_warning("Failed to transfer sockets\n");
-				goto out;
-			}
-
-			/* Wait for an ack */
-			do {
-				ret = recv(fd, &tot_fd_nb, sizeof(tot_fd_nb), 0);
-			} while (ret == -1 && errno == EINTR);
-
-			if (ret <= 0) {
-				ha_warning("Unexpected error while transferring sockets\n");
-				goto out;
-			}
-			curoff = 0;
-			nb_queued = 0;
-		}
+	for (foreign_idx = 0; foreign_idx < nb_foreign; foreign_idx++) {
+		if (!_getsocks_send_one(fd, foreign_fds[foreign_idx],
+		                        foreign_rxs[foreign_idx], &msghdr,
+		                        tmpbuf, tmpfd, &nb_queued, &curoff))
+			goto out;
 	}
 
 	already_sent = 1;
@@ -2650,6 +3139,10 @@ static int _getsocks(char **args, char *payload, struct appctx *appctx, void *pr
 	}
 
 out:
+	for (foreign_idx = 0; foreign_idx < nb_foreign; foreign_idx++)
+		close(foreign_fds[foreign_idx]);
+	free(foreign_rxs);
+	free(foreign_fds);
 	if (fd >= 0 && old_fcntl >= 0 && fcntl(fd, F_SETFL, old_fcntl) == -1)
 		ha_warning("Cannot make the unix socket non-blocking\n");
 	applet_set_eoi(appctx);
@@ -3623,15 +4116,7 @@ read_again:
 			else
 				target_pid = pcli->next_pid;
 			/* we can connect now */
-			s->target = pcli_pid_to_server(target_pid);
-			if (objt_server(s->target)) {
-				struct server *srv = __objt_server(s->target);
-
-				if (srv->counters.shared.tg)
-					s->sv_tgcounters = srv->counters.shared.tg[tgid - 1];
-				else
-					s->sv_tgcounters = NULL;
-			}
+			stream_set_target(s, pcli_pid_to_server(target_pid));
 
 			if (!s->target)
 				goto server_disconnect;
@@ -3796,7 +4281,7 @@ int pcli_wait_for_response(struct stream *s, struct channel *rep, int an_bit)
 				process_srv_queue(__objt_server(s->target));
 		}
 
-		s->target = NULL;
+		stream_set_target(s, NULL);
 
 		/* Always release our endpoint */
 		s->srv_conn = NULL;
@@ -3835,7 +4320,7 @@ int pcli_wait_for_response(struct stream *s, struct channel *rep, int an_bit)
 		s->logs.logwait = strm_fe(s)->to_log;
 		s->logs.level = 0;
 		stream_del_srv_conn(s);
-		s->target = NULL;
+		stream_set_target(s, NULL);
 		/* re-init store persistence */
 		s->store_count = 0;
 		s->uniq_id = _HA_ATOMIC_FETCH_ADD(&global.req_count, 1);
@@ -3920,8 +4405,7 @@ int mworker_cli_create_master_proxy(char **errmsg)
 	/* Does not init the default target the CLI applet, but must be done in
 	 * the request parsing code */
 	mworker_proxy->default_target = NULL;
-	mworker_proxy->next = proxies_list;
-	proxies_list = mworker_proxy;
+	main_proxies_register(mworker_proxy);
 
 	return 0;
 }
@@ -4221,11 +4705,12 @@ static struct cli_kw_list cli_kws = {{ },{
 	{ { "show", "env",  NULL },              "show env [var]                          : dump environment variables known to the process",         cli_parse_show_env, cli_io_handler_show_env, NULL, NULL, ACCESS_MASTER },
 	{ { "show", "cli", "sockets",  NULL },   "show cli sockets                        : dump list of cli sockets",                                cli_parse_default, cli_io_handler_show_cli_sock, NULL, NULL, ACCESS_MASTER },
 	{ { "show", "cli", "level", NULL },      "show cli level                          : display the level of the current CLI session",            cli_parse_show_lvl, NULL, NULL, NULL, ACCESS_MASTER},
-	{ { "show", "fd", NULL },                "show fd [-!plcfbsd]* [num]              : dump list of file descriptors in use or a specific one",  cli_parse_show_fd, cli_io_handler_show_fd, NULL },
+	{ { "show", "fd", NULL },                "show fd [-!plcfbs]* [num]               : dump list of file descriptors in use or a specific one",  cli_parse_show_fd, cli_io_handler_show_fd, cli_release_show_fd },
 	{ { "show", "version", NULL },           "show version                            : show version of the current process",                     cli_parse_show_version, NULL, NULL, NULL, ACCESS_MASTER },
 	{ { "operator", NULL },                  "operator                                : lower the level of the current CLI session to operator",  cli_parse_set_lvl, NULL, NULL, NULL, ACCESS_MASTER},
 	{ { "user", NULL },                      "user                                    : lower the level of the current CLI session to user",      cli_parse_set_lvl, NULL, NULL, NULL, ACCESS_MASTER},
-	{ { "wait", NULL },                      "wait {-h|<delay_ms>} cond [args...]     : wait the specified delay or condition (-h to see list)",  cli_parse_wait, cli_io_handler_wait, cli_release_wait, NULL },
+	{ { "wait", NULL },                      "wait {-h|[-u] <delay_ms>} cond [args...] : wait the specified delay or condition (-h to see list)", cli_parse_wait, cli_io_handler_wait, cli_release_wait, NULL },
+	{ { "kill", NULL },                      "kill <target>                           : kill matching CLI jobs",                                  cli_parse_kill, NULL },
 	{ { "_send_status", NULL },              NULL,  											      _send_status, NULL, NULL, NULL, ACCESS_MASTER_ONLY },
 	{{},}
 }};

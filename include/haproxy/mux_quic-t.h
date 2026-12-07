@@ -10,7 +10,6 @@
 
 #include <haproxy/buf-t.h>
 #include <haproxy/connection-t.h>
-#include <haproxy/htx-t.h>
 #include <haproxy/list-t.h>
 #include <haproxy/ncbuf-t.h>
 #include <haproxy/quic_fctl-t.h>
@@ -18,10 +17,12 @@
 #include <haproxy/quic_pacing-t.h>
 #include <haproxy/quic_stream-t.h>
 #include <haproxy/quic_utils-t.h>
-#include <haproxy/session-t.h>
-#include <haproxy/stconn-t.h>
 #include <haproxy/task-t.h>
 #include <haproxy/time-t.h>
+
+struct proxy;
+struct session;
+struct sedesc;
 
 /* Stream types */
 enum qcs_type {
@@ -198,7 +199,8 @@ struct qcs {
 	struct wait_event wait_event;
 	struct wait_event *subs;
 
-	uint64_t err; /* error code to transmit via RESET_STREAM */
+	uint64_t rs_err; /* error code to transmit via RESET_STREAM */
+	uint64_t ss_err; /* error code to transmit via STOP_SENDING */
 
 	int start; /* base timestamp for http-request timeout */
 
@@ -219,6 +221,7 @@ enum qcc_app_ops_lclose_mode {
 	QCC_APP_OPS_LCLO_MODE_NORMAL,
 	QCC_APP_OPS_LCLO_MODE_ABORT,
 	QCC_APP_OPS_LCLO_MODE_KILL_CONN,
+	QCC_APP_OPS_LCLO_MODE_READ,
 };
 
 /* QUIC application layer operations */
@@ -262,6 +265,12 @@ struct qcc_app_ops {
 
 	/* Free function to close a stream after MUX layer shutdown. */
 	int (*strm_reject)(struct list *out, uint64_t id);
+
+	/* Application-specific stream controls, called by the mux for the
+	 * mux_sctl_type values it doesn't handle itself. Works like
+	 * mux->sctl(): returns -1 if not supported.
+	 */
+	int (*sctl)(struct qcs *qcs, enum mux_sctl_type mux_sctl, void *output);
 };
 
 #endif /* USE_QUIC */
@@ -273,6 +282,7 @@ struct qcc_app_ops {
 #define QC_CF_CONN_SHUT 0x00000010 /* peer has initiated app layer shutdown - no new stream should be opened locally */
 #define QC_CF_ERR_CONN  0x00000020 /* fatal error reported by transport layer */
 #define QC_CF_WAIT_HS   0x00000040 /* MUX init before QUIC handshake completed (0-RTT) */
+#define QC_CF_GLITCH    0x00000080 /* glitch level reached and error reported */
 
 /* This function is used to report flags in debugging tools. Please reflect
  * below any single-bit flag addition above in the same order via the
@@ -290,7 +300,8 @@ static forceinline char *qcc_show_flags(char *buf, size_t len, const char *delim
 	_(QC_CF_CONN_FULL,
 	_(QC_CF_CONN_SHUT,
 	_(QC_CF_ERR_CONN,
-	_(QC_CF_WAIT_HS)))))));
+	_(QC_CF_WAIT_HS,
+	_(QC_CF_GLITCH))))))));
 	/* epilogue */
 	_(~0U);
 	return buf;

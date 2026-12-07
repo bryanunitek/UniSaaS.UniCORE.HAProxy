@@ -29,6 +29,7 @@
 #include <haproxy/stats.h>
 #include <haproxy/stconn.h>
 #include <haproxy/stream.h>
+#include <haproxy/sym.h>
 #include <haproxy/trace.h>
 
 /* H1 connection descriptor */
@@ -58,6 +59,7 @@ struct h1c {
 	struct h1_counters *px_counters; /* h1 counters attached to proxy */
 	struct buffer_wait buf_wait;     /* Wait list for buffer allocation */
 	struct wait_event wait_event;    /* To be used if we're waiting for I/Os */
+	const struct http_hdng_prf *hdng_prf; /* hardening profile of this connection, always set */
 	int glitches;                    /* Number of glitches on this connection */
 };
 
@@ -74,22 +76,11 @@ struct h1s {
 	struct h1m req;
 	struct h1m res;
 
+	struct http_hdng_chk hdng_chk; /* hardening checks to be performed and their results */
 	enum http_meth_t meth; /* HTTP request method  */
 	uint16_t status;       /* HTTP response status */
 
 	char ws_key[25];       /* websocket handshake key */
-};
-
-/* Map of headers used to convert outgoing headers */
-struct h1_hdrs_map {
-	char *name;
-	struct eb_root map;
-};
-
-/* An entry in a headers map */
-struct h1_hdr_entry  {
-	struct ist name;
-	struct ebpt_node node;
 };
 
 /* Declare the headers map */
@@ -99,15 +90,6 @@ static int accept_payload_with_any_method = 0;
 static int h1_be_glitches_threshold = 0;  /* backend's max glitches: unlimited */
 static int h1_fe_glitches_threshold = 0;  /* frontend's max glitches: unlimited */
 
-/* trace source and events */
-static void h1_trace(enum trace_level level, uint64_t mask,
-                     const struct trace_source *src,
-                     const struct ist where, const struct ist func,
-                     const void *a1, const void *a2, const void *a3, const void *a4);
-
-static void h1_trace_fill_ctx(struct trace_ctx *ctx, const struct trace_source *src,
-                              const void *a1, const void *a2, const void *a3, const void *a4);
-
 /* The event representation is split like this :
  *   h1c   - internal H1 connection
  *   h1s   - internal H1 stream
@@ -116,7 +98,7 @@ static void h1_trace_fill_ctx(struct trace_ctx *ctx, const struct trace_source *
  *   tx    - data transmission
  *
  */
-static const struct trace_event h1_trace_events[] = {
+static const struct trace_event h1_trace_events[] __maybe_unused = {
 #define           H1_EV_H1C_NEW       (1ULL <<  0)
 	{ .mask = H1_EV_H1C_NEW,      .name = "h1c_new",      .desc = "new H1 connection" },
 #define           H1_EV_H1C_RECV      (1ULL <<  1)
@@ -181,6 +163,17 @@ static const struct trace_event h1_trace_events[] = {
 	{ }
 };
 
+#if defined(USE_TRACE)
+
+/* trace source and events */
+static void h1_trace(enum trace_level level, uint64_t mask,
+                     const struct trace_source *src,
+                     const struct ist where, const struct ist func,
+                     const void *a1, const void *a2, const void *a3, const void *a4);
+
+static void h1_trace_fill_ctx(struct trace_ctx *ctx, const struct trace_source *src,
+                              const void *a1, const void *a2, const void *a3, const void *a4);
+
 static const struct name_desc h1_trace_lockon_args[4] = {
 	/* arg1 */ { /* already used by the connection */ },
 	/* arg2 */ { .name="h1s", .desc="H1 stream" },
@@ -217,6 +210,7 @@ static struct trace_source trace_h1 __read_mostly = {
 #define TRACE_SOURCE &trace_h1
 INITCALL1(STG_REGISTER, trace_register_source, TRACE_SOURCE);
 
+#endif /* USE_TRACE */
 
 /* h1 stats module */
 enum {
@@ -368,6 +362,8 @@ static forceinline struct stconn *h1s_sc(const struct h1s *h1s)
 	return h1s->sd->sc;
 }
 
+#if defined(USE_TRACE)
+
 /* the H1 traces always expect that arg1, if non-null, is of type connection
  * (from which we can derive h1c), that arg2, if non-null, is of type h1s, and
  * that arg3, if non-null, is a htx for rx/tx headers.
@@ -515,6 +511,8 @@ static void h1_trace_fill_ctx(struct trace_ctx *ctx, const struct trace_source *
 	}
 }
 
+#endif /* USE_TRACE */
+
 /* report one or more glitches on the connection. That is any unexpected event
  * that may occasionally happen but if repeated a bit too much, might indicate
  * a misbehaving or completely bogus peer. It normally returns zero, unless the
@@ -604,7 +602,17 @@ static int h1_buf_available(void *target)
 		h1c->flags |=  H1C_F_IN_MAYALLOC;
 	}
 
-	if ((h1c->flags & H1C_F_OUT_ALLOC) && h1c->h1s) {
+	if ((h1c->flags & H1C_F_OUT_ALLOC) && (h1c->flags & H1C_F_ABRT_PENDING)) {
+		/* an error message is waiting for the obuf, maybe without any
+		 * stream (e.g. 408 on an idle connection), so the connection
+		 * itself must be woken up to send it.
+		 */
+		TRACE_STATE("unblocking h1c, obuf allocatable for pending error", H1_EV_H1C_ERR|H1_EV_H1C_BLK|H1_EV_H1C_WAKE, h1c->conn);
+		h1c->flags &= ~H1C_F_OUT_ALLOC;
+		h1c->flags |=  H1C_F_OUT_MAYALLOC;
+		tasklet_wakeup(h1c->wait_event.tasklet);
+	}
+	else if ((h1c->flags & H1C_F_OUT_ALLOC) && h1c->h1s) {
 		TRACE_STATE("unblocking h1s, obuf allocatable", H1_EV_TX_DATA|H1_EV_H1S_BLK|H1_EV_STRM_WAKE, h1c->conn, h1c->h1s);
 		h1c->flags &= ~H1C_F_OUT_ALLOC;
 		h1c->flags |=  H1C_F_OUT_MAYALLOC;
@@ -767,7 +775,13 @@ static void h1_refresh_timeout(struct h1c *h1c)
 			/* idle front connections. */
 			h1c->task->expire = (tick_isset(h1c->idle_exp) ? h1c->idle_exp : tick_add_ifset(now_ms, h1c->timeout));
 			TRACE_DEVEL("refreshing connection's timeout (idle front h1c)", H1_EV_H1C_SEND|H1_EV_H1C_RECV, h1c->conn);
-			is_idle_conn = 1;
+			/* With "option idle-close-on-response", idle connections
+			 * must not be closed during a soft-stop, the next response
+			 * will carry a "Connection: close" instead (see
+			 * h1_process()).
+			 */
+			if (!(h1c->px->options & PR_O_IDLE_CLOSE_RESP))
+				is_idle_conn = 1;
 		}
 		else if (!(h1c->flags & H1C_F_IS_BACK) && (h1c->state != H1_CS_RUNNING)) {
 			/* alive front connections waiting for a fully usable stream need a timeout. */
@@ -954,6 +968,8 @@ static struct h1s *h1s_new(struct h1c *h1c)
 	}
 	h1s->h1c = h1c;
 	h1c->h1s = h1s;
+	/* must be done here since decremented by h1s_destroy() */
+	HA_ATOMIC_INC(&h1c->px_counters->open_streams);
 	h1s->sess = NULL;
 	h1s->sd = NULL;
 	h1s->flags = H1S_F_WANT_KAL;
@@ -966,6 +982,10 @@ static struct h1s *h1s_new(struct h1c *h1c)
 
 	h1m_init_res(&h1s->res);
 	h1s->res.flags |= (H1_MF_NO_PHDR|H1_MF_CLEAN_CONN_HDR);
+
+	/* set hardening bits from the bind_conf or server profile */
+	http_reset_hardening_check(&h1s->hdng_chk);
+	h1s->hdng_chk.rules = h1c->hdng_prf->mask;
 
 	h1s->status = 0;
 	h1s->meth   = HTTP_METH_OTHER;
@@ -1018,7 +1038,6 @@ static struct h1s *h1c_frt_stream_new(struct h1c *h1c, struct stconn *sc, struct
 	if (h1c->px->options2 & PR_O2_REQBUG_OK)
 		h1s->req.err_pos = -1;
 
-	HA_ATOMIC_INC(&h1c->px_counters->open_streams);
 	HA_ATOMIC_INC(&h1c->px_counters->total_streams);
 
 	h1c->idle_exp = TICK_ETERNITY;
@@ -1058,7 +1077,6 @@ static struct h1s *h1c_bck_stream_new(struct h1c *h1c, struct stconn *sc, struct
 	if (h1c->px->options2 & PR_O2_RSPBUG_OK)
 		h1s->res.err_pos = -1;
 
-	HA_ATOMIC_INC(&h1c->px_counters->open_streams);
 	HA_ATOMIC_INC(&h1c->px_counters->total_streams);
 
 	TRACE_STATE("created new H1 back stream", H1_EV_H1S_NEW, h1c->conn, h1s);
@@ -1075,8 +1093,13 @@ static void h1s_destroy(struct h1s *h1s)
 {
 	if (h1s) {
 		struct h1c *h1c = h1s->h1c;
+		/* after a mux upgrade (e.g. H1 to H2), the connection does not
+		 * belong to us anymore and must not be passed to traces.
+		 */
+		struct connection *conn = (h1c->conn && h1c->conn->ctx == h1c) ? h1c->conn : NULL;
+		int short_clen = 0;
 
-		TRACE_POINT(H1_EV_H1S_END, h1c->conn, h1s);
+		TRACE_POINT(H1_EV_H1S_END, conn, h1s);
 		h1c->h1s = NULL;
 
 		if (h1s->subs)
@@ -1084,23 +1107,39 @@ static void h1s_destroy(struct h1s *h1s)
 
 		h1_release_buf(h1c, &h1s->rxbuf);
 
-		h1c->flags &= ~(H1C_F_WANT_FASTFWD|
+		h1c->flags &= ~(H1C_F_WANT_FASTFWD|H1C_F_CANT_FASTFWD|
 				H1C_F_OUT_FULL|H1C_F_OUT_ALLOC|H1C_F_OUT_MAYALLOC|
 				H1C_F_IN_SALLOC|H1C_F_IN_SMAYALLOC|
 				H1C_F_CO_MSG_MORE|H1C_F_CO_STREAMER);
 
+		/*
+		 * If we reached the end of the stream and sent less bits than
+		 * announced in Content-Length, we can't add the connection
+		 * to the idle pool, as the peer will expect more. Just flag
+		 * the connection in error if there is nothing left to send,
+		 * otherwise the connection will be closed once everything
+		 * has been sent.
+		 */
+		if ((h1s->req.curr_len && !(h1s->flags & H1S_F_BODYLESS_REQ)) ||
+		    (h1s->res.curr_len && !(h1s->flags & H1S_F_BODYLESS_RESP))) {
+			short_clen = 1;
+			if (!b_data(&h1c->obuf))
+				h1c->flags |= H1C_F_ERROR;
+		}
+
 		if (!(h1c->flags & (H1C_F_EOS|H1C_F_ERR_PENDING|H1C_F_ERROR|H1C_F_ABRT_PENDING|H1C_F_ABRTED)) &&  /* No error/read0/abort */
+		    !short_clen &&                                                           /* no truncated message */
 		    h1_is_alive(h1c) &&                                                      /* still alive */
 		    (h1s->flags & H1S_F_WANT_KAL) &&                                         /* K/A possible */
 		    h1s->req.state == H1_MSG_DONE && h1s->res.state == H1_MSG_DONE) {        /* req/res in DONE state */
 			h1c->state = H1_CS_IDLE;
 			h1c->flags |= H1C_F_WAIT_NEXT_REQ;
 			h1c->req_count++;
-			TRACE_STATE("set idle mode on h1c, waiting for the next request", H1_EV_H1C_ERR, h1c->conn, h1s);
+			TRACE_STATE("set idle mode on h1c, waiting for the next request", H1_EV_H1C_ERR, conn, h1s);
 		}
 		else {
 			h1_close(h1c);
-			TRACE_STATE("close h1c", H1_EV_H1S_END, h1c->conn, h1s);
+			TRACE_STATE("close h1c", H1_EV_H1S_END, conn, h1s);
 		}
 
 		HA_ATOMIC_DEC(&h1c->px_counters->open_streams);
@@ -1168,10 +1207,17 @@ static int h1s_finish_detach(struct h1s *h1s)
 	sess = h1s->sess;
 	h1c = h1s->h1c;
 
-	sess->accept_date = date;
-	sess->accept_ts   = now_ns;
-	sess->t_handshake = 0;
-	sess->t_idle      = -1;
+	/* Prepare the timing information for the next request on a frontend
+	 * connection. On the backend side, <sess> is the client's session,
+	 * which may be shared by several streams (H2/H3), it must not be
+	 * touched.
+	 */
+	if (!(h1c->flags & H1C_F_IS_BACK)) {
+		sess->accept_date = date;
+		sess->accept_ts   = now_ns;
+		sess->t_handshake = 0;
+		sess->t_idle      = -1;
+	}
 
 	is_not_first = h1s->flags & H1S_F_NOT_FIRST;
 	h1s_destroy(h1s);
@@ -1298,6 +1344,8 @@ static int h1_init(struct connection *conn, struct proxy *proxy, struct session 
 	struct h1c *h1c;
 	struct task *t = NULL;
 	void *conn_ctx = conn->ctx;
+	const struct listener *li;
+	const struct server *srv;
 
 	TRACE_ENTER(H1_EV_H1C_NEW);
 
@@ -1319,6 +1367,21 @@ static int h1_init(struct connection *conn, struct proxy *proxy, struct session 
 	h1c->req_count = 0;
 	h1c->term_evts_log = 0;
 	h1c->glitches = 0;
+
+	srv = objt_server(conn->target);
+	li = objt_listener(conn->target);
+	if (srv)
+		h1c->hdng_prf = srv->hdng_prf;
+	else if (li)
+		h1c->hdng_prf = li->bind_conf->hdng_prf;
+
+	/* "auto": untrusted for non-local otherwise trusted */
+	if (!h1c->hdng_prf) {
+		if (conn_get_src(conn) && is_ip_untrusted(conn->src))
+			h1c->hdng_prf = &http_hardening_untrusted;
+		else
+			h1c->hdng_prf = &http_hardening_trusted;
+	}
 
 	LIST_INIT(&h1c->buf_wait.list);
 	h1c->wait_event.tasklet = tasklet_new();
@@ -1735,32 +1798,19 @@ static void h1_process_output_conn_mode(struct h1s *h1s, struct h1m *h1m, struct
 		h1_update_res_conn_value(h1s, h1m, conn_val);
 }
 
-/* Try to adjust the case of the message header name using the global map
- * <hdrs_map>.
+/* Depending on the proxy options, return the global map to use to adjust the
+ * case of the message headers if conversion must be performed, or NULL.
  */
-static void h1_adjust_case_outgoing_hdr(struct h1s *h1s, struct h1m *h1m, struct ist *name)
+static struct h1_hdrs_map *h1_get_hdrs_map(struct h1c *h1c, int isresp)
 {
-	struct ebpt_node *node;
-	struct h1_hdr_entry *entry;
-
-	/* No entry in the map, do nothing */
-	if (eb_is_empty(&hdrs_map.map))
-		return;
-
 	/* No conversion for the request headers */
-	if (!(h1m->flags & H1_MF_RESP) && !(h1s->h1c->px->options2 & PR_O2_H1_ADJ_BUGSRV))
-		return;
-
+	if (!isresp && !(h1c->px->options2 & PR_O2_H1_ADJ_BUGSRV))
+		return NULL;
 	/* No conversion for the response headers */
-	if ((h1m->flags & H1_MF_RESP) && !(h1s->h1c->px->options2 & PR_O2_H1_ADJ_BUGCLI))
-		return;
+	if (isresp && !(h1c->px->options2 & PR_O2_H1_ADJ_BUGCLI))
+		return NULL;
 
-	node = ebis_lookup_len(&hdrs_map.map, name->ptr, name->len);
-	if (!node)
-		return;
-	entry = container_of(node, struct h1_hdr_entry, node);
-	name->ptr = entry->name.ptr;
-	name->len = entry->name.len;
+	return &hdrs_map;
 }
 
 /* Append the description of what is present in error snapshot <es> into <out>.
@@ -1936,25 +1986,23 @@ static int h1_search_websocket_key(struct h1s *h1s, struct h1m *h1m, struct htx 
 	struct htx_blk *blk;
 	enum htx_blk_type type;
 	struct ist n, v;
-	int ws_key_found = 0, idx;
+	int ws_key_found = 0;
 
-	idx = htx_get_head(htx); // returns the SL that we skip
-	while ((idx = htx_get_next(htx, idx)) != -1) {
-		blk = htx_get_blk(htx, idx);
+	/* Loop backward on the message that was just parsed. because interim
+	 * responses (1xx) may still be present before it.
+	 */
+	for (blk = htx_get_tail_blk(htx); blk; blk = htx_get_prev_blk(htx, blk)) {
 		type = htx_get_blk_type(blk);
-
-		if (type == HTX_BLK_UNUSED)
-			continue;
-
-		if (type != HTX_BLK_HDR)
+		if (type == HTX_BLK_REQ_SL || type == HTX_BLK_RES_SL)
 			break;
+		if (type != HTX_BLK_HDR)
+			continue;
 
 		n = htx_get_blk_name(htx, blk);
 		v = htx_get_blk_value(htx, blk);
 
 		/* Websocket key is base64 encoded of 16 bytes */
-		if (isteqi(n, ist("sec-websocket-key")) && v.len == 24 &&
-		    !(h1m->flags & H1_MF_RESP)) {
+		if (!(h1m->flags & H1_MF_RESP) && isteqi(n, ist("sec-websocket-key")) && v.len == 24) {
 			/* Copy the key on request side
 			 * we might need it if the server is using h2 and does
 			 * not provide the response
@@ -1963,8 +2011,7 @@ static int h1_search_websocket_key(struct h1s *h1s, struct h1m *h1m, struct htx 
 			ws_key_found = 1;
 			break;
 		}
-		else if (isteqi(n, ist("sec-websocket-accept")) &&
-		         h1m->flags & H1_MF_RESP) {
+		else if ((h1m->flags & H1_MF_RESP) && isteqi(n, ist("sec-websocket-accept"))) {
 			/* Need to verify the response key if the input was
 			 * generated by haproxy
 			 */
@@ -2070,8 +2117,12 @@ static size_t h1_handle_headers(struct h1s *h1s, struct h1m *h1m, struct htx *ht
 		if (!ws_ret) {
 			h1_capture_bad_message(h1s->h1c, h1s, h1m, buf);
 
-			if ((!(h1m->flags & H1_MF_RESP) && !(h1s->h1c->px->options2 & PR_O2_REQBUG_OK)) ||
-			    ((h1m->flags & H1_MF_RESP) && !(h1s->h1c->px->options2 & PR_O2_RSPBUG_OK))) {
+			if ((!(h1m->flags & H1_MF_RESP) &&
+			     (!(h1s->h1c->px->options2 & PR_O2_REQBUG_OK) ||
+			      !(global.acc_hreq_vio & (1U << HTTP_VIO_WEBSOCKET_KEY)))) ||
+			    ((h1m->flags & H1_MF_RESP) &&
+			     (!(h1s->h1c->px->options2 & PR_O2_RSPBUG_OK) ||
+			      !(global.acc_hres_vio & (1U << HTTP_VIO_WEBSOCKET_KEY))))) {
 				htx->flags |= HTX_FL_PARSING_ERROR;
 				h1s->flags |= H1S_F_PARSING_ERROR;
 				TRACE_ERROR("missing/invalid websocket key, reject H1 message",
@@ -2228,7 +2279,10 @@ static size_t h1_process_demux(struct h1c *h1c, struct buffer *buf, size_t count
 
 		if (h1m->state <= H1_MSG_LAST_LF) {
 			TRACE_PROTO("parsing message headers", H1_EV_RX_DATA|H1_EV_RX_HDRS, h1c->conn, h1s);
+			http_hdng_chk = h1s->hdng_chk;
 			ret = h1_handle_headers(h1s, h1m, htx, &h1c->ibuf, &total, count);
+			h1s->hdng_chk = http_hdng_chk;
+			http_reset_hardening_check(&http_hdng_chk);
 			if (!ret)
 				break;
 
@@ -2239,6 +2293,8 @@ static size_t h1_process_demux(struct h1c *h1c, struct buffer *buf, size_t count
 			    h1s->status < 200 && (h1s->status == 100 || h1s->status >= 102)) {
 				h1m_init_res(&h1s->res);
 				h1m->flags |= (H1_MF_NO_PHDR|H1_MF_CLEAN_CONN_HDR);
+				if (h1c->px->options2 & PR_O2_RSPBUG_OK)
+					h1m->err_pos = -1;
 				TRACE_STATE("1xx response rcvd", H1_EV_RX_DATA|H1_EV_RX_HDRS, h1c->conn, h1s);
 			}
 		}
@@ -2253,7 +2309,10 @@ static size_t h1_process_demux(struct h1c *h1c, struct buffer *buf, size_t count
 		}
 		else if (h1m->state == H1_MSG_TRAILERS) {
 			TRACE_PROTO("parsing message trailers", H1_EV_RX_DATA|H1_EV_RX_TLRS, h1c->conn, h1s);
+			http_hdng_chk = h1s->hdng_chk;
 			ret = h1_handle_trailers(h1s, h1m, htx, &h1c->ibuf, &total, count);
+			h1s->hdng_chk = http_hdng_chk;
+			http_reset_hardening_check(&http_hdng_chk);
 			if (h1m->state != H1_MSG_DONE)
 				break;
 
@@ -2465,8 +2524,16 @@ static size_t h1_process_demux(struct h1c *h1c, struct buffer *buf, size_t count
 
   err:
 	htx_to_buf(htx, buf);
-	se_fl_set(h1s->sd, SE_FL_ERROR);
-	TRACE_DEVEL("leaving on error", H1_EV_RX_DATA|H1_EV_STRM_ERR, h1c->conn, h1s);
+	if (h1c->state < H1_CS_RUNNING) {
+		/* The mux owns the error: report it to release the SE. */
+		se_fl_set(h1s->sd, SE_FL_ERROR);
+		TRACE_DEVEL("leaving on error, SE released", H1_EV_RX_DATA|H1_EV_STRM_ERR, h1c->conn, h1s);
+	}
+	else {
+		/* The app layer owns the error via htx flags: report EOI/EOS */
+		se_fl_set(h1s->sd, SE_FL_EOI|SE_FL_EOS);
+		TRACE_DEVEL("leaving on error, EOI/EOS reported to the SE", H1_EV_RX_DATA|H1_EV_STRM_ERR, h1c->conn, h1s);
+	}
 	return 0;
 }
 
@@ -2492,10 +2559,6 @@ static size_t h1_make_reqline(struct h1s *h1s, struct h1m *h1m, struct htx *htx,
 			goto end;
 		type = htx_get_blk_type(blk);
 		sz = htx_get_blksz(blk);
-		if (type == HTX_BLK_UNUSED) {
-			htx_remove_blk(htx, blk);
-			continue;
-		}
 		if (type != HTX_BLK_REQ_SL || sz > count)
 			goto error;
 		break;
@@ -2582,11 +2645,6 @@ static size_t h1_make_stline(struct h1s *h1s, struct h1m *h1m, struct htx *htx, 
 
 		type = htx_get_blk_type(blk);
 		sz = htx_get_blksz(blk);
-
-		if (type == HTX_BLK_UNUSED) {
-			htx_remove_blk(htx, blk);
-			continue;
-		}
 		if (type != HTX_BLK_RES_SL || sz > count)
 			goto error;
 		break;
@@ -2616,10 +2674,21 @@ static size_t h1_make_stline(struct h1s *h1s, struct h1m *h1m, struct htx *htx, 
 		if (sl->flags & HTX_SL_F_XFER_ENC)
 			h1m->flags |= H1_MF_XFER_ENC;
 	}
+
 	if (h1s->status < 200)
 		h1s->flags |= H1S_F_HAVE_O_CONN;
-	else if ((sl->flags & HTX_SL_F_BODYLESS_RESP) || h1s->status == 204 || h1s->status == 304)
+	else if (h1s->status == 204 || h1s->status == 304)
 		h1s->flags |= H1S_F_BODYLESS_RESP;
+
+	/* The chunked transfer-coding must not be used in a response to an
+	 * HTTP/1.0 request (RFC9112#6.1).
+	 */
+	if (!(h1s->req.flags & H1_MF_VER_11) && h1s->status >= 200 && !(h1m->flags & H1_MF_CLEN)) {
+		if (h1s->flags & H1S_F_BODYLESS_RESP)
+			h1m->flags &= ~(H1_MF_XFER_ENC|H1_MF_CHNK);
+		else
+			h1m->flags &= ~(H1_MF_XFER_LEN|H1_MF_XFER_ENC|H1_MF_CHNK);
+	}
 
 	h1m->state = H1_MSG_HDR_NAME;
 	ret += sz;
@@ -2650,10 +2719,13 @@ static size_t h1_make_stline(struct h1s *h1s, struct h1m *h1m, struct htx *htx, 
 static size_t h1_make_headers(struct h1s *h1s, struct h1m *h1m, struct htx *htx, size_t count)
 {
 	struct h1c *h1c = h1s->h1c;
+	struct h1_hdrs_map *hdrs_map = h1_get_hdrs_map(h1c, (h1m->flags & H1_MF_RESP));
 	struct htx_blk *blk;
 	struct buffer outbuf;
 	enum htx_blk_type type;
 	struct ist n, v;
+	unsigned long long body_len;
+	unsigned int hdr_flags;
 	uint32_t sz;
 	size_t ret = 0;
 
@@ -2672,6 +2744,12 @@ static size_t h1_make_headers(struct h1s *h1s, struct h1m *h1m, struct htx *htx,
 			if (sz > count)
 				goto error;
 
+			/* H1S flags to set once the header is emitted. They must
+			 * not be set before, because if the header does not fit,
+			 * it is processed again on the next call.
+			 */
+			hdr_flags = 0;
+
 			n = htx_get_blk_name(htx, blk);
 			v = htx_get_blk_value(htx, blk);
 
@@ -2687,10 +2765,10 @@ static size_t h1_make_headers(struct h1s *h1s, struct h1m *h1m, struct htx *htx,
 				if (h1s->flags & H1S_F_HAVE_CHNK)
 					goto nextblk;
 				v = ist("chunked");
-				h1s->flags |= H1S_F_HAVE_CHNK;
+				hdr_flags = H1S_F_HAVE_CHNK;
                         }
 			else if (isteq(n, ist("content-length"))) {
-				unsigned long long body_len = h1m->body_len;
+				body_len = h1m->body_len;
 
 				/* Report error for invalid content-length.
 				 * Skip custom content-length headers except "content-length: 0"
@@ -2704,8 +2782,7 @@ static size_t h1_make_headers(struct h1s *h1s, struct h1m *h1m, struct htx *htx,
 					goto nextblk;
 				if (h1s->flags & H1S_F_HAVE_CLEN)
 					goto nextblk;
-				h1m->curr_len = h1m->body_len = body_len;
-				h1s->flags |= H1S_F_HAVE_CLEN;
+				hdr_flags = H1S_F_HAVE_CLEN;
 			}
 			else if (isteq(n, ist("connection"))) {
 				/* copy the value because it can be modified, but the HTX blocks will not */
@@ -2742,18 +2819,17 @@ static size_t h1_make_headers(struct h1s *h1s, struct h1m *h1m, struct htx *htx,
 			    isteqi(n, h1c->px->server_id_hdr_name))
 				goto nextblk;
 
-			/* Try to adjust the case of the header name */
-			if (h1c->px->options2 & (PR_O2_H1_ADJ_BUGCLI|PR_O2_H1_ADJ_BUGSRV))
-				h1_adjust_case_outgoing_hdr(h1s, h1m, &n);
-			if (!h1_format_htx_hdr(n, v, &outbuf))
+			if (!h1_format_htx_hdr(n, v, &outbuf, hdrs_map))
 				goto full;
+
+			if (hdr_flags & H1S_F_HAVE_CLEN)
+				h1m->curr_len = h1m->body_len = body_len;
+			h1s->flags |= hdr_flags;
 		}
 		else if (type == HTX_BLK_EOH) {
 			h1m->state = H1_MSG_LAST_LF;
 			break; /* Do not consume this block */
                 }
-		else if (type == HTX_BLK_UNUSED)
-			goto nextblk;
 		else
 			goto error;
 
@@ -2792,6 +2868,7 @@ static size_t h1_make_headers(struct h1s *h1s, struct h1m *h1m, struct htx *htx,
 static size_t h1_make_eoh(struct h1s *h1s, struct h1m *h1m, struct htx *htx, size_t count)
 {
 	struct h1c *h1c = h1s->h1c;
+	struct h1_hdrs_map *hdrs_map = h1_get_hdrs_map(h1c, (h1m->flags & H1_MF_RESP));
 	struct htx_blk *blk;
 	struct buffer outbuf;
 	enum htx_blk_type type;
@@ -2808,9 +2885,6 @@ static size_t h1_make_eoh(struct h1s *h1s, struct h1m *h1m, struct htx *htx, siz
 
 		type = htx_get_blk_type(blk);
 		sz = htx_get_blksz(blk);
-
-                if (type == HTX_BLK_UNUSED)
-			continue;
 		if (type != HTX_BLK_EOH || sz > count)
 			goto error;
 		break;
@@ -2845,9 +2919,7 @@ static size_t h1_make_eoh(struct h1s *h1s, struct h1m *h1m, struct htx *htx, siz
 			else {
 				/* It is the request: Add "Content-Length: 0" header and skip payload */
 				struct ist n = ist("content-length");
-				if (h1c->px->options2 & (PR_O2_H1_ADJ_BUGCLI|PR_O2_H1_ADJ_BUGSRV))
-					h1_adjust_case_outgoing_hdr(h1s, h1m, &n);
-				if (!h1_format_htx_hdr(n, ist("0"), &outbuf))
+				if (!h1_format_htx_hdr(n, ist("0"), &outbuf, hdrs_map))
 					goto full;
 
 				h1m->flags = (h1m->flags & ~(H1_MF_XFER_ENC|H1_MF_CHNK)) | H1_MF_CLEN;
@@ -2874,7 +2946,7 @@ static size_t h1_make_eoh(struct h1s *h1s, struct h1m *h1m, struct htx *htx, siz
 			TRACE_STATE("force close mode (T-E + HTTP/1.0)", H1_EV_TX_DATA|H1_EV_TX_HDRS, h1s->h1c->conn, h1s);
 		}
 		else if ((h1m->flags & H1_MF_CLEN) && h1m->body_len != 0 &&
-			 htx_is_unique_blk(htx, blk) && (htx->flags & HTX_FL_EOM) &&
+			 (blk->flags & HTX_BLK_FL_EOM) &&
 			 (!(h1m->flags & H1_MF_RESP) || !(h1s->flags & H1S_F_BODYLESS_RESP))) {
 			/* C-L but no data for non-bodyless response or for a request: force close */
 			h1s->flags = (h1s->flags & ~H1S_F_WANT_MSK) | H1S_F_WANT_CLO;
@@ -2886,10 +2958,7 @@ static size_t h1_make_eoh(struct h1s *h1s, struct h1m *h1m, struct htx *htx, siz
 		v = ist("");
 		h1_process_output_conn_mode(h1s, h1m, &v);
 		if (v.len) {
-			/* Try to adjust the case of the header name */
-			if (h1c->px->options2 & (PR_O2_H1_ADJ_BUGCLI|PR_O2_H1_ADJ_BUGSRV))
-				h1_adjust_case_outgoing_hdr(h1s, h1m, &n);
-			if (!h1_format_htx_hdr(n, v, &outbuf))
+			if (!h1_format_htx_hdr(n, v, &outbuf, hdrs_map))
 				goto full;
 		}
 		h1s->flags |= H1S_F_HAVE_O_CONN;
@@ -2909,9 +2978,7 @@ static size_t h1_make_eoh(struct h1s *h1s, struct h1m *h1m, struct htx *htx, siz
 		/* chunking needed but header not seen */
 		n = ist("transfer-encoding");
 		v = ist("chunked");
-		if (h1c->px->options2 & (PR_O2_H1_ADJ_BUGCLI|PR_O2_H1_ADJ_BUGSRV))
-			h1_adjust_case_outgoing_hdr(h1s, h1m, &n);
-		if (!h1_format_htx_hdr(n, v, &outbuf))
+		if (!h1_format_htx_hdr(n, v, &outbuf, hdrs_map))
 			goto full;
 		TRACE_STATE("add \"Transfer-Encoding: chunked\"", H1_EV_TX_DATA|H1_EV_TX_HDRS, h1c->conn, h1s);
 		h1s->flags |= H1S_F_HAVE_CHNK;
@@ -2925,11 +2992,7 @@ static size_t h1_make_eoh(struct h1s *h1s, struct h1m *h1m, struct htx *htx, siz
 		if (srv) {
 			n = h1c->px->server_id_hdr_name;
 			v = ist(srv->id);
-
-			/* Try to adjust the case of the header name */
-			if (h1c->px->options2 & (PR_O2_H1_ADJ_BUGCLI|PR_O2_H1_ADJ_BUGSRV))
-				h1_adjust_case_outgoing_hdr(h1s, h1m, &n);
-			if (!h1_format_htx_hdr(n, v, &outbuf))
+			if (!h1_format_htx_hdr(n, v, &outbuf, hdrs_map))
 				goto full;
 		}
 		TRACE_STATE("add server name header", H1_EV_TX_DATA|H1_EV_TX_HDRS, h1c->conn, h1s);
@@ -2946,9 +3009,9 @@ static size_t h1_make_eoh(struct h1s *h1s, struct h1m *h1m, struct htx *htx, siz
                          */
 			h1_generate_random_ws_input_key(h1s->ws_key);
 
-			if (!h1_format_htx_hdr(ist("Sec-Websocket-Key"),
+			if (!h1_format_htx_hdr(ist("sec-websocket-key"),
 					       ist(h1s->ws_key),
-					       &outbuf)) {
+					       &outbuf, hdrs_map)) {
 				goto full;
 			}
 		}
@@ -2957,9 +3020,9 @@ static size_t h1_make_eoh(struct h1s *h1s, struct h1m *h1m, struct htx *htx, siz
 			char key[29];
 
 			h1_calculate_ws_output_key(h1s->ws_key, key);
-			if (!h1_format_htx_hdr(ist("Sec-Websocket-Accept"),
+			if (!h1_format_htx_hdr(ist("sec-websocket-accept"),
 					       ist(key),
-					       &outbuf)) {
+					       &outbuf, hdrs_map)) {
 				goto full;
 			}
 		}
@@ -2995,14 +3058,13 @@ static size_t h1_make_eoh(struct h1s *h1s, struct h1m *h1m, struct htx *htx, siz
 		/* 1xx response was sent, reset response processing */
 		h1m_init_res(h1m);
 		h1m->flags |= (H1_MF_NO_PHDR|H1_MF_CLEAN_CONN_HDR);
-		h1s->flags &= ~H1S_F_HAVE_O_CONN;
+		/* "content-length: 0" may have been emitted for the 1xx */
+		h1s->flags &= ~(H1S_F_HAVE_O_CONN|H1S_F_HAVE_CLEN|H1S_F_HAVE_CHNK);
 		TRACE_STATE("1xx response xferred", H1_EV_TX_DATA|H1_EV_TX_HDRS, h1c->conn, h1s);
 	}
-	else if (htx_is_unique_blk(htx, blk) &&
-		 ((htx->flags & HTX_FL_EOM) || ((h1m->flags & H1_MF_CLEN) && !h1m->curr_len))) {
-		/* EOM flag is set and it is the last block or there is no
-		 * payload. It cannot be removed now. We must emit the end of
-		 * the message first to be sure the output buffer is not full.
+	else if (blk->flags & HTX_BLK_FL_EOM) {
+		/* EOM flag is set. We must emit the end of the message first to
+		 * be sure the output buffer is not full.
 		 */
 		if ((h1m->flags & H1_MF_CHNK) && (!(h1m->flags & H1_MF_RESP) || !(h1s->flags & H1S_F_BODYLESS_RESP))) {
 			/* Send null-chunk except for bodyless responses */
@@ -3011,7 +3073,8 @@ static size_t h1_make_eoh(struct h1s *h1s, struct h1m *h1m, struct htx *htx, siz
 		}
 		else if (!chunk_memcat(&outbuf, "\r\n", 2))
 			goto full;
-		h1m->state = ((htx->flags & HTX_FL_EOM) ? H1_MSG_DONE : H1_MSG_TRAILERS);
+		h1s->flags |= H1S_F_EOM_SENT;
+		h1m->state = H1_MSG_DONE;
 	}
 	else {
 		if (!chunk_memcat(&outbuf, "\r\n", 2))
@@ -3081,7 +3144,7 @@ static size_t h1_make_data(struct h1s *h1s, struct h1m *h1m, struct buffer *buf,
 	    htx_get_blk_value(htx, blk).len == count &&
 	    b_size(&h1c->obuf) == b_size(buf)) {
 		void *old_area;
-		int eom = (htx->flags & HTX_FL_EOM);
+		int eom = (blk->flags & HTX_BLK_FL_EOM);
 
 		old_area = h1c->obuf.area;
 		h1c->obuf.area = buf->area;
@@ -3096,7 +3159,7 @@ static size_t h1_make_data(struct h1s *h1s, struct h1m *h1m, struct buffer *buf,
 
 		if (h1m->flags & H1_MF_CLEN) {
 			if (count > h1m->curr_len) {
-				COUNT_IF(1, "more payload than announced (0-copy)");
+				COUNT("more payload than announced (0-copy)");
 				TRACE_ERROR("more payload than announced",
 					    H1_EV_TX_DATA|H1_EV_STRM_ERR|H1_EV_H1C_ERR|H1_EV_H1S_ERR, h1c->conn, h1s);
 				goto error;
@@ -3120,7 +3183,7 @@ static size_t h1_make_data(struct h1s *h1s, struct h1m *h1m, struct buffer *buf,
 			/* If is a new chunk, prepend the chunk size */
 			if (h1m->state == H1_MSG_CHUNK_CRLF || h1m->state == H1_MSG_CHUNK_SIZE) {
 				if (h1m->curr_len) {
-					COUNT_IF(1, "chunk bigger than announced (0-copy)");
+					COUNT("chunk bigger than announced (0-copy)");
 					TRACE_ERROR("chunk bigger than announced",
 						    H1_EV_TX_DATA|H1_EV_STRM_ERR|H1_EV_H1C_ERR|H1_EV_H1S_ERR, h1c->conn, h1s);
 					goto error;
@@ -3138,6 +3201,12 @@ static size_t h1_make_data(struct h1s *h1s, struct h1m *h1m, struct buffer *buf,
 				h1m->state = H1_MSG_DATA;
 			}
 
+			if (count > h1m->curr_len) {
+				COUNT("chunk bigger than announced (0-copy)");
+				TRACE_ERROR("chunk bigger than announced",
+					    H1_EV_TX_DATA|H1_EV_STRM_ERR|H1_EV_H1C_ERR|H1_EV_H1S_ERR, h1c->conn, h1s);
+				goto error;
+			}
 			h1m->curr_len -= count;
 
 			/* It is the end  of the chunk, append the CRLF */
@@ -3149,7 +3218,7 @@ static size_t h1_make_data(struct h1s *h1s, struct h1m *h1m, struct buffer *buf,
 			/* It is the end of the message, add the last chunk with the extra CRLF */
 			if (eom) {
 				if (h1m->curr_len) {
-					COUNT_IF(1, "chunk smaller than announced (0-copy)");
+					COUNT("chunk smaller than announced (0-copy)");
 					TRACE_ERROR("chunk smaller than announced",
 						    H1_EV_TX_DATA|H1_EV_STRM_ERR|H1_EV_H1C_ERR|H1_EV_H1S_ERR, h1c->conn, h1s);
 					goto error;
@@ -3174,7 +3243,7 @@ static size_t h1_make_data(struct h1s *h1s, struct h1m *h1m, struct buffer *buf,
 	/* Handle now case of CRLF at the end of a chun. */
 	if ((h1m->flags & H1_MF_CHNK) && h1m->state == H1_MSG_CHUNK_CRLF) {
 		if (h1m->curr_len) {
-			COUNT_IF(1, "chunk bigger than announced");
+			COUNT("chunk bigger than announced");
 			TRACE_ERROR("chunk bigger than announced",
 				    H1_EV_TX_DATA|H1_EV_STRM_ERR|H1_EV_H1C_ERR|H1_EV_H1S_ERR, h1c->conn, h1s);
 			goto error;
@@ -3196,7 +3265,7 @@ static size_t h1_make_data(struct h1s *h1s, struct h1m *h1m, struct buffer *buf,
 				/* Get the maximum amount of data we can xferred */
 				vlen = count;
 			}
-			else if (htx_is_unique_blk(htx, blk) && (htx->flags & HTX_FL_EOM)) {
+			else if (blk->flags & HTX_BLK_FL_EOM) {
 				/* It is the last block of this message. After this one,
 				 * only tunneled data may be forwarded. */
 				TRACE_DEVEL("last message block", H1_EV_TX_DATA|H1_EV_TX_BODY, h1c->conn, h1s);
@@ -3249,7 +3318,7 @@ static size_t h1_make_data(struct h1s *h1s, struct h1m *h1m, struct buffer *buf,
 
 			if (h1m->flags & H1_MF_CLEN) {
 				if (vlen > h1m->curr_len) {
-					COUNT_IF(1, "more payload than announced");
+					COUNT("more payload than announced");
 					TRACE_ERROR("more payload than announced",
 						    H1_EV_TX_DATA|H1_EV_STRM_ERR|H1_EV_H1C_ERR|H1_EV_H1S_ERR, h1c->conn, h1s);
 					goto error;
@@ -3266,7 +3335,7 @@ static size_t h1_make_data(struct h1s *h1s, struct h1m *h1m, struct buffer *buf,
 				}
 				if (last_data) {
 					if (h1m->curr_len) {
-						COUNT_IF(1, "chunk smaller than announced");
+						COUNT("chunk smaller than announced");
 						TRACE_ERROR("chunk smaller than announced",
 							    H1_EV_TX_DATA|H1_EV_STRM_ERR|H1_EV_H1C_ERR|H1_EV_H1S_ERR, h1c->conn, h1s);
 						goto error;
@@ -3286,6 +3355,12 @@ static size_t h1_make_data(struct h1s *h1s, struct h1m *h1m, struct buffer *buf,
 				 */
 			}
 			else if (h1m->flags & H1_MF_CHNK) {
+				if (h1m->curr_len) {
+					COUNT("chunk smaller than announced");
+					TRACE_ERROR("chunk smaller than announced",
+						    H1_EV_TX_DATA|H1_EV_STRM_ERR|H1_EV_H1C_ERR|H1_EV_H1S_ERR, h1c->conn, h1s);
+					goto error;
+				}
 				/* Emit last chunk for chunked messages only */
 				if (!chunk_memcat(&outbuf, "0\r\n", 3))
                                         goto full;
@@ -3293,8 +3368,32 @@ static size_t h1_make_data(struct h1s *h1s, struct h1m *h1m, struct buffer *buf,
 			h1m->state = H1_MSG_TRAILERS;
 			break;
 		}
-		else if (type == HTX_BLK_UNUSED)
-			goto nextblk;
+		else if (type == HTX_BLK_NOOP) {
+			/* Consume the NOOP block, nothing is emitted. If it
+			 * carries the EOM flag, the end of the message is
+			 * reported, exactly like a last DATA block.
+			 */
+			if (blk->flags & HTX_BLK_FL_EOM) {
+				if ((!(h1m->flags & H1_MF_RESP) && (h1s->flags & H1S_F_BODYLESS_REQ)) ||
+				    ((h1m->flags & H1_MF_RESP) && (h1s->flags & H1S_F_BODYLESS_RESP))) {
+					last_data = 1;
+				}
+				else if (h1m->flags & H1_MF_CHNK) {
+					if (h1m->curr_len) {
+						COUNT("chunk smaller than announced");
+						TRACE_ERROR("chunk smaller than announced",
+							    H1_EV_TX_DATA|H1_EV_STRM_ERR|H1_EV_H1C_ERR|H1_EV_H1S_ERR, h1c->conn, h1s);
+						goto error;
+					}
+					/* Emit the last chunk for chunked messages */
+					if (!chunk_memcat(&outbuf, "0\r\n\r\n", 5))
+						goto full;
+					last_data = 1;
+				}
+				else
+					last_data = 1;
+			}
+		}
 		else
 			goto error;
 
@@ -3309,14 +3408,21 @@ static size_t h1_make_data(struct h1s *h1s, struct h1m *h1m, struct buffer *buf,
 				goto full;
 		}
 
-		if (last_data)
+		if (last_data) {
 			h1m->state = H1_MSG_DONE;
+			break;
+		}
 	}
 
   copy:
 	TRACE_PROTO("H1 message payload data xferred", H1_EV_TX_DATA|H1_EV_TX_BODY, h1c->conn, h1s, 0, (size_t[]){ret});
 	b_add(&h1c->obuf, outbuf.data);
   end:
+	if (h1m->state == H1_MSG_DONE) {
+		/* MSG_DONE here means EOM was seen */
+		h1s->flags |= H1S_F_EOM_SENT;
+	}
+
 	TRACE_LEAVE(H1_EV_TX_DATA|H1_EV_TX_BODY, h1c->conn, h1s, htx, (size_t[]){ret});
 	return ret;
   full:
@@ -3364,7 +3470,7 @@ static size_t h1_make_tunnel(struct h1s *h1s, struct h1m *h1m, struct buffer *bu
 	 */
 	if (!b_data(&h1c->obuf) &&
 	    htx_nbblks(htx) == 1 &&
-	    htx_get_blk_type(blk) == HTX_BLK_DATA &&
+	    htx_get_blk_type(blk) == HTX_BLK_RAW_DATA &&
 	    htx_get_blksz(blk) == count &&
 	    b_size(&h1c->obuf) == b_size(buf)) {
 		void *old_area;
@@ -3396,7 +3502,7 @@ static size_t h1_make_tunnel(struct h1s *h1s, struct h1m *h1m, struct buffer *bu
 		sz = htx_get_blksz(blk);
 		vlen = sz;
 
-		if (type == HTX_BLK_DATA) {
+		if (type == HTX_BLK_RAW_DATA) {
 			if (vlen > count) {
 				/* Get the maximum amount of data we can xferred */
 				vlen = count;
@@ -3412,8 +3518,11 @@ static size_t h1_make_tunnel(struct h1s *h1s, struct h1m *h1m, struct buffer *bu
 			if (!h1_format_htx_data(v, &outbuf, 0))
 				goto full;
 		}
-		else if (type == HTX_BLK_UNUSED)
-			goto nextblk;
+		else if (type == HTX_BLK_NOOP) {
+			/* Consume the NOOP block, nothing is emitted. But EOM flag is unexpected */
+			if (blk->flags & HTX_BLK_FL_EOM)
+				goto error;
+		}
 		else
 			goto error;
 
@@ -3458,6 +3567,7 @@ static size_t h1_make_tunnel(struct h1s *h1s, struct h1m *h1m, struct buffer *bu
 static size_t h1_make_trailers(struct h1s *h1s, struct h1m *h1m, struct htx *htx, size_t count)
 {
 	struct h1c *h1c = h1s->h1c;
+	struct h1_hdrs_map *hdrs_map = h1_get_hdrs_map(h1c, (h1m->flags & H1_MF_RESP));
 	struct htx_blk *blk;
 	struct buffer outbuf;
 	enum htx_blk_type type;
@@ -3494,10 +3604,14 @@ static size_t h1_make_trailers(struct h1s *h1s, struct h1m *h1m, struct htx *htx
 			n = htx_get_blk_name(htx, blk);
 			v = htx_get_blk_value(htx, blk);
 
-			/* Try to adjust the case of the header name */
-			if (h1c->px->options2 & (PR_O2_H1_ADJ_BUGCLI|PR_O2_H1_ADJ_BUGSRV))
-				h1_adjust_case_outgoing_hdr(h1s, h1m, &n);
-			if (!h1_format_htx_hdr(n, v, &outbuf))
+			/* Skip the trailer if the same name is used to add the
+			 * server name, like it is done for the headers.
+			 */
+			if (!(h1m->flags & H1_MF_RESP) && isttest(h1c->px->server_id_hdr_name) &&
+			    isteqi(n, h1c->px->server_id_hdr_name))
+				goto nextblk;
+
+			if (!h1_format_htx_hdr(n, v, &outbuf, hdrs_map))
 				goto full;
 		}
 		else if (type == HTX_BLK_EOT) {
@@ -3514,16 +3628,26 @@ static size_t h1_make_trailers(struct h1s *h1s, struct h1m *h1m, struct htx *htx
 					    H1_EV_TX_DATA|H1_EV_TX_TLRS, h1c->conn, h1s);
 			}
 			h1m->state = H1_MSG_DONE;
+			if (blk->flags & HTX_BLK_FL_EOM)
+				h1s->flags |= H1S_F_EOM_SENT;
 		}
-		else if (type == HTX_BLK_UNUSED)
-			goto nextblk;
-		else
-			goto error;
+		else if (type == HTX_BLK_NOOP) {
+			/* Consume the NOOP block, nothing is emitted. EOM is unexpected for chunked messages */
+			if (blk->flags & HTX_BLK_FL_EOM) {
+				if (h1m->flags & H1_MF_CHNK)
+					goto error;
+				h1m->state = H1_MSG_DONE;
+				h1s->flags |= H1S_F_EOM_SENT;
+			}
+		}
 
 	  nextblk:
 		ret += sz;
 		count -= sz;
 		blk = htx_remove_blk(htx, blk);
+
+		if (h1m->state == H1_MSG_DONE)
+			break;
 	}
 
   copy:
@@ -3568,11 +3692,11 @@ static size_t h1_make_chunk(struct h1s *h1s, struct h1m * h1m, size_t len)
 		b_slow_realign(&h1c->obuf, trash.area, b_data(&h1c->obuf));
 	outbuf = b_make(b_tail(&h1c->obuf), b_contig_space(&h1c->obuf), 0, 0);
 
-	if (h1m->state == H1_MSG_CHUNK_CRLF) {
-		if (!chunk_memcat(&outbuf, "\r\n", 2))
-			goto full;
-		h1m->state = H1_MSG_CHUNK_SIZE;
-	}
+	/* Note: <outbuf> is only committed on success, so the message state
+	 * must not change before.
+	 */
+	if (h1m->state == H1_MSG_CHUNK_CRLF && !chunk_memcat(&outbuf, "\r\n", 2))
+		goto full;
 	if (!h1_append_chunk_size(&outbuf, len))
 		goto full;
 
@@ -3588,6 +3712,77 @@ end:
 full:
 	TRACE_STATE("h1c obuf full", H1_EV_TX_DATA|H1_EV_H1S_BLK, h1c->conn, h1s);
 	h1c->flags |= H1C_F_OUT_FULL;
+	goto end;
+}
+
+/* Process HTX blocks in DONE state. There is noting more to send here but some
+ * blocks may still be there: NOOP blocks, but only one can carry the EOM flag,
+ * or RAW_DATA blocks after a tunnel rejection (on backend side, EOM seen and
+ * response in done state). All other blocks are rejected with an error.
+ * Return the number of bytes consumed, at most <count>, or zero if nothing was
+ * done or on error.
+ */
+static size_t h1_make_done(struct h1s *h1s, struct htx *htx, size_t count)
+{
+	struct h1c *h1c = h1s->h1c;
+	struct htx_blk *blk;
+	enum htx_blk_type type;
+	uint32_t sz;
+	size_t ret = 0;
+
+	TRACE_ENTER(H1_EV_TX_DATA|H1_EV_TX_BODY, h1c->conn, h1s, htx, (size_t[]){count});
+
+	blk = htx_get_head_blk(htx);
+
+	while (blk && count) {
+		uint32_t vlen;
+
+		type = htx_get_blk_type(blk);
+		sz = htx_get_blksz(blk);
+		vlen = sz;
+
+		if (type == HTX_BLK_NOOP) {
+			if (blk->flags & HTX_BLK_FL_EOM) {
+				if (h1s->flags & H1S_F_EOM_SENT)
+					goto error;
+				h1s->flags |= H1S_F_EOM_SENT;
+			}
+		}
+		else if (type == HTX_BLK_RAW_DATA) {
+			if (!(h1c->flags & H1C_F_IS_BACK) ||
+			    !(h1s->flags & H1S_F_EOM_SENT) ||
+			    h1s->res.state != H1_MSG_DONE)
+				goto error;
+
+			if (vlen > count)
+				vlen = count;
+			TRACE_PROTO("H1 tunneled data skipped", H1_EV_TX_DATA|H1_EV_TX_BODY, h1c->conn, h1s, htx, (size_t[]){ret});
+		}
+		else
+			goto error;
+
+		ret += vlen;
+		count -= vlen;
+		if (sz == vlen)
+			blk = htx_remove_blk(htx, blk);
+		else {
+			htx_cut_data_blk(htx, blk, vlen);
+			break;
+		}
+	}
+
+
+  end:
+	TRACE_LEAVE(H1_EV_TX_DATA|H1_EV_TX_BODY, h1c->conn, h1s, htx, (size_t[]){ret});
+	return ret;
+
+  error:
+	ret = 0;
+	htx->flags |= HTX_FL_PROCESSING_ERROR;
+	h1s->flags |= H1S_F_PROCESSING_ERROR;
+	se_fl_set(h1s->sd, SE_FL_ERROR);
+	TRACE_ERROR("processing error in done state",
+		    H1_EV_TX_DATA|H1_EV_STRM_ERR|H1_EV_H1C_ERR|H1_EV_H1S_ERR, h1c->conn, h1s);
 	goto end;
 }
 
@@ -3661,8 +3856,8 @@ static size_t h1_process_mux(struct h1c *h1c, struct buffer *buf, size_t count)
 				break;
 
 			case H1_MSG_DONE:
-				TRACE_STATE("unexpected data xferred in done state", H1_EV_TX_DATA|H1_EV_H1C_ERR|H1_EV_H1S_ERR, h1c->conn, h1s);
-				__fallthrough;
+				ret = h1_make_done(h1s, htx, count);
+				break;
 
 			default:
 				ret = 0;
@@ -3707,11 +3902,14 @@ static size_t h1_process_mux(struct h1c *h1c, struct buffer *buf, size_t count)
 	/* Both the request and the response reached the DONE state. So set EOI
 	 * flag on the conn-stream. Most of time, the flag will already be set,
 	 * except for protocol upgrades. Report an error if data remains blocked
-	 * in the output buffer.
+	 * in the output buffer, except for raw request data after an aborted
+	 * tunnel: these may remain because of <count> or output congestion and
+	 * will be skipped on a later call.
 	 */
 	if (h1s->req.state == H1_MSG_DONE && h1s->res.state == H1_MSG_DONE) {
 		se_fl_set(h1s->sd, SE_FL_EOI);
-		if (!htx_is_empty(htx)) {
+		if (!htx_is_empty(htx) &&
+		    (!(h1c->flags & H1C_F_IS_BACK) || htx_get_blk_type(htx_get_head_blk(htx)) != HTX_BLK_RAW_DATA)) {
 			htx->flags |= HTX_FL_PROCESSING_ERROR;
 			h1s->flags |= H1S_F_PROCESSING_ERROR;
 			se_fl_set(h1s->sd, SE_FL_ERROR);
@@ -3776,6 +3974,7 @@ static void h1_alert(struct h1s *h1s)
 static int h1_send_error(struct h1c *h1c)
 {
 	struct buffer *errmsg = NULL;
+	struct h1_hdrs_map *hdrs_map = h1_get_hdrs_map(h1c, 1);
 	int rc = http_get_status_idx(h1c->errcode);
 	int ret = 0;
 
@@ -3794,6 +3993,9 @@ static int h1_send_error(struct h1c *h1c)
 		errmsg = h1c->px->replies[rc]->body.errmsg;
 	}
 
+	if (!errmsg)
+		errmsg = &http_err_chunks[rc];
+
 	if (h1c->flags & (H1C_F_OUT_ALLOC|H1C_F_OUT_FULL)) {
 		h1c->flags |= H1C_F_ABRT_PENDING;
 		goto out;
@@ -3804,10 +4006,8 @@ static int h1_send_error(struct h1c *h1c)
 		TRACE_STATE("waiting for h1c obuf allocation", H1_EV_H1C_ERR|H1_EV_H1C_BLK, h1c->conn);
 		goto out;
 	}
-	if (errmsg)
-		ret = h1_format_htx_msg(htxbuf(errmsg), &h1c->obuf);
-	else
-		ret = b_istput(&h1c->obuf, ist(http_err_msgs[rc]));
+
+	ret = h1_format_htx_msg(htxbuf(errmsg), &h1c->obuf, hdrs_map);
 	if (unlikely(ret <= 0)) {
 		if (!ret) {
 			h1c->flags |= (H1C_F_OUT_FULL|H1C_F_ABRT_PENDING);
@@ -3820,13 +4020,20 @@ static int h1_send_error(struct h1c *h1c)
 		}
 	}
 
+  out_abort:
 	if (h1c->state == H1_CS_EMBRYONIC) {
 		BUG_ON(h1c->h1s == NULL || h1s_sc(h1c->h1s) != NULL);
 		TRACE_DEVEL("Abort embryonic H1S", H1_EV_H1C_ERR, h1c->conn, h1c->h1s);
+		/* The request was never forwarded, so a content-length
+		 * that may have been parsed must not be considered as a
+		 * truncated payload by h1s_destroy(), otherwise the
+		 * connection is put in error and the error message is
+		 * never sent.
+		 */
+		h1c->h1s->req.curr_len = h1c->h1s->res.curr_len = 0;
 		h1s_destroy(h1c->h1s);
 	}
 
-  out_abort:
 	h1c->flags = (h1c->flags & ~(H1C_F_WAIT_NEXT_REQ|H1C_F_ABRT_PENDING)) | H1C_F_ABRTED;
 	h1_close(h1c);
   out:
@@ -4194,7 +4401,8 @@ static int h1_process(struct h1c * h1c)
 		 */
 		if (h1c->state != H1_CS_DRAINING &&
 		    b_isteq(&h1c->ibuf, 0, b_data(&h1c->ibuf), ist(H2_CONN_PREFACE)) > 0) {
-			if (!(h1c->flags & H1C_F_WAIT_NEXT_REQ) &&         /* First request */
+			if (!(h1c->flags & H1C_F_WAIT_NEXT_REQ) &&         /* First request (the flag is */
+			    !(h1s && (h1s->flags & H1S_F_NOT_FIRST)) &&    /*   moved to the h1s once created) */
 			    !(h1c->px->options2 & PR_O2_NO_H2_UPGRADE) &&  /* H2 upgrade supported by the proxy */
 			    !(conn->mux->flags & MX_FL_NO_UPG)) {          /* the current mux supports upgrades */
 				h1c->flags |= H1C_F_UPG_H2C;
@@ -4234,6 +4442,7 @@ static int h1_process(struct h1c * h1c)
 		if (h1s->sess->t_idle == -1)
 			h1s->sess->t_idle = ns_to_ms(now_ns - h1s->sess->accept_ts) - h1s->sess->t_handshake;
 
+	retry_parsing:
 		/* Get the stream rxbuf */
 		buf = h1_get_rxbuf(h1s);
 		if (!buf) {
@@ -4259,6 +4468,10 @@ static int h1_process(struct h1c * h1c)
 				TRACE_ERROR("parsing error detected", H1_EV_H1C_WAKE|H1_EV_H1C_ERR);
 			}
 			else {
+				/* When draining, if input data remain to parse, retry the parsing now the rxbuf was emptied */
+				if (h1c->state == H1_CS_DRAINING && (h1s->flags & H1S_F_RX_CONGESTED) && b_data(&h1c->ibuf))
+					goto retry_parsing;
+
 				TRACE_STATE("Incomplete message, subscribing", H1_EV_RX_DATA|H1_EV_H1C_BLK|H1_EV_H1C_WAKE, h1c->conn, h1s);
 				h1c->conn->xprt->subscribe(h1c->conn, h1c->conn->xprt_ctx, SUB_RETRY_RECV, &h1c->wait_event);
 			}
@@ -4273,10 +4486,13 @@ static int h1_process(struct h1c * h1c)
 	/* H1 connection must be released ASAP if:
 	 *  - an error occurred on the H1C or
 	 *  - a read0 was received or
-	 *  - a silent shutdown was emitted and all outgoing data sent
+	 *  - the connection is closing, all outgoing data sent and no more
+	 *    stream attached, unless a silent shutdown was requested (it must
+	 *    be released ASAP, even if a stream is still attached)
 	 */
 	if ((h1c->flags & (H1C_F_EOS|H1C_F_ERROR|H1C_F_ABRT_PENDING|H1C_F_ABRTED)) ||
-	    (h1c->state >= H1_CS_CLOSING && (h1c->flags & H1C_F_SILENT_SHUT) && !b_data(&h1c->obuf))) {
+	    (h1c->state >= H1_CS_CLOSING && !b_data(&h1c->obuf) &&
+	     (!h1c->h1s || (h1c->flags & H1C_F_SILENT_SHUT)))) {
 		if (h1c->state != H1_CS_RUNNING) {
 			/* No stream connector or upgrading */
 			if (h1c->state == H1_CS_IDLE)
@@ -4330,8 +4546,19 @@ static int h1_process(struct h1c * h1c)
 		BUG_ON(!h1c->h1s);
 		if (se_fl_test(h1c->h1s->sd, SE_FL_EOI)) {
 			if (h1s_must_shut_conn(h1c->h1s)) {
-				h1_shutw_conn(conn);
-				goto release;
+				/* The H1 stream is no longer needed but the
+				 * end of the response may still be pending
+				 * in the output buffer. In this case, wait
+				 * for it to be sent, h1_send() will perform
+				 * the shutdown.
+				 */
+				h1_close(h1c);
+				h1s_destroy(h1c->h1s);
+				if (!b_data(&h1c->obuf)) {
+					h1_shutw_conn(conn);
+					goto release;
+				}
+				goto end;
 			}
 			if (h1s_finish_detach(h1c->h1s) == -1)
 				goto released;
@@ -4346,8 +4573,11 @@ static int h1_process(struct h1c * h1c)
 	 */
 	if (!(h1c->flags & H1C_F_IS_BACK)) {
 		if (unlikely(h1c->px->flags & (PR_FL_DISABLED|PR_FL_STOPPED))) {
+			/* Note: an idle connection may still have the end of
+			 * the previous response to send.
+			 */
 			if (!(h1c->px->options & PR_O_IDLE_CLOSE_RESP) &&
-				h1c->flags & H1C_F_WAIT_NEXT_REQ) {
+			    (h1c->flags & H1C_F_WAIT_NEXT_REQ) && !b_data(&h1c->obuf)) {
 
 				int send_close = 1;
 				/* If a close-spread-time option is set, we want to avoid
@@ -4473,7 +4703,7 @@ struct task *h1_io_cb(struct task *t, void *ctx, unsigned int state)
 		ret = h1_send(h1c);
 	if (!(h1c->wait_event.events & SUB_RETRY_RECV))
 		ret |= h1_recv(h1c);
-	if (ret || b_data(&h1c->ibuf))
+	if (ret || b_data(&h1c->ibuf) || (h1c->flags & H1C_F_ABRT_PENDING))
 		ret = h1_process(h1c);
 
 	/* If we were in an idle list, we want to add it back into it,
@@ -4574,8 +4804,10 @@ struct task *h1_timeout_task(struct task *t, void *context, unsigned int state)
 			return t;
 		}
 
-		/* Try to send an error to the client */
-		if (h1c->state != H1_CS_CLOSING && !(h1c->flags & (H1C_F_IS_BACK|H1C_F_ERROR|H1C_F_ABRT_PENDING))) {
+		/* Try to send an error to the client, unless the connection is
+		 * already closing or closed (i.e. shut down for writes).
+		 */
+		if (h1_is_alive(h1c) && !(h1c->flags & (H1C_F_IS_BACK|H1C_F_ERROR|H1C_F_ABRT_PENDING))) {
 			TRACE_DEVEL("timeout error detected", H1_EV_H1C_WAKE|H1_EV_H1C_ERR, h1c->conn, h1c->h1s);
 			if (h1_handle_req_tout(h1c))
 				h1_send(h1c);
@@ -4705,7 +4937,7 @@ static void h1_detach(struct sedesc *sd)
 		h1c->state = H1_CS_DRAINING;
 		h1c->flags &= ~H1C_F_WANT_FASTFWD;
 		h1c_report_term_evt(h1c, muxc_tevt_type_graceful_shut);
-		COUNT_IF(1, "Deferring H1S destroy to drain message");
+		COUNT("Deferring H1S destroy to drain message");
 		TRACE_DEVEL("Deferring H1S destroy to drain message", H1_EV_STRM_END, h1s->h1c->conn, h1s);
 		/* If we have a pending data, process it immediately or
 		 * subscribe for reads waiting for new data
@@ -4828,10 +5060,13 @@ static int h1_subscribe(struct stconn *sc, int event_type, struct wait_event *es
 		 * If the stconn attempts to subscribe, and the
 		 * mux isn't subscribed to the connection, then it
 		 * probably means the connection wasn't established
-		 * yet, so we have to subscribe.
+		 * yet, so we have to subscribe. However, if output
+		 * processing is blocked waiting for the response,
+		 * connection send readiness cannot unblock it. The
+		 * receive path will wake the stream instead.
 		 */
 		h1c = h1s->h1c;
-		if (!(h1c->wait_event.events & SUB_RETRY_SEND))
+		if (!(h1c->wait_event.events & SUB_RETRY_SEND) && !(h1s->flags & H1S_F_TX_BLK))
 			h1c->conn->xprt->subscribe(h1c->conn,
 						   h1c->conn->xprt_ctx,
 						   SUB_RETRY_SEND,
@@ -4867,8 +5102,14 @@ static size_t h1_rcv_buf(struct stconn *sc, struct buffer *buf, size_t count, in
 		goto end;
 	}
 
-	if (!(h1c->flags & H1C_F_IN_ALLOC))
+	if (!(h1c->flags & H1C_F_IN_ALLOC)) {
+		int prev_glitches = h1c->glitches;
+
 		ret = h1_process_demux(h1c, buf, count);
+
+		if (h1c->glitches != prev_glitches && !(h1c->flags & H1C_F_IS_BACK))
+			session_add_glitch_ctr(h1c->conn->owner, h1c->glitches - prev_glitches);
+	}
 	else
 		TRACE_DEVEL("h1c ibuf not allocated", H1_EV_H1C_RECV|H1_EV_H1C_BLK, h1c->conn);
 
@@ -4877,7 +5118,8 @@ static size_t h1_rcv_buf(struct stconn *sc, struct buffer *buf, size_t count, in
 		TRACE_STATE("Block xprt rcv_buf to flush stream's buffer (want_fastfwd)", H1_EV_STRM_RECV, h1c->conn, h1s);
 	}
 	else {
-		if (((flags & CO_RFL_KEEP_RECV) || (h1m->state != H1_MSG_DONE)) && !(h1c->wait_event.events & SUB_RETRY_RECV))
+		if (((flags & CO_RFL_KEEP_RECV) || (h1m->state != H1_MSG_DONE)) && !(h1c->wait_event.events & SUB_RETRY_RECV) &&
+		    !(h1c->flags & (H1C_F_EOS|H1C_F_ERROR)))
 			h1c->conn->xprt->subscribe(h1c->conn, h1c->conn->xprt_ctx, SUB_RETRY_RECV, &h1c->wait_event);
 	}
 
@@ -4892,6 +5134,7 @@ static size_t h1_snd_buf(struct stconn *sc, struct buffer *buf, size_t count, in
 {
 	struct h1s *h1s = __sc_mux_strm(sc);
 	struct h1c *h1c;
+	struct h1m *h1m;
 	size_t total = 0;
 
 	if (!h1s)
@@ -4928,6 +5171,7 @@ static size_t h1_snd_buf(struct stconn *sc, struct buffer *buf, size_t count, in
 	if (flags & CO_SFL_STREAMER)
 		h1c->flags |= H1C_F_CO_STREAMER;
 
+	h1m = (!(h1c->flags & H1C_F_IS_BACK) ? &h1s->res : &h1s->req);
 	while (count) {
 		size_t ret = 0;
 
@@ -4941,6 +5185,13 @@ static size_t h1_snd_buf(struct stconn *sc, struct buffer *buf, size_t count, in
 
 		if ((count - ret) > 0)
 			h1c->flags |= H1C_F_CO_MSG_MORE;
+		else {
+			/* Remove H1C_F_CO_MSG_MORE if a content-length was set and all the payload was sent.
+			 * At worst, it remains trailers from H2/QUIC messages that will be dropped.
+			 */
+			if ((h1m->flags & H1_MF_CLEN) && !h1m->curr_len)
+				h1c->flags &= ~H1C_F_CO_MSG_MORE;
+		}
 
 		total += ret;
 		count -= ret;
@@ -5115,9 +5366,14 @@ static size_t h1_nego_ff(struct stconn *sc, struct buffer *input, size_t count, 
 
 		if (xfer > b_data(input))
 			xfer = b_data(input);
-		h1c->obuf.head += offset;
-		h1s->sd->iobuf.data = b_xfer(&h1c->obuf, input, xfer);
-		h1c->obuf.head -= offset;
+		if (offset) {
+			/* Room is reserved the chunk size, force the xfer to avoid any buffer swap */
+			h1c->obuf.head += offset;
+			h1s->sd->iobuf.data = b_force_xfer(&h1c->obuf, input, xfer);
+			h1c->obuf.head -= offset;
+		}
+		else
+			h1s->sd->iobuf.data = b_xfer(&h1c->obuf, input, xfer);
 
 		/* Cannot forward more data, wait for room */
 		if (b_data(input))
@@ -5188,8 +5444,13 @@ static size_t h1_done_ff(struct stconn *sc)
 	if (h1m->curr_len)
 		h1m->curr_len -= total;
 
-	if (!h1m->curr_len && (h1m->flags & H1_MF_CLEN))
+	if (!h1m->curr_len && (h1m->flags & H1_MF_CLEN)) {
 		h1m->state = ((sd->iobuf.flags & IOBUF_FL_EOI) ? H1_MSG_DONE : H1_MSG_TRAILERS);
+		/* Remove H1C_F_CO_MSG_MORE if a content-length was set and all the payload was sent.
+		 * At worst, it remains trailers from H2/QUIC messages that will be dropped.
+		 */
+		h1c->flags &= ~H1C_F_CO_MSG_MORE;
+	}
 	else if (!h1m->curr_len && (h1m->flags & H1_MF_CHNK)) {
 		if (h1m->state == H1_MSG_DATA)
 			h1m->state = H1_MSG_CHUNK_CRLF;
@@ -5253,8 +5514,10 @@ static int h1_fastfwd(struct stconn *sc, unsigned int count, unsigned int flags)
 
 	sdo = h1s_opposite_sd(h1s);
 	if (!sdo) {
+		/* Note: <sdo> is dereferenced in the "out" path */
+		h1c->flags &= ~H1C_F_WANT_FASTFWD;
 		TRACE_STATE("Opposite endpoint not available yet", H1_EV_STRM_RECV, h1c->conn, h1s);
-		goto out;
+		goto end;
 	}
 
   retry:
@@ -5350,7 +5613,7 @@ static int h1_fastfwd(struct stconn *sc, unsigned int count, unsigned int flags)
 		if ((uint64_t)total > h1m->curr_len) {
 			h1s->flags |= H1S_F_PARSING_ERROR;
 			se_fl_set(h1s->sd, SE_FL_ERROR);
-			COUNT_IF(1, "more payload than announced");
+			COUNT("more payload than announced");
 			TRACE_ERROR("too much payload, more than announced",
 				    H1_EV_STRM_RECV|H1_EV_STRM_ERR|H1_EV_H1C_ERR|H1_EV_H1S_ERR, h1c->conn, h1s);
 			goto end;
@@ -5376,7 +5639,8 @@ static int h1_fastfwd(struct stconn *sc, unsigned int count, unsigned int flags)
 		}
 	}
 
-	if (conn_xprt_read0_pending(h1c->conn)) {
+	/* Buffered input must be forwarded before judging the message at EOF. */
+	if (!b_data(&h1c->ibuf) && conn_xprt_read0_pending(h1c->conn)) {
 		se_fl_set(h1s->sd, SE_FL_EOS);
 		TRACE_STATE("report EOS to SE", H1_EV_STRM_RECV, h1c->conn, h1s);
 		if (h1m->state >= H1_MSG_DONE || !(h1m->flags & H1_MF_XFER_LEN)) {
@@ -5581,6 +5845,12 @@ static int h1_sctl(struct stconn *sc, enum mux_sctl_type mux_sctl, void *output)
 		return ret;
 	case MUX_SCTL_TEVTS:
 		return h1s->sd->term_evts_log;
+	case MUX_SCTL_GET_HDNG_FOUND:
+		*((uint32_t *)output) = h1s->hdng_chk.found;
+		return ret;
+	case MUX_SCTL_GET_HDNG_FIXED:
+		*((uint32_t *)output) = h1s->hdng_chk.fixed;
+		return ret;
 	default:
 		return -1;
 	}
@@ -5716,6 +5986,7 @@ static int h1_show_sd(struct buffer *msg, struct sedesc *sd, const char *pfx)
 static int add_hdr_case_adjust(const char *from, const char *to, char **err)
 {
 	struct h1_hdr_entry *entry;
+	char *key, *p;
 
 	/* Be sure there is a non-empty <to> */
 	if (!strlen(to)) {
@@ -5729,24 +6000,36 @@ static int add_hdr_case_adjust(const char *from, const char *to, char **err)
 		return -1;
 	}
 
+	/* <from> is looked up using lower case header names, so it is
+	 * converted to lower case.
+	 */
+	key = strdup(from);
+	if (!key) {
+		memprintf(err, "out of memory");
+		return -1;
+	}
+	for (p = key; *p; p++)
+		*p = tolower((unsigned char)*p);
+
 	/* Be sure <from> does not already existsin the tree */
-	if (ebis_lookup(&hdrs_map.map, from)) {
+	if (ebis_lookup(&hdrs_map.map, key)) {
 		memprintf(err, "duplicate entry '%s'", from);
+		free(key);
 		return -1;
 	}
 
 	/* Create the entry and insert it in the tree */
 	entry = malloc(sizeof(*entry));
 	if (!entry) {
+		free(key);
 		memprintf(err, "out of memory");
 		return -1;
 	}
 
-	entry->node.key = strdup(from);
+	entry->node.key = key;
 	entry->name = ist(strdup(to));
-	if (!entry->node.key || !isttest(entry->name)) {
+	if (!isttest(entry->name)) {
 		free(entry->node.key);
-		istfree(&entry->name);
 		free(entry);
 		memprintf(err, "out of memory");
 		return -1;
@@ -5986,7 +6269,24 @@ static int cfg_parse_h1_headers_case_adjust_file(char **args, int section_type, 
 		return -1;
 	}
 	free(hdrs_map.name);
-	hdrs_map.name = strdup(args[1]);
+	if (args[1][0] != '/') {
+		char *curpath;
+		char *fullpath = NULL;
+
+		/* filename is provided using relative path, store the absolute path
+		 * to take current chdir into account for other threads file load
+		 * which occur later
+		 */
+		curpath = getcwd(trash.area, trash.size);
+		if (!curpath) {
+			memprintf(err, "failed to retrieve cur path");
+			return -1;
+		}
+		hdrs_map.name = memprintf(&fullpath, "%s/%s", curpath, args[1]);
+	}
+	else
+		hdrs_map.name = strdup(args[1]);
+
 	if  (!hdrs_map.name) {
 		memprintf(err, "'%s %s' : out of memory", args[0], args[1]);
 		return -1;

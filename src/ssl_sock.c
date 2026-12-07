@@ -51,6 +51,7 @@
 #include <haproxy/channel.h>
 #include <haproxy/chunk.h>
 #include <haproxy/cli.h>
+#include <haproxy/clock.h>
 #include <haproxy/connection.h>
 #include <haproxy/dynbuf.h>
 #include <haproxy/errors.h>
@@ -74,16 +75,17 @@
 #include <haproxy/shctx.h>
 #include <haproxy/ssl_ckch.h>
 #include <haproxy/ssl_crtlist.h>
+#include <haproxy/fips.h>
 #include <haproxy/ssl_gencert.h>
 #include <haproxy/ssl_sock.h>
 #include <haproxy/ssl_utils.h>
 #include <haproxy/stats.h>
 #include <haproxy/stconn.h>
 #include <haproxy/stream-t.h>
+#include <haproxy/sym.h>
 #include <haproxy/task.h>
 #include <haproxy/ticks.h>
 #include <haproxy/time.h>
-#include <haproxy/tools.h>
 #include <haproxy/vars.h>
 #include <haproxy/xxhash.h>
 #include <haproxy/istbuf.h>
@@ -138,6 +140,7 @@ struct global_ssl global_ssl = {
 	.default_dh_param = SSL_DEFAULT_DH_PARAM,
 	.ctx_cache = DEFAULT_SSL_CTX_CACHE,
 	.capture_buffer_size = 0,
+	.keyupdate_max = 100, /* max received TLS1.3 KeyUpdates/s per conn; 0 to disable */
 	.extra_files = SSL_GF_ALL,
 	.extra_files_noext = 0,
 #ifdef HAVE_SSL_KEYLOG
@@ -147,6 +150,7 @@ struct global_ssl global_ssl = {
 #ifdef HAVE_SSL_OCSP
 	.ocsp_update.delay_max = SSL_OCSP_UPDATE_DELAY_MAX,
 	.ocsp_update.delay_min = SSL_OCSP_UPDATE_DELAY_MIN,
+	.ocsp_update.http_timeout = SSL_OCSP_UPDATE_HTTP_TIMEOUT,
 	.ocsp_update.mode = SSL_SOCK_OCSP_UPDATE_OFF,
 	.ocsp_update.disable = 0,
 #endif
@@ -284,10 +288,24 @@ static int ssl_sock_to_pipe(struct connection *conn, void *xprt_ctx, struct pipe
 static int ssl_sock_from_pipe(struct connection *conn, void *xprt_ctx, struct pipe *pipe, unsigned int count)
 {
 	struct ssl_sock_ctx *ctx = xprt_ctx;
+	int ret;
 
 	if (!(ctx->flags & SSL_SOCK_F_KTLS_SEND))
 		return -1;
-	return ctx->xprt->rcv_pipe(conn, ctx->xprt_ctx, pipe, count);
+
+	ret = ctx->xprt->rcv_pipe(conn, ctx->xprt_ctx, pipe, count);
+
+	/*
+	 * Splicing failed, so we probably received a TLS record that is
+	 * not application data.
+	 * Just add SSL_SOCK_F_KTLS_RX_CTRL so that next time rcv_buf
+	 * will be called, and it will be taken care of.
+	 */
+	if (ret == 0 && fd_recv_ready(conn->handle.fd) &&
+	    !(conn->flags & (CO_FL_ERROR | CO_FL_SOCK_RD_SH)))
+		ctx->flags |= SSL_SOCK_F_KTLS_RX_CTRL;
+
+	return ret;
 }
 #endif /* USE_LINUX_SPLICE && HA_USE_KTLS */
 
@@ -325,7 +343,7 @@ static int ha_ssl_write(BIO *h, const char *buf, int num)
 	tmpbuf.area = (void *)(uintptr_t)buf;
 	tmpbuf.data = num;
 	tmpbuf.head = 0;
-	flags = (ctx->xprt_st & SSL_SOCK_SEND_MORE) ? CO_SFL_MSG_MORE : 0;
+	flags = (!msg_control && (ctx->xprt_st & SSL_SOCK_SEND_MORE)) ? CO_SFL_MSG_MORE : 0;
 	ret = ctx->xprt->snd_buf(ctx->conn, ctx->xprt_ctx, &tmpbuf, num, msg_control, msg_controllen, flags);
 	BIO_clear_retry_flags(h);
 #ifdef HA_USE_KTLS
@@ -369,17 +387,27 @@ static int ha_ssl_read(BIO *h, char *buf, int size)
 	size_t *msg_controllenp = NULL;
 	int detect_shutr;
 	int ret;
+	int flags;
 
 	ctx = BIO_get_data(h);
+
+	/* A KeyUpdate flood was detected, we should abort now, as we may
+	 * have plenty more KeyUpdate to deal with, and that would end up
+	 * triggering the watchdog.
+	 */
+	if (ctx->flags & SSL_SOCK_F_KILL) {
+		ctx->conn->flags |= CO_FL_ERROR;
+		return -1;
+	}
 #ifdef HA_USE_KTLS
 #ifdef HAVE_VANILLA_OPENSSL
 	if (ctx->flags & SSL_SOCK_F_KTLS_RECV) {
-		if (ctx->conn->flags & CO_FL_WANT_SPLICING) {
+		if ((ctx->conn->flags & CO_FL_WANT_SPLICING) &&
+		    !(ctx->flags & SSL_SOCK_F_KTLS_RX_CTRL)) {
 			/*
-			 * We want to use splicing at this point, so
-			 * pretend we had nothing to read with the hope
-			 * OpenSSL will empty its buffers, and we can
-			 * finally start splicing
+			 * We want to use splicing at this point, so pretend we
+			 * had nothing to read with the hope OpenSSL will empty
+			 * its buffers, and we can finally start splicing.
 			 */
 			BIO_set_retry_read(h);
 			return -1;
@@ -406,13 +434,24 @@ static int ha_ssl_read(BIO *h, char *buf, int size)
 	else
 		detect_shutr = 0;
 
-	ret = ctx->xprt->rcv_buf(ctx->conn, ctx->xprt_ctx, &tmpbuf, size, msg_control, msg_controllenp, detect_shutr ? CO_RFL_TRY_HARDER : 0);
+	flags = detect_shutr ? CO_RFL_TRY_HARDER : 0;
+	/*
+	 * When reading a kTLS record, we want to read only one record,
+	 * as we only receive one msg_control from rcv_buf, while we'd need
+	 * one per record.
+	 */
+	if (msg_control)
+		flags |= CO_RFL_READ_ONCE;
+	ret = ctx->xprt->rcv_buf(ctx->conn, ctx->xprt_ctx, &tmpbuf, size, msg_control, msg_controllenp, flags);
+
 	if (detect_shutr && ctx->conn->flags & (CO_FL_ERROR | CO_FL_SOCK_RD_SH)) {
 		ret = -1;
 	}
 	BIO_clear_retry_flags(h);
-	if (ret == 0 && !(ctx->conn->flags & (CO_FL_ERROR | CO_FL_SOCK_RD_SH))) {
-		BIO_set_retry_read(h);
+	if (ret == 0) {
+		/* never return 0, recent libs take it for an EOF and fail the connection */
+		if (!(ctx->conn->flags & (CO_FL_ERROR | CO_FL_SOCK_RD_SH)))
+			BIO_set_retry_read(h);
 		ret = -1;
 	}
 #ifdef HA_USE_KTLS
@@ -439,6 +478,22 @@ static int ha_ssl_read(BIO *h, char *buf, int size)
 }
 
 #ifdef HA_USE_KTLS
+static int ktls_enable_ulp(struct ssl_sock_ctx *ctx)
+{
+	int ret = 0;
+
+	if (!(ctx->flags & SSL_SOCK_F_KTLS_ULP)) {
+		ret = setsockopt(ctx->conn->handle.fd, SOL_TCP, TCP_ULP, "tls",
+				 sizeof("tls"));
+		if (ret == 0)
+			ctx->flags |= SSL_SOCK_F_KTLS_ULP;
+		else
+			ctx->flags &= ~SSL_SOCK_F_KTLS_ENABLED;
+	}
+
+	return ret;
+}
+
 /* Returns 0 on success, -1 on failure */
 static int ktls_set_key(struct ssl_sock_ctx *ctx, void *info, size_t info_len, int is_tx)
 {
@@ -484,6 +539,9 @@ static long ha_ssl_ctrl(BIO *h, int cmd, long arg1, void *arg2)
 		struct tls_crypto_info *info = arg2;
 
 		if (!(ctx->flags & SSL_SOCK_F_KTLS_ENABLED))
+			return 0;
+
+		if (ktls_enable_ulp(ctx) == -1)
 			return 0;
 		/*
 		 * As OpenSSL doesn't export struct tls_crypto_info_all,
@@ -825,6 +883,10 @@ static void ssl_init_keylog(int write_p, int version,
                             SSL *ssl);
 #endif
 
+static void ssl_sock_keyupdate_ratelimit(int write_p, int version,
+                                          int content_type, const void *buf,
+                                          size_t len, SSL *ssl);
+
 /* List head of all registered SSL/TLS protocol message callbacks. */
 struct list ssl_sock_msg_callbacks = LIST_HEAD_INIT(ssl_sock_msg_callbacks);
 
@@ -870,6 +932,10 @@ static int ssl_sock_register_msg_callbacks(void)
 			return ERR_ABORT;
 	}
 #endif
+	if (global_ssl.keyupdate_max) {
+		if (!ssl_sock_register_msg_callback(ssl_sock_keyupdate_ratelimit))
+			return ERR_ABORT;
+	}
 #ifdef USE_QUIC_OPENSSL_COMPAT
 	if (!ssl_sock_register_msg_callback(quic_tls_compat_msg_callback))
 		return ERR_ABORT;
@@ -1502,7 +1568,7 @@ static int ssl_sock_load_ocsp(const char *path, SSL_CTX *ctx, struct ckch_store 
 	ret = 0;
 
 	warn = NULL;
-	if (data->ocsp_response && ssl_sock_load_ocsp_response(data->ocsp_response, iocsp, data->ocsp_cid, &warn)) {
+	if (data->ocsp_response && ssl_sock_load_ocsp_response(data->ocsp_response, iocsp, data->ocsp_cid, NULL, NULL, &warn)) {
 		memprintf(&warn, "Loading: %s. Content will be ignored", warn ? warn : "failure");
 		ha_warning("%s.\n", warn);
 	}
@@ -1608,15 +1674,25 @@ static int ssl_sock_load_ocsp(const char *path, SSL_CTX *ctx, struct ckch_data *
 #endif
 
 
+#if defined(HAVE_SSL_CTX_ADD_SERVER_CUSTOM_EXT) || defined(HAVE_SSL_CTX_SET_SIGNED_CERT_TIMESTAMP_LIST)
+
 #ifdef HAVE_SSL_CTX_ADD_SERVER_CUSTOM_EXT
 
 #define CT_EXTENSION_TYPE 18
 
 int sctl_ex_index = -1;
 
+/* Returns 1 with the selected context's SCT list in <out>/<outlen>, or 0
+ * to omit the extension when that context has no list.
+ */
 static __maybe_unused int ssl_sock_sctl_add_cbk(SSL *ssl, unsigned ext_type, const unsigned char **out, size_t *outlen, int *al, void *add_arg)
 {
-	struct buffer *sctl = add_arg;
+	struct buffer *sctl;
+
+	/* All frontend contexts register the extension; only some have a list. */
+	sctl = SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), sctl_ex_index);
+	if (!sctl)
+		return 0;
 
 	*out = (unsigned char *) sctl->area;
 	*outlen = sctl->data;
@@ -1624,27 +1700,93 @@ static __maybe_unused int ssl_sock_sctl_add_cbk(SSL *ssl, unsigned ext_type, con
 	return 1;
 }
 
+/* Accepts the client's SCT request without inspecting its payload. Returns 1. */
 static __maybe_unused int ssl_sock_sctl_parse_cbk(SSL *s, unsigned int ext_type, const unsigned char *in, size_t inlen, int *al, void *parse_arg)
 {
 	return 1;
 }
 
+#ifdef HAVE_SSL_CTX_ADD_CUSTOM_EXT
+/* Returns the selected context's SCT list via <out>/<outlen>. Returns 1
+ * to send it, or 0 if absent or <chainidx> is not the TLS 1.3 leaf entry.
+ */
+static int ssl_sock_sctl_add_cbk_ex(SSL *ssl, unsigned int ext_type, unsigned int context,
+                                  const unsigned char **out, size_t *outlen, X509 *x,
+                                  size_t chainidx, int *al, void *add_arg)
+{
+	if ((context & SSL_EXT_TLS1_3_CERTIFICATE) && chainidx != 0)
+		return 0;
+	return ssl_sock_sctl_add_cbk(ssl, ext_type, out, outlen, al, add_arg);
+}
+
+/* Accepts the client's SCT request through the legacy callback. Returns 1. */
+static int ssl_sock_sctl_parse_cbk_ex(SSL *ssl, unsigned int ext_type, unsigned int context,
+                                    const unsigned char *in, size_t inlen, X509 *x,
+                                    size_t chainidx, int *al, void *parse_arg)
+{
+	return ssl_sock_sctl_parse_cbk(ssl, ext_type, in, inlen, al, parse_arg);
+}
+#endif
+
+#endif /* HAVE_SSL_CTX_ADD_SERVER_CUSTOM_EXT */
+
+/* Copies <sctl> into <ctx>, leaving ownership with the caller. Returns 0
+ * on success or -1 on allocation, storage or library validation failure.
+ */
 static int ssl_sock_load_sctl(SSL_CTX *ctx, struct buffer *sctl)
 {
-	int ret = -1;
+#ifdef HAVE_SSL_CTX_SET_SIGNED_CERT_TIMESTAMP_LIST
+	/* AWS-LC validates and copies the list, including on context switches. */
+	if (!SSL_CTX_set_signed_cert_timestamp_list(ctx, (const uint8_t *)sctl->area, sctl->data))
+		return -1;
+	return 0;
+#else
+	struct buffer *sctl_ctx;
 
-	if (!SSL_CTX_add_server_custom_ext(ctx, CT_EXTENSION_TYPE, ssl_sock_sctl_add_cbk, NULL, sctl, ssl_sock_sctl_parse_cbk, NULL))
-		goto out;
+	/* The ex_data free callback owns this copy; the ckch keeps the original. */
+	sctl_ctx = calloc(1, sizeof(*sctl_ctx));
+	if (!sctl_ctx)
+		return -1;
 
-	SSL_CTX_set_ex_data(ctx, sctl_ex_index, sctl);
+	if (!chunk_dup(sctl_ctx, sctl)) {
+		free(sctl_ctx);
+		return -1;
+	}
 
-	ret = 0;
-
-out:
-	return ret;
+	if (!SSL_CTX_set_ex_data(ctx, sctl_ex_index, sctl_ctx)) {
+		chunk_destroy(sctl_ctx);
+		free(sctl_ctx);
+		return -1;
+	}
+	return 0;
+#endif
 }
 
 #endif
+
+/* Registers SCTL on frontend <ctx> of <bind_conf>. Call after creating each
+ * context so extension arrays match across SSL_set_SSL_CTX() switches,
+ * avoiding out-of-bounds accesses in OpenSSL. Skip QUIC: native OpenSSL
+ * reads freed memory when merging its transport parameters extension.
+ * Returns 1 on success (including skipped contexts), 0 on failure.
+ */
+int ssl_sock_ctx_add_sctl_ext(struct bind_conf *bind_conf, SSL_CTX *ctx)
+{
+#ifdef HAVE_SSL_CTX_ADD_SERVER_CUSTOM_EXT
+	if (bind_conf->options & BC_O_USE_SOCK_DGRAM)
+		return 1;
+#ifdef HAVE_SSL_CTX_ADD_CUSTOM_EXT
+	if (!SSL_CTX_add_custom_ext(ctx, CT_EXTENSION_TYPE,
+	                           SSL_EXT_CLIENT_HELLO | SSL_EXT_TLS1_2_SERVER_HELLO | SSL_EXT_TLS1_3_CERTIFICATE,
+	                           ssl_sock_sctl_add_cbk_ex, NULL, NULL, ssl_sock_sctl_parse_cbk_ex, NULL))
+		return 0;
+#else
+	if (!SSL_CTX_add_server_custom_ext(ctx, CT_EXTENSION_TYPE, ssl_sock_sctl_add_cbk, NULL, NULL, ssl_sock_sctl_parse_cbk, NULL))
+		return 0;
+#endif
+#endif
+	return 1;
+}
 
 static void ssl_sock_infocbk(const SSL *ssl, int where, int ret)
 {
@@ -1689,6 +1831,50 @@ static void ssl_sock_infocbk(const SSL *ssl, int where, int ret)
 				ctx->xprt_st |= SSL_SOCK_ST_FL_16K_WBFSIZE;
 			}
 		}
+
+#if defined(TLS1_3_VERSION) && !defined(USE_OPENSSL_WOLFSSL)
+	/* Reduce TLS1.3 session timeout so it doesn't reset at each new
+	 * resumed connection */
+
+		if (!(ctx->xprt_st & SSL_SOCK_SESS_TIMEOUT_SET) &&
+		    SSL_version(ssl) == TLS1_3_VERSION) {
+			SSL_SESSION *sess = SSL_get0_session(ssl);
+
+			if (sess) {
+				time_t now = date.tv_sec;
+#if HA_OPENSSL_VERSION_NUMBER >= 0x30400000L
+				time_t created = SSL_SESSION_get_time_ex(sess);
+#else
+				time_t created = SSL_SESSION_get_time(sess);
+#endif
+				long timeout = SSL_SESSION_get_timeout(sess);
+				long ctx_timeout = SSL_CTX_get_timeout(SSL_get_SSL_CTX(ssl));
+				long elapsed = now - created;
+				long remaining;
+
+				/* reduce the timeout if it was decreased in the configuration since the session creation */
+				if (ctx_timeout < timeout)
+					timeout = ctx_timeout;
+				if (elapsed < 0)
+					elapsed = 0;
+
+				remaining = timeout - elapsed;
+
+#if HA_OPENSSL_VERSION_NUMBER >= 0x30400000L
+				SSL_SESSION_set_time_ex(sess, now);
+#else
+				SSL_SESSION_set_time(sess, now);
+#endif
+				/* reset the timeout or remove the session */
+				if (remaining > 0)
+					SSL_SESSION_set_timeout(sess, remaining);
+				else
+					SSL_SESSION_set1_id_context(sess, (unsigned char *) "", 0);
+
+				ctx->xprt_st |= SSL_SOCK_SESS_TIMEOUT_SET;
+			}
+		}
+#endif
 	}
 }
 
@@ -1736,6 +1922,20 @@ int ssl_sock_bind_verifycbk(int ok, X509_STORE_CTX *x_store)
 		return ok;
 	}
 
+	/* The verification failed: don't let this session be resumed. The
+	 * verify callback doesn't run on a resumed session, so ssl_c_err,
+	 * ssl_c_ca_err and ssl_c_ca_err_depth would read X509_V_OK. The
+	 * "ca-ignore-err" and "crt-ignore-err" keywords don't change this,
+	 * an ignored error also prevents the session from being resumed.
+	 * Not applied to wolfSSL, which ignores the session id context.
+	 */
+	{
+		SSL_SESSION *sess = SSL_get_session(ssl);
+
+		if (sess)
+			SSL_SESSION_set1_id_context(sess, (const unsigned char *)"", 0);
+	}
+
 	/* Keep a reference to the client's certificate in order to be able to
 	 * dump some fetches values in a log even when the verification process
 	 * fails. */
@@ -1754,9 +1954,15 @@ int ssl_sock_bind_verifycbk(int ok, X509_STORE_CTX *x_store)
 		 * reference right now. */
 		certs = X509_STORE_CTX_get1_chain(x_store);
 		if (certs) {
+			X509 *prev_crt = client_crt;
+
 			client_crt = sk_X509_value(certs, 0);
 			if (client_crt) {
 				X509_up_ref(client_crt);
+				/* release the reference possibly stored by a
+				 * previous call at another depth.
+				 */
+				X509_free(prev_crt);
 				SSL_set_ex_data(ssl, ssl_client_crt_ref_index, client_crt);
 			}
 			sk_X509_pop_free(certs, X509_free);
@@ -2169,6 +2375,49 @@ static void ssl_init_keylog(int write_p, int version,
 	}
 }
 #endif
+
+static void ssl_sock_keyupdate_ratelimit(int write_p, int version,
+                                         int content_type, const void *buf,
+                                         size_t len, SSL *ssl)
+{
+	struct ssl_sock_ctx *ctx = NULL;
+	struct connection *conn;
+	uint rate, elapsed;
+
+	/* only count KeyUpdate messages received from the peer */
+	if (write_p || content_type != SSL3_RT_HANDSHAKE)
+		return;
+	if (len < 1 || ((const unsigned char *)buf)[0] != 24 /* SSL3_MT_KEY_UPDATE */)
+		return;
+
+	conn = ssl_sock_get_conn(ssl, &ctx);
+	if (!conn || !ctx)
+		return;
+
+	rate = global_ssl.keyupdate_max;
+	elapsed = now_ms - ctx->keyupdate_last_ms;  /* wrap-safe */
+	if (elapsed) {
+		uint refill = (uint)((ullong)elapsed * rate / 1000);
+
+		if (refill) {
+			ctx->keyupdate_tokens += refill;
+			if (ctx->keyupdate_tokens > rate)
+				ctx->keyupdate_tokens = rate;
+			ctx->keyupdate_last_ms = now_ms;
+		}
+	}
+
+	if (ctx->keyupdate_tokens)
+		ctx->keyupdate_tokens--;
+	else {
+		/* received way too many KeyUpdates, kill the connection */
+		if (conn->owner)
+			session_add_glitch_ctr(conn->owner, 1);
+		ctx->flags |= SSL_SOCK_F_KILL;
+		conn->flags |= CO_FL_ERROR;
+		conn->err_code = CO_ER_SSL_KEYUPDATE;
+	}
+}
 
 /* Callback is called for ssl protocol analyse */
 static __maybe_unused void ssl_sock_msgcbk(int write_p, int version, int content_type, const void *buf, size_t len, SSL *ssl, void *arg)
@@ -3022,7 +3271,7 @@ end:
 }
 
 
-/* Loads the info in ckch into ctx
+/* Loads <store> into <ctx> for <bind_conf>, omitting SCT delivery on QUIC.
  * Returns a bitfield containing the flags:
  *     ERR_FATAL in any fatal error case
  *     ERR_ALERT if the reason of the error is available in err
@@ -3030,7 +3279,7 @@ end:
  * The value 0 means there is no error nor warning and
  * the operation succeed.
  */
-static int ssl_sock_put_ckch_into_ctx(const char *path, struct ckch_store *store, SSL_CTX *ctx, char **err)
+static int ssl_sock_put_ckch_into_ctx(const char *path, struct ckch_store *store, SSL_CTX *ctx, struct bind_conf *bind_conf, char **err)
 {
 	int errcode = 0;
 	struct ckch_data *data = store->data;
@@ -3068,14 +3317,23 @@ static int ssl_sock_put_ckch_into_ctx(const char *path, struct ckch_store *store
 	}
 #endif
 
-#ifdef HAVE_SSL_CTX_ADD_SERVER_CUSTOM_EXT
-	if (sctl_ex_index >= 0 && data->sctl) {
+#if defined(HAVE_SSL_CTX_ADD_SERVER_CUSTOM_EXT) || defined(HAVE_SSL_CTX_SET_SIGNED_CERT_TIMESTAMP_LIST)
+	if (data->sctl && !(bind_conf->options & BC_O_USE_SOCK_DGRAM)) {
+#ifdef HAVE_SSL_CTX_SET_SIGNED_CERT_TIMESTAMP_LIST
+		/* A list rejected by AWS-LC only disables SCT delivery; warn and continue. */
 		if (ssl_sock_load_sctl(ctx, data->sctl) < 0) {
+			memprintf(err, "%s '%s.sctl' is present but cannot be parsed by SSL_CTX_set_signed_cert_timestamp_list, the SCTL extension will not be sent.\n",
+			          err && *err ? *err : "", path);
+			errcode |= ERR_WARN;
+		}
+#else
+		if (sctl_ex_index >= 0 && ssl_sock_load_sctl(ctx, data->sctl) < 0) {
 			memprintf(err, "%s '%s.sctl' is present but cannot be read or parsed'.\n",
 			          err && *err ? *err : "", path);
 			errcode |= ERR_ALERT | ERR_FATAL;
 			goto end;
 		}
+#endif
 	}
 #endif
 
@@ -3092,7 +3350,7 @@ static int ssl_sock_put_ckch_into_ctx(const char *path, struct ckch_store *store
 		else
 			memprintf(err, "%s '%s' has an OCSP auto-update set to 'on' but an error occurred (maybe the OCSP URI or the issuer could not be found)'.\n",
 				  err && *err ? *err : "", path);
-		errcode |= ERR_ALERT | ERR_FATAL;
+		errcode |= ERR_WARN;
 		goto end;
 	}
 #endif
@@ -3192,10 +3450,17 @@ int ckch_inst_new_load_store(const char *path, struct ckch_store *ckchs, struct 
 
 	SSL_CTX_set_ex_data(ctx, ssl_crtname_index, crtname);
 
+	if (!ssl_sock_ctx_add_sctl_ext(bind_conf, ctx)) {
+		memprintf(err, "%sunable to register the SCTL extension for cert '%s'.\n",
+		          err && *err ? *err : "", path);
+		errcode |= ERR_ALERT | ERR_FATAL;
+		goto error;
+	}
+
 	if (global_ssl.security_level > -1)
 		SSL_CTX_set_security_level(ctx, global_ssl.security_level);
 
-	errcode |= ssl_sock_put_ckch_into_ctx(path, ckchs, ctx, err);
+	errcode |= ssl_sock_put_ckch_into_ctx(path, ckchs, ctx, bind_conf, err);
 	if (errcode & ERR_CODE)
 		goto error;
 
@@ -3997,20 +4262,28 @@ ssl_sock_initial_ctx(struct bind_conf *bind_conf)
 
 	bind_conf->initial_ctx = ctx;
 
+	if (!ssl_sock_ctx_add_sctl_ext(bind_conf, ctx)) {
+		cfgerr += 1;
+		ha_alert("Proxy '%s': failed to register the SCTL extension for bind '%s' at [%s:%d].\n",
+		         bind_conf->frontend->id, bind_conf->arg, bind_conf->file, bind_conf->line);
+	}
+
 	if (global_ssl.security_level > -1)
 		SSL_CTX_set_security_level(ctx, global_ssl.security_level);
 
 #ifdef USE_ECH
 	if (bind_conf->ssl_conf.ech_filedir) {
 		int loaded = 0;
+		char *ech_err = NULL;
 
-        if (load_echkeys(ctx, bind_conf->ssl_conf.ech_filedir, &loaded) != 1) {
-		    cfgerr += 1;
-		    ha_alert("Proxy '%s': failed to load ECH key s from %s for '%s' at [%s:%d].\n",
-			    bind_conf->frontend->id, bind_conf->ssl_conf.ech_filedir,
-                bind_conf->arg, bind_conf->file, bind_conf->line);
-        }
-    }
+		if (load_echkeys(ctx, bind_conf->ssl_conf.ech_filedir, &loaded, &ech_err) != 1) {
+			cfgerr += 1;
+			ha_alert("Proxy '%s': failed to load ECH keys from %s for '%s' at [%s:%d]: %s.\n",
+			         bind_conf->frontend->id, bind_conf->ssl_conf.ech_filedir,
+			         bind_conf->arg, bind_conf->file, bind_conf->line, ech_err);
+		}
+		ha_free(&ech_err);
+	}
 #endif
 
 	if (conf_ssl_methods->flags && (conf_ssl_methods->min || conf_ssl_methods->max))
@@ -4022,6 +4295,11 @@ ssl_sock_initial_ctx(struct bind_conf *bind_conf)
 
 	min = conf_ssl_methods->min;
 	max = conf_ssl_methods->max;
+
+#if defined(OPENSSL_IS_AWSLC)
+	cfgerr += !!ssl_fips_check_version(min,
+	                                   &LIST_ELEM(bind_conf->listeners.n, struct listener *, by_bind)->obj_type);
+#endif
 
 	/* default minimum is TLSV12,  */
 	if (!min) {
@@ -4114,8 +4392,14 @@ ssl_sock_initial_ctx(struct bind_conf *bind_conf)
 		mode |= SSL_MODE_ASYNC;
 #endif
 	SSL_CTX_set_mode(ctx, mode);
-	if (global_ssl.life_time)
+	if (global_ssl.life_time) {
 		SSL_CTX_set_timeout(ctx, global_ssl.life_time);
+#if defined(OPENSSL_IS_BORINGSSL) || defined(OPENSSL_IS_AWSLC)
+		/* SSL_CTX_set_timeout() above only covers TLS1.2 and below on
+		 * these libs, TLS1.3 has its own separate "psk_dhe" lifetime */
+		SSL_CTX_set_session_psk_dhe_timeout(ctx, global_ssl.life_time);
+#endif
+	}
 
 #ifdef SSL_CTRL_SET_TLSEXT_HOSTNAME
 # if defined(OPENSSL_IS_BORINGSSL) || defined(OPENSSL_IS_AWSLC)
@@ -4354,9 +4638,6 @@ static int sh_ssl_sess_new_cb(SSL *ssl, SSL_SESSION *sess)
 	/* force length to zero to avoid ASN1 encoding */
 	SSL_SESSION_set1_id(sess, encid, 0);
 
-	/* force length to zero to avoid ASN1 encoding */
-	SSL_SESSION_set1_id_context(sess, (const unsigned char *)SHCTX_APPNAME, 0);
-
 	/* check if buffer is large enough for the ASN1 encoded session */
 	data_len = i2d_SSL_SESSION(sess, NULL);
 	if (data_len > SHSESS_MAX_DATA_LEN)
@@ -4373,7 +4654,6 @@ static int sh_ssl_sess_new_cb(SSL *ssl, SSL_SESSION *sess)
 err:
 	/* reset original length values */
 	SSL_SESSION_set1_id(sess, encid, sid_length);
-	SSL_SESSION_set1_id_context(sess, (const unsigned char *)SHCTX_APPNAME, strlen(SHCTX_APPNAME));
 
 	return 0; /* do not increment session reference count */
 }
@@ -4421,11 +4701,9 @@ static SSL_SESSION *sh_ssl_sess_get_cb(SSL *ssl, __OPENSSL_110_CONST__ unsigned 
 	/* decode ASN1 session */
 	p = data;
 	sess = d2i_SSL_SESSION(NULL, (const unsigned char **)&p, first->len-sizeof(struct sh_ssl_sess_hdr));
-	/* Reset session id and session id contenxt */
-	if (sess) {
+	/* Restore the session ID but preserve its original security context. */
+	if (sess)
 		SSL_SESSION_set1_id(sess, key, key_len);
-		SSL_SESSION_set1_id_context(sess, (const unsigned char *)SHCTX_APPNAME, strlen(SHCTX_APPNAME));
-	}
 
 	return sess;
 }
@@ -4460,6 +4738,185 @@ static void sh_ssl_sess_remove_cb(SSL_CTX *ctx, SSL_SESSION *sess)
 	/* unlock cache */
 	shctx_wrunlock(ssl_shctx);
 }
+
+#ifndef USE_OPENSSL_WOLFSSL
+
+/* hash the Issuer, Subject and Serial of a certificate
+ * mdctx: EVP crypto context
+ * cert: X509 to hash
+ */
+static int ssl_ctx_hash_X509(EVP_MD_CTX *mdctx, X509 *cert)
+{
+	ASN1_INTEGER *serial;
+	const unsigned char *serial_data;
+	int serial_len;
+	unsigned char digest[EVP_MAX_MD_SIZE];
+	unsigned int digest_len = 0;
+
+	if (!cert)
+		/* No certificate, probably initial ctx, ignore */
+		return 1;
+
+	/* Hash the Issuer and the Subject */
+	if (X509_NAME_digest(X509_get_issuer_name(cert), EVP_sha256(), digest, &digest_len) != 1)
+		return 0;
+	if (EVP_DigestUpdate(mdctx, digest, digest_len) != 1)
+		return 0;
+
+	if (X509_NAME_digest(X509_get_subject_name(cert), EVP_sha256(), digest, &digest_len) != 1)
+		return 0;
+	if (EVP_DigestUpdate(mdctx, digest, digest_len) != 1)
+		return 0;
+
+	/* Hash the Serial */
+	serial = X509_get_serialNumber(cert);
+	if (!serial)
+		return 0;
+
+	serial_data = ASN1_STRING_get0_data(serial);
+	serial_len = ASN1_STRING_length(serial);
+
+	if (EVP_DigestUpdate(mdctx, serial_data, serial_len) != 1)
+		return 0;
+
+	return 1;
+}
+
+/* hash SNI filters into the session ID context */
+static int ssl_ctx_hash_filters(EVP_MD_CTX *mdctx, char **filters, unsigned int fcount)
+{
+	unsigned int i;
+
+	if (EVP_DigestUpdate(mdctx, &fcount, sizeof(fcount)) != 1)
+		return 0;
+
+	for (i = 0; i < fcount; i++) {
+		size_t len = strlen(filters[i]);
+
+		/* hash the len to avoid collision like "ab""c" = "abc" */
+		if (EVP_DigestUpdate(mdctx, &len, sizeof(len)) != 1)
+			return 0;
+		if (len && EVP_DigestUpdate(mdctx, filters[i], len) != 1)
+			return 0;
+	}
+
+	return 1;
+}
+
+/* hash the trusted store of the SSL_CTX (X509 + CRL) */
+static int ssl_ctx_hash_store(EVP_MD_CTX *mdctx, SSL_CTX *ctx)
+{
+	STACK_OF(X509_OBJECT) *objects;
+	int count;
+	int i;
+	int ret = 0;
+
+#if (HA_OPENSSL_VERSION_NUMBER >= 0x40000000L) && !defined(OPENSSL_IS_AWSLC) && \
+    !defined(LIBRESSL_VERSION_NUMBER)
+	objects = X509_STORE_get1_objects(SSL_CTX_get_cert_store(ctx));
+#else
+	objects = X509_STORE_get0_objects(SSL_CTX_get_cert_store(ctx));
+#endif
+	if (!objects)
+		return 0;
+
+	count = sk_X509_OBJECT_num(objects);
+	if (EVP_DigestUpdate(mdctx, &count, sizeof(count)) != 1)
+		goto out;
+
+	for (i = 0; i < count; i++) {
+		X509_OBJECT *object = sk_X509_OBJECT_value(objects, i);
+		int type = X509_OBJECT_get_type(object);
+		unsigned char digest[EVP_MAX_MD_SIZE];
+		unsigned int digest_len = 0;
+
+		if (EVP_DigestUpdate(mdctx, &type, sizeof(type)) != 1)
+			goto out;
+
+		switch (type) {
+		case X509_LU_X509:
+			if (!ssl_ctx_hash_X509(mdctx, X509_OBJECT_get0_X509(object)))
+				goto out;
+			break;
+		case X509_LU_CRL: {
+			X509_CRL *crl = X509_OBJECT_get0_X509_CRL(object);
+			ASN1_INTEGER *crl_number;
+			int crl_number_len;
+
+			if (!crl)
+				goto out;
+
+			if (X509_NAME_digest(X509_CRL_get_issuer(crl), EVP_sha256(), digest, &digest_len) != 1)
+				goto out;
+			if (EVP_DigestUpdate(mdctx, digest, digest_len) != 1)
+				goto out;
+
+			crl_number = X509_CRL_get_ext_d2i(crl, NID_crl_number, NULL, NULL);
+			crl_number_len = crl_number ? ASN1_STRING_length(crl_number) : 0;
+
+			if (EVP_DigestUpdate(mdctx, &crl_number_len, sizeof(crl_number_len)) != 1) {
+				ASN1_INTEGER_free(crl_number);
+				goto out;
+			}
+			if (crl_number_len && EVP_DigestUpdate(mdctx, ASN1_STRING_get0_data(crl_number), crl_number_len) != 1) {
+				ASN1_INTEGER_free(crl_number);
+				goto out;
+			}
+			ASN1_INTEGER_free(crl_number);
+			break;
+		}
+		default:
+			break;
+		}
+	}
+
+	ret = 1;
+
+out:
+#if (HA_OPENSSL_VERSION_NUMBER >= 0x40000000L) && !defined(OPENSSL_IS_AWSLC) && \
+    !defined(LIBRESSL_VERSION_NUMBER)
+	sk_X509_OBJECT_pop_free(objects, X509_OBJECT_free);
+#endif
+	return ret;
+}
+
+/* Replace the sid_ctx of a SSL_CTX */
+static int ssl_set_session_id_context(SSL_CTX *ctx,
+                                       const struct bind_conf *bind_conf,
+                                       const struct ssl_bind_conf *ssl_conf,
+                                       int verify,
+                                       struct ckch_inst *ckch_inst)
+{
+	EVP_MD_CTX *mdctx = NULL;
+	unsigned char sid_ctx[EVP_MAX_MD_SIZE];
+	unsigned int sid_ctx_len = 0;
+	struct crtlist_entry *entry = ckch_inst ? ckch_inst->crtlist_entry : NULL;
+	int ret = 0;
+
+	mdctx = EVP_MD_CTX_new();
+	if (!mdctx ||
+	    EVP_DigestInit_ex(mdctx, EVP_sha256(), NULL) != 1 ||
+	    EVP_DigestUpdate(mdctx, SHCTX_APPNAME, sizeof(SHCTX_APPNAME)) != 1 ||
+	    !ssl_ctx_hash_X509(mdctx, SSL_CTX_get0_certificate(ctx)) ||
+	    !ssl_ctx_hash_filters(mdctx, entry ? entry->filters : NULL, entry ? entry->fcount : 0) ||
+	    EVP_DigestUpdate(mdctx, &verify, sizeof(verify)) != 1 ||
+	    !ssl_ctx_hash_store(mdctx, ctx) ||
+	    EVP_DigestUpdate(mdctx, bind_conf->ca_ignerr_bitfield,
+	                     sizeof(bind_conf->ca_ignerr_bitfield)) != 1 ||
+	    EVP_DigestUpdate(mdctx, bind_conf->crt_ignerr_bitfield,
+	                     sizeof(bind_conf->crt_ignerr_bitfield)) != 1 ||
+	    EVP_DigestFinal_ex(mdctx, sid_ctx, &sid_ctx_len) != 1 ||
+	    sid_ctx_len > SSL_MAX_SID_CTX_LENGTH ||
+	    SSL_CTX_set_session_id_context(ctx, sid_ctx, sid_ctx_len) != 1)
+		goto out;
+
+	ret = 1;
+
+out:
+	EVP_MD_CTX_free(mdctx);
+	return ret;
+}
+#endif /* !USE_OPENSSL_WOLFSSL */
 
 /* Set session cache mode to server and disable openssl internal cache.
  * Set shared cache callbacks on an ssl context.
@@ -4572,7 +5029,8 @@ error:
  * This function applies the SSL configuration on a SSL_CTX
  * It returns an error code and fills the <err> buffer
  */
-static int ssl_sock_prepare_ctx(struct bind_conf *bind_conf, struct ssl_bind_conf *ssl_conf, SSL_CTX *ctx, char **err)
+static int ssl_sock_prepare_ctx(struct bind_conf *bind_conf, struct ssl_bind_conf *ssl_conf, SSL_CTX *ctx,
+                                 struct ckch_inst *ckch_inst, char **err)
 {
 	struct proxy *curproxy = bind_conf->frontend;
 	int cfgerr = 0;
@@ -4689,6 +5147,13 @@ static int ssl_sock_prepare_ctx(struct bind_conf *bind_conf, struct ssl_bind_con
 #endif
 
 	ssl_set_shctx(ctx);
+#ifndef USE_OPENSSL_WOLFSSL
+	if (!ssl_set_session_id_context(ctx, bind_conf, ssl_conf, verify, ckch_inst)) {
+		memprintf(err, "%sProxy '%s': unable to set the SSL session context for bind '%s' at [%s:%d].\n",
+		          err && *err ? *err : "", bind_conf->frontend->id, bind_conf->arg, bind_conf->file, bind_conf->line);
+		cfgerr |= ERR_ALERT | ERR_FATAL;
+	}
+#endif /* !USE_OPENSSL_WOLFSSL */
 	conf_ciphers = (ssl_conf && ssl_conf->ciphers) ? ssl_conf->ciphers : bind_conf->ssl_conf.ciphers;
 	if (conf_ciphers &&
 	    !SSL_CTX_set_cipher_list(ctx, conf_ciphers)) {
@@ -4705,6 +5170,15 @@ static int ssl_sock_prepare_ctx(struct bind_conf *bind_conf, struct ssl_bind_con
 		          err && *err ? *err : "", curproxy->id, conf_ciphersuites, bind_conf->arg, bind_conf->file, bind_conf->line);
 		cfgerr |= ERR_ALERT | ERR_FATAL;
 	}
+#if defined(OPENSSL_IS_AWSLC)
+	cfgerr |= ssl_fips_check_ciphersuites(conf_ciphersuites,
+	                                      &LIST_ELEM(bind_conf->listeners.n, struct listener *, by_bind)->obj_type, err);
+#endif
+#endif
+
+#if defined(OPENSSL_IS_AWSLC)
+	cfgerr |= ssl_fips_check_ciphers(ctx,
+	                                 &LIST_ELEM(bind_conf->listeners.n, struct listener *, by_bind)->obj_type, err);
 #endif
 
 #ifndef OPENSSL_NO_DH
@@ -4754,6 +5228,10 @@ static int ssl_sock_prepare_ctx(struct bind_conf *bind_conf, struct ssl_bind_con
 		}
 		(void)SSL_CTX_set_ecdh_auto(ctx, 1);
 	}
+#if defined(OPENSSL_IS_AWSLC)
+	cfgerr |= ssl_fips_check_curves(conf_curves,
+	                                &LIST_ELEM(bind_conf->listeners.n, struct listener *, by_bind)->obj_type, err);
+#endif
 #endif /* defined(SSL_CTX_set1_curves_list) */
 
 	if (!conf_curves) {
@@ -4801,6 +5279,10 @@ static int ssl_sock_prepare_ctx(struct bind_conf *bind_conf, struct ssl_bind_con
 			cfgerr |= ERR_ALERT | ERR_FATAL;
 		}
 	}
+#if defined(OPENSSL_IS_AWSLC)
+	cfgerr |= ssl_fips_check_sigalgs(conf_sigalgs,
+	                                 &LIST_ELEM(bind_conf->listeners.n, struct listener *, by_bind)->obj_type, err);
+#endif
 #endif
 
 #if defined(SSL_CTX_set1_client_sigalgs_list)
@@ -4812,6 +5294,10 @@ static int ssl_sock_prepare_ctx(struct bind_conf *bind_conf, struct ssl_bind_con
 			cfgerr |= ERR_ALERT | ERR_FATAL;
 		}
 	}
+#if defined(OPENSSL_IS_AWSLC)
+	cfgerr |= ssl_fips_check_sigalgs(conf_client_sigalgs,
+	                                 &LIST_ELEM(bind_conf->listeners.n, struct listener *, by_bind)->obj_type, err);
+#endif
 #endif
 
 #ifdef USE_QUIC_OPENSSL_COMPAT
@@ -4837,7 +5323,7 @@ int ssl_sock_prep_ctx_and_inst(struct bind_conf *bind_conf, struct ssl_bind_conf
 {
 	int errcode = 0;
 
-	errcode |= ssl_sock_prepare_ctx(bind_conf, ssl_conf, ctx, err);
+	errcode |= ssl_sock_prepare_ctx(bind_conf, ssl_conf, ctx, ckch_inst, err);
 	if (!errcode && ckch_inst)
 		ckch_inst_add_cafile_link(ckch_inst, bind_conf, ssl_conf, NULL);
 
@@ -4914,6 +5400,8 @@ static int ssl_sock_srv_verifycbk(int ok, X509_STORE_CTX *ctx)
 	int i;
 	__X509_NAME_CONST__ X509_NAME *cert_subject;
 	char *str;
+	int len;
+	int san_status = 0;
 
 	if (ok == 0)
 		return ok;
@@ -4957,17 +5445,23 @@ static int ssl_sock_srv_verifycbk(int ok, X509_STORE_CTX *ctx)
 	if (!cert)
 		return ok;
 
-	alt_names = X509_get_ext_d2i(cert, NID_subject_alt_name, NULL, NULL);
+	alt_names = X509_get_ext_d2i(cert, NID_subject_alt_name, &san_status, NULL);
 	if (alt_names) {
 		for (i = 0; !ok && i < sk_GENERAL_NAME_num(alt_names); i++) {
 			GENERAL_NAME *name = sk_GENERAL_NAME_value(alt_names, i);
 			if (name->type == GEN_DNS) {
 #if HA_OPENSSL_VERSION_NUMBER < 0x00907000L
-				if (ASN1_STRING_to_UTF8((unsigned char **)&str, name->d.ia5) >= 0) {
+				if ((len = ASN1_STRING_to_UTF8((unsigned char **)&str, name->d.ia5)) >= 0) {
 #else
-				if (ASN1_STRING_to_UTF8((unsigned char **)&str, name->d.dNSName) >= 0) {
+				if ((len = ASN1_STRING_to_UTF8((unsigned char **)&str, name->d.dNSName)) >= 0) {
 #endif
-					ok = ssl_sock_srv_hostcheck(str, servername);
+					/* the hostname matcher works on a NUL
+					 * terminated string, so a name carrying
+					 * an embedded NUL must be rejected or it
+					 * would match its truncated form.
+					 */
+					if (strlen(str) == len)
+						ok = ssl_sock_srv_hostcheck(str, servername);
 					OPENSSL_free(str);
 				}
 			}
@@ -4975,14 +5469,17 @@ static int ssl_sock_srv_verifycbk(int ok, X509_STORE_CTX *ctx)
 		sk_GENERAL_NAME_pop_free(alt_names, GENERAL_NAME_free);
 	}
 
+	/* Only an absent SAN extension (status -1) permits CN fallback. */
 	cert_subject = X509_get_subject_name(cert);
 	i = -1;
-	while (!ok && (i = X509_NAME_get_index_by_NID(cert_subject, NID_commonName, i)) != -1) {
+	while (san_status == -1 && !ok && (i = X509_NAME_get_index_by_NID(cert_subject, NID_commonName, i)) != -1) {
 		__X509_NAME_CONST__ X509_NAME_ENTRY *entry = X509_NAME_get_entry(cert_subject, i);
 		__X509_NAME_CONST__ ASN1_STRING *value;
 		value = X509_NAME_ENTRY_get_data(entry);
-		if (ASN1_STRING_to_UTF8((unsigned char **)&str, value) >= 0) {
-			ok = ssl_sock_srv_hostcheck(str, servername);
+		if ((len = ASN1_STRING_to_UTF8((unsigned char **)&str, value)) >= 0) {
+			/* see above about embedded NULs */
+			if (strlen(str) == len)
+				ok = ssl_sock_srv_hostcheck(str, servername);
 			OPENSSL_free(str);
 		}
 	}
@@ -5012,9 +5509,17 @@ int ssl_sock_prepare_srv_ctx(struct server *srv)
 		}
 	}
 
-	/* The QUIC server xprt has already been set. */
-	if (srv->use_ssl == 1 && !srv_is_quic(srv))
-		srv->xprt = &ssl_sock;
+	if (srv->use_ssl == 1) {
+#ifdef USE_QUIC
+		if (srv_is_quic(srv)) {
+			mark_tainted(TAINTED_CONFIG_EXP_KW_DECLARED);
+			srv->xprt = xprt_get(XPRT_QUIC);
+			quic_transport_params_init(&srv->quic_params, 0);
+		}
+		else
+#endif
+			srv->xprt = &ssl_sock;
+	}
 
 	if (srv->ssl_ctx.client_crt) {
 		const int create_if_none = srv->flags & SRV_F_DYNAMIC ? 0 : 1;
@@ -5086,6 +5591,9 @@ static int ssl_sock_prepare_srv_ssl_ctx(const struct server *srv, SSL_CTX *ctx)
 #if defined(SSL_CTX_set1_curves_list)
 	const char *conf_curves = NULL;
 #endif
+#if defined(OPENSSL_IS_AWSLC)
+	char *err = NULL;
+#endif
 	X509_STORE *store = SSL_CTX_get_cert_store(ctx);
 
 	/* QUIC supports only TLS 1.3. Skip these TLS versions settings. */
@@ -5097,6 +5605,10 @@ static int ssl_sock_prepare_srv_ssl_ctx(const struct server *srv, SSL_CTX *ctx)
 			   "Use only 'ssl-min-ver' and 'ssl-max-ver' to fix.\n");
 	else
 		flags = conf_ssl_methods->flags;
+
+#if defined(OPENSSL_IS_AWSLC)
+	cfgerr += !!ssl_fips_check_version(conf_ssl_methods->min, &srv->obj_type);
+#endif
 
 	/* Real min and max should be determinate with configuration and openssl's capabilities */
 	if (conf_ssl_methods->min)
@@ -5245,6 +5757,21 @@ static int ssl_sock_prepare_srv_ssl_ctx(const struct server *srv, SSL_CTX *ctx)
 			 srv->ssl_ctx.ciphersuites);
 		cfgerr++;
 	}
+#if defined(OPENSSL_IS_AWSLC)
+	if (ssl_fips_check_ciphersuites(srv->ssl_ctx.ciphersuites, &srv->obj_type, &err)) {
+		ha_alert("%s", err);
+		ha_free(&err);
+		cfgerr++;
+	}
+#endif
+#endif
+
+#if defined(OPENSSL_IS_AWSLC)
+	if (ssl_fips_check_ciphers(ctx, &srv->obj_type, &err)) {
+		ha_alert("%s", err);
+		ha_free(&err);
+		cfgerr++;
+	}
 #endif
 #if defined(OPENSSL_NPN_NEGOTIATED) && !defined(OPENSSL_NO_NEXTPROTONEG)
 	if (srv->ssl_ctx.npn_str)
@@ -5264,6 +5791,13 @@ static int ssl_sock_prepare_srv_ssl_ctx(const struct server *srv, SSL_CTX *ctx)
 			cfgerr++;
 		}
 	}
+#if defined(OPENSSL_IS_AWSLC)
+	if (ssl_fips_check_sigalgs(conf_sigalgs, &srv->obj_type, &err)) {
+		ha_alert("%s", err);
+		ha_free(&err);
+		cfgerr++;
+	}
+#endif
 #endif
 #if defined(SSL_CTX_set1_client_sigalgs_list)
 	conf_client_sigalgs = srv->ssl_ctx.client_sigalgs;
@@ -5274,6 +5808,13 @@ static int ssl_sock_prepare_srv_ssl_ctx(const struct server *srv, SSL_CTX *ctx)
 			cfgerr++;
 		}
 	}
+#if defined(OPENSSL_IS_AWSLC)
+	if (ssl_fips_check_sigalgs(conf_client_sigalgs, &srv->obj_type, &err)) {
+		ha_alert("%s", err);
+		ha_free(&err);
+		cfgerr++;
+	}
+#endif
 #endif
 
 #if defined(SSL_CTX_set1_curves_list)
@@ -5285,7 +5826,24 @@ static int ssl_sock_prepare_srv_ssl_ctx(const struct server *srv, SSL_CTX *ctx)
 			cfgerr++;
 		}
 	}
+#if defined(OPENSSL_IS_AWSLC)
+	if (ssl_fips_check_curves(conf_curves, &srv->obj_type, &err)) {
+		ha_alert("%s", err);
+		ha_free(&err);
+		cfgerr++;
+	}
+#endif
 #endif /* defined(SSL_CTX_set1_curves_list) */
+
+#if !defined(OPENSSL_IS_AWSLC) && !defined(USE_OPENSSL_WOLFSSL)
+	if (srv->ssl_ctx.options & SRV_SSL_O_PHA) {
+		if (!srv->ssl_ctx.client_crt) {
+			ha_alert("Proxy '%s': 'pha' option requires a 'crt' parameter.\n", curproxy->id);
+			cfgerr++;
+		} else
+			SSL_CTX_set_post_handshake_auth(ctx, 1);
+	}
+#endif
 
 	return cfgerr;
 }
@@ -5458,12 +6016,15 @@ int ssl_sock_prepare_bind_conf(struct bind_conf *bind_conf)
 		struct sni_ctx *sni_ctx;
 
 		/* if we use the generate-certificates option, look for the first default cert available */
+		HA_RWLOCK_RDLOCK(SNI_LOCK, &bind_conf->sni_lock);
 		sni_ctx = ssl_sock_choose_sni_ctx(bind_conf, NULL, "", 1, 1);
 		if (!sni_ctx) {
+			HA_RWLOCK_RDUNLOCK(SNI_LOCK, &bind_conf->sni_lock);
 			ha_alert("Proxy '%s': no SSL certificate specified for bind '%s' and 'generate-certificates' option at [%s:%d] (use 'crt').\n",
 				 px->id, bind_conf->arg, bind_conf->file, bind_conf->line);
 			return -1;
 		}
+		HA_RWLOCK_RDUNLOCK(SNI_LOCK, &bind_conf->sni_lock);
 	}
 
 	if (!ssl_shctx && global.tune.sslcachesize) {
@@ -5528,6 +6089,15 @@ void ssl_sock_free_srv_ctx(struct server *srv)
 	srv->ssl_ctx.sni = NULL;
 #endif
 	ha_free(&srv->ssl_ctx.ciphers);
+#if defined(SSL_CTX_set1_curves_list)
+	ha_free(&srv->ssl_ctx.curves);
+#endif
+#if defined(SSL_CTX_set1_sigalgs_list)
+	ha_free(&srv->ssl_ctx.sigalgs);
+#endif
+#if defined(SSL_CTX_set1_client_sigalgs_list)
+	ha_free(&srv->ssl_ctx.client_sigalgs);
+#endif
 #ifdef HAVE_SSL_CTX_SET_CIPHERSUITES
 	ha_free(&srv->ssl_ctx.ciphersuites);
 #endif
@@ -5589,7 +6159,11 @@ void ssl_sock_destroy_bind_conf(struct bind_conf *bind_conf)
 	free(bind_conf->ca_sign_pass);
 	if (bind_conf->keys_ref && !--bind_conf->keys_ref->refcount) {
 		free(bind_conf->keys_ref->filename);
-		free(bind_conf->keys_ref->tlskeys);
+		if (bind_conf->keys_ref->tlskeys) {
+			ha_memset_s(bind_conf->keys_ref->tlskeys, 0,
+			            sizeof(*bind_conf->keys_ref->tlskeys) * TLS_TICKETS_NO);
+			free(bind_conf->keys_ref->tlskeys);
+		}
 		LIST_DELETE(&bind_conf->keys_ref->list);
 		free(bind_conf->keys_ref);
 	}
@@ -5670,14 +6244,6 @@ static int ssl_sock_start(struct connection *conn, void *xprt_ctx)
 		if (ret < 0)
 			return ret;
 	}
-#ifdef HA_USE_KTLS
-	/*
-	 * Make the socket usable for kTLS. That does not mean that we will
-	 * use kTLS, though, just that the socket will be able to do it.
-	 */
-	if ((ctx->flags & SSL_SOCK_F_KTLS_ENABLED) && setsockopt(conn->handle.fd, SOL_TCP, TCP_ULP, "tls", sizeof("tls")) != 0)
-		ctx->flags &= ~SSL_SOCK_F_KTLS_ENABLED;
-#endif
 	tasklet_wakeup(ctx->wait_event.tasklet);
 
 	return 0;
@@ -5709,12 +6275,7 @@ int increment_sslconn()
  */
 void ssl_sock_srv_try_reuse_sess(struct ssl_sock_ctx *ctx, struct server *srv)
 {
-#ifdef USE_QUIC
-	struct quic_conn *qc = ctx->qc;
-	struct connection *conn = qc ? qc->conn : ctx->conn;
-#else
 	struct connection *conn = ctx->conn;
-#endif
 
 	/* Do nothing for check connections */
 	if (conn->flags & CO_FL_SSL_NO_CACHED_INFO)
@@ -5797,6 +6358,29 @@ void ssl_sock_srv_try_reuse_sess(struct ssl_sock_ctx *ctx, struct server *srv)
  * handshake flag on the connection. It is safe to call it multiple times.
  * It returns 0 on success and -1 in error case.
  */
+/* kTLS silently corrupts streams on libraries that keep referencing the caller's
+ * buffer after a blocked send (fixed in 3.4.6 and 3.5.7), so it is refused by
+ * default and the user has to opt in.
+ */
+int ssl_sock_ktls_allowed(void)
+{
+#ifdef HAVE_KTLS_TX_RETRY_FIX
+	return 1;
+#else
+	static char warned;
+
+	if (global_ssl.ktls_unsafe)
+		return 1;
+	if (!warned) {
+		warned = 1;
+		ha_notice("kTLS disabled: this OpenSSL version is affected by a known "
+		          "kTLS bug; upgrade to at least 3.4.6 or 3.5.7, or set "
+		          "'tune.ssl.ktls-unsafe' to use it anyway.\n");
+	}
+	return 0;
+#endif
+}
+
 static int ssl_sock_init(struct connection *conn, void **xprt_ctx)
 {
 	struct ssl_sock_ctx *ctx;
@@ -5833,6 +6417,8 @@ static int ssl_sock_init(struct connection *conn, void **xprt_ctx)
 	ctx->xprt_ctx = NULL;
 	ctx->error_code = 0;
 	ctx->flags = SSL_SOCK_F_EARLY_ENABLED;
+	ctx->keyupdate_tokens = global_ssl.keyupdate_max;
+	ctx->keyupdate_last_ms = now_ms;
 #ifdef HA_USE_KTLS
 	ctx->record_type = 0;
 #endif
@@ -5874,7 +6460,8 @@ static int ssl_sock_init(struct connection *conn, void **xprt_ctx)
 		ssl_sock_srv_try_reuse_sess(ctx, srv);
 
 #ifdef HA_USE_KTLS
-		if ((srv->ssl_ctx.options & SRV_SSL_O_KTLS) && !(global.tune.options & GTUNE_NO_KTLS)) {
+		if ((srv->ssl_ctx.options & SRV_SSL_O_KTLS) &&
+		    !(global.tune.options & GTUNE_NO_KTLS) && ssl_sock_ktls_allowed()) {
 #ifdef HAVE_VANILLA_OPENSSL
 			SSL_set_options(ctx->ssl, SSL_OP_ENABLE_KTLS);
 #endif
@@ -5921,7 +6508,8 @@ static int ssl_sock_init(struct connection *conn, void **xprt_ctx)
 #endif
 
 #ifdef HA_USE_KTLS
-		if (bc->ssl_conf.ktls && !(global.tune.options & GTUNE_NO_KTLS)) {
+		if (bc->ssl_conf.ktls &&
+		    !(global.tune.options & GTUNE_NO_KTLS) && ssl_sock_ktls_allowed()) {
 #ifdef HAVE_VANILLA_OPENSSL
 			SSL_set_options(ctx->ssl, SSL_OP_ENABLE_KTLS);
 #endif
@@ -6026,7 +6614,7 @@ void ssl_sock_handle_hs_error(struct connection *conn)
  */
 static int ssl_sock_handshake(struct connection *conn, unsigned int flag)
 {
-	struct ssl_sock_ctx *ctx = conn_get_ssl_sock_ctx(conn);
+	struct ssl_sock_ctx *ctx;
 	int ret;
 	struct ssl_counters *counters = NULL;
 	struct ssl_counters *counters_px = NULL;
@@ -6038,6 +6626,7 @@ static int ssl_sock_handshake(struct connection *conn, unsigned int flag)
 	if (!conn_ctrl_ready(conn))
 		return 0;
 
+	ctx = conn_get_ssl_sock_ctx(conn);
 	if (!ctx)
 		goto out_error;
 
@@ -6617,6 +7206,9 @@ static void ssl_sock_setup_ktls(struct ssl_sock_ctx *ctx)
 	if (!(ctx->flags & SSL_SOCK_F_KTLS_ENABLED))
 		return;
 
+	if (ktls_enable_ulp(ctx) == -1)
+		return;
+
 	switch (SSL_version(ctx->ssl)) {
 		case TLS_1_2_VERSION:
 			is_tls_12 = 1;
@@ -7002,8 +7594,10 @@ struct task *ssl_sock_io_cb(struct task *t, void *context, unsigned int state)
 				if (ret < 0)
 					closed_connection = 1;
 			}
-			if (closed_connection)
+			if (closed_connection) {
+				conn = NULL;
 				t = NULL;
+			}
 			goto leave;
 		}
 	}
@@ -7030,6 +7624,7 @@ leave:
 				if (!session_reinsert_idle_conn(conn->owner, conn)) {
 					/* session add conn failure */
 					CALL_MUX_NO_RET(conn->mux, destroy(conn->ctx));
+					conn = NULL;
 					t = NULL;
 				}
 			}
@@ -7042,6 +7637,7 @@ leave:
 		else {
 			/* Do not store an idle conn if server in maintenance. */
 			CALL_MUX_NO_RET(conn->mux, destroy(conn->ctx));
+			conn = NULL;
 			t = NULL;
 		}
 	}
@@ -7078,8 +7674,12 @@ static size_t ssl_sock_to_buf(struct connection *conn, void *xprt_ctx, struct bu
 		memcpy(b_tail(buf), b_head(&ctx->early_buf), try);
 		b_add(buf, try);
 		b_del(&ctx->early_buf, try);
-		if (b_data(&ctx->early_buf) == 0)
-			b_free(&ctx->early_buf);
+		if (b_data(&ctx->early_buf) == 0) {
+			if (!(ctx->conn->flags & CO_FL_EARLY_SSL_HS))
+				b_free(&ctx->early_buf);
+			else
+				b_reset(&ctx->early_buf);
+		}
 		TRACE_STATE("read early data", SSL_EV_CONN_RECV|SSL_EV_CONN_RECV_EARLY, conn, &try);
 		return try;
 	}
@@ -7130,7 +7730,7 @@ static size_t ssl_sock_to_buf(struct connection *conn, void *xprt_ctx, struct bu
 						/*
 						 * Just ignore new session tickets
 						 */
-						b_del(buf, ret);
+						b_sub(buf, ret);
 						continue;
 
 					} else if (record_type != SSL3_RT_APPLICATION_DATA) {
@@ -7140,7 +7740,7 @@ static size_t ssl_sock_to_buf(struct connection *conn, void *xprt_ctx, struct bu
 						 */
 						if (record_type == SSL3_RT_ALERT && ret == 2 &&
 						    tmpbuf[0] == SSL_TLSEXT_ERR_ALERT_WARNING && tmpbuf[1] == SSL_AD_CLOSE_NOTIFY) {
-							b_del(buf, ret);
+							b_sub(buf, ret);
 							goto read0;
 						} else {
 							conn->err_code = CO_ER_SSL_FATAL;
@@ -7238,6 +7838,8 @@ static size_t ssl_sock_to_buf(struct connection *conn, void *xprt_ctx, struct bu
 		}
 	}
  leave:
+	if (ctx)
+		ctx->flags &= ~SSL_SOCK_F_KTLS_RX_CTRL;
 	TRACE_LEAVE(SSL_EV_CONN_RECV, conn);
 	return done;
 
@@ -8167,7 +8769,10 @@ static int cli_parse_set_tlskeys(char **args, char *payload, struct appctx *appc
 		return cli_err(appctx, "'set ssl tls-key' received invalid base64 encoded TLS key.\n");
 
 	trash.data = ret;
-	if (ssl_sock_update_tlskey_ref(ref, &trash) < 0)
+	ret = ssl_sock_update_tlskey_ref(ref, &trash);
+	ha_memset_s(trash.area, 0, trash.data);
+	chunk_reset(&trash);
+	if (ret < 0)
 		return cli_err(appctx, "'set ssl tls-key' received a key of wrong size.\n");
 
 	return cli_msg(appctx, LOG_INFO, "TLS ticket key updated!\n");
@@ -8261,7 +8866,16 @@ static int ssl_sock_get_capability(struct connection *conn, void *xprt_ctx, enum
 			ret = arg;
 			if ((ctx->flags & (SSL_SOCK_F_KTLS_RECV | SSL_SOCK_F_KTLS_SEND)) ==
 			                  (SSL_SOCK_F_KTLS_RECV | SSL_SOCK_F_KTLS_SEND)) {
-#ifdef USE_VANILLA_OPENSSL
+				/*
+				 * If we tried to splice and received
+				 * a non-application data record, don't try
+				 * to splice again, we have to go the regular
+				 * route for that record.
+				 */
+				if (ctx->flags & SSL_SOCK_F_KTLS_RX_CTRL)
+					*ret = XPRT_CONN_COULD_SPLICE;
+				else
+#ifdef HAVE_VANILLA_OPENSSL
 				/*
 				 * We can splice yet if there's still
 				 * data in OpenSSL internal buffers
@@ -8475,6 +9089,37 @@ static void __ssl_sock_init(void)
 		global_ssl.connect_default_ciphersuites = strdup(global_ssl.connect_default_ciphersuites);
 #endif
 
+#if defined(OPENSSL_IS_AWSLC)
+	/* When AWS-LC is built in FIPS mode, override any compile-time cipher
+	 * defaults with the FIPS-approved sets. This runs before the config
+	 * parser so that explicit ssl-default-{bind,server}-ciphers{suites}
+	 * keywords in the global section still take precedence. */
+	if (FIPS_mode()) {
+		free(global_ssl.listen_default_ciphers);
+		global_ssl.listen_default_ciphers = strdup(LISTEN_DEFAULT_FIPS_CIPHERS);
+		free(global_ssl.connect_default_ciphers);
+		global_ssl.connect_default_ciphers = strdup(CONNECT_DEFAULT_FIPS_CIPHERS);
+		free(global_ssl.listen_default_ciphersuites);
+		global_ssl.listen_default_ciphersuites = strdup(LISTEN_DEFAULT_FIPS_CIPHERSUITES);
+		free(global_ssl.connect_default_ciphersuites);
+		global_ssl.connect_default_ciphersuites = strdup(CONNECT_DEFAULT_FIPS_CIPHERSUITES);
+		free(global_ssl.listen_default_curves);
+		global_ssl.listen_default_curves = strdup(LISTEN_DEFAULT_FIPS_CURVES);
+		free(global_ssl.connect_default_curves);
+		global_ssl.connect_default_curves = strdup(CONNECT_DEFAULT_FIPS_CURVES);
+#if defined(SSL_CTX_set1_sigalgs_list)
+		free(global_ssl.listen_default_sigalgs);
+		global_ssl.listen_default_sigalgs = strdup(LISTEN_DEFAULT_FIPS_SIGALGS);
+		free(global_ssl.connect_default_sigalgs);
+		global_ssl.connect_default_sigalgs = strdup(CONNECT_DEFAULT_FIPS_SIGALGS);
+		free(global_ssl.listen_default_client_sigalgs);
+		global_ssl.listen_default_client_sigalgs = strdup(LISTEN_DEFAULT_FIPS_CLIENT_SIGALGS);
+		free(global_ssl.connect_default_client_sigalgs);
+		global_ssl.connect_default_client_sigalgs = strdup(CONNECT_DEFAULT_FIPS_CLIENT_SIGALGS);
+#endif
+	}
+#endif /* OPENSSL_IS_AWSLC */
+
 	xprt_register(XPRT_SSL, &ssl_sock);
 #if HA_OPENSSL_VERSION_NUMBER < 0x10100000L
 	SSL_library_init();
@@ -8608,9 +9253,7 @@ static void ssl_register_build_options()
 #endif
 #endif
 	       "", ptr);
-#if defined(USE_OPENSSL) && (HA_OPENSSL_VERSION_NUMBER < 0x3000000fL)
-	memprintf(&ptr, "%s\nSSL library FIPS mode : %s", ptr, FIPS_mode() ? "yes" : "no");
-#endif
+	memprintf(&ptr, "%s\nSSL library FIPS mode : %s", ptr, openssl_fips_mode() > 0 ? "yes" : "no");
 	memprintf(&ptr, "%s\nSSL library default verify directory : %s", ptr, ha_default_cert_dir());
 	memprintf(&ptr, "%s\nSSL library supports :", ptr);
 	for (i = CONF_TLSV_MIN; i <= CONF_TLSV_MAX; i++)

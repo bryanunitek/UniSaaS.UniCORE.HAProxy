@@ -35,17 +35,14 @@ DECLARE_TYPED_POOL(pool_head_tasklet, "tasklet", struct tasklet, 0, 64);
  */
 DECLARE_TYPED_POOL(pool_head_notification, "notification", struct notification);
 
-/* The lock protecting all wait queues at once. For now we have no better
- * alternative since a task may have to be removed from a queue and placed
- * into another one. Storing the WQ index into the task doesn't seem to be
- * sufficient either.
- */
-__decl_aligned_rwlock(wq_lock);
-
 /* used to detect if the scheduler looks stuck (for warnings) */
 static struct {
 	int sched_stuck THREAD_ALIGNED();
 } sched_ctx[MAX_THREADS];
+
+#if !defined(HA_CAS_IS_8B) && !defined(HA_HAVE_CAS_DW)
+__decl_thread(HA_SPINLOCK_T task_state_tid);
+#endif
 
 /* Flags the task <t> for immediate destruction and puts it into its first
  * thread's shared tasklet list if not yet queued/running. This will bypass
@@ -82,7 +79,9 @@ void task_kill(struct task *t)
 			 * Note: that's a task so it must be accounted for as such. Pick
 			 * the task's first thread for the job.
 			 */
-			thr = t->tid >= 0 ? t->tid : tid;
+			thr = __task_get_current_owner(t->tid);
+			if (thr == -1)
+				thr = tid;
 
 			/* Beware: tasks that have never run don't have their ->list empty yet! */
 			MT_LIST_APPEND(&ha_thread_ctx[thr].shared_tasklet_list,
@@ -130,42 +129,61 @@ void tasklet_kill(struct tasklet *t)
 	}
 }
 
+/* Do not call this one, please use tasklet_wakeup_here() instead, as this one
+ * is the slow path of tasklet_wakeup_here() which performs some preliminary
+ * checks and sets TASK_QUEUED before calling this one. It is only permitted to
+ * call this function for tasks/tasklets that are not bound (->tid==-1) or that
+ * are bound to the local thread (->tid==tid || ->tid==-2-tid).
+ */
+void __tasklet_wakeup_here(struct tasklet *tl)
+{
+	BUG_ON_HOT(tl->tid != -1 && tl->tid != tid && tl->tid != -2 - tid);
+
+	if (_HA_ATOMIC_LOAD(&th_ctx->flags) & TH_FL_TASK_PROFILING)
+		tl->wake_date = now_mono_time();
+
+	/* this tasklet runs on the caller thread */
+	if (tl->state & TASK_HEAVY) {
+		LIST_APPEND(&th_ctx->tasklets[TL_HEAVY], &tl->list);
+		th_ctx->tl_class_mask |= 1 << TL_HEAVY;
+	}
+	else if (unlikely(tl->state & TASK_RT)) {
+		LIST_APPEND(&th_ctx->tasklets[TL_RT], &tl->list);
+		th_ctx->tl_class_mask |= 1 << TL_RT;
+	}
+	else if (tl->state & TASK_SELF_WAKING) {
+		LIST_APPEND(&th_ctx->tasklets[TL_BULK], &tl->list);
+		th_ctx->tl_class_mask |= 1 << TL_BULK;
+	}
+	else if ((struct task *)tl == th_ctx->current && !(tl->state & TASK_WOKEN_ANY)) {
+		LIST_APPEND(&th_ctx->tasklets[TL_BULK], &tl->list);
+		th_ctx->tl_class_mask |= 1 << TL_BULK;
+	}
+	else if (th_ctx->current_queue < 0) {
+		LIST_APPEND(&th_ctx->tasklets[TL_URGENT], &tl->list);
+		th_ctx->tl_class_mask |= 1 << TL_URGENT;
+	}
+	else {
+		LIST_APPEND(&th_ctx->tasklets[TL_NORMAL], &tl->list);
+		th_ctx->tl_class_mask |= 1 << TL_NORMAL;
+	}
+	_HA_ATOMIC_INC(&th_ctx->rq_total);
+}
+
 /* Do not call this one, please use tasklet_wakeup_on() instead, as this one is
  * the slow path of tasklet_wakeup_on() which performs some preliminary checks
- * and sets TASK_QUEUED before calling this one. A negative <thr> designates
- * the current thread.
+ * and sets TASK_QUEUED before calling this one.
  */
 void __tasklet_wakeup_on(struct tasklet *tl, int thr)
 {
-	if (likely(thr < 0)) {
-		/* this tasklet runs on the caller thread */
-		if (tl->state & TASK_HEAVY) {
-			LIST_APPEND(&th_ctx->tasklets[TL_HEAVY], &tl->list);
-			th_ctx->tl_class_mask |= 1 << TL_HEAVY;
-		}
-		else if (tl->state & TASK_SELF_WAKING) {
-			LIST_APPEND(&th_ctx->tasklets[TL_BULK], &tl->list);
-			th_ctx->tl_class_mask |= 1 << TL_BULK;
-		}
-		else if ((struct task *)tl == th_ctx->current && !(tl->state & TASK_WOKEN_ANY)) {
-			LIST_APPEND(&th_ctx->tasklets[TL_BULK], &tl->list);
-			th_ctx->tl_class_mask |= 1 << TL_BULK;
-		}
-		else if (th_ctx->current_queue < 0) {
-			LIST_APPEND(&th_ctx->tasklets[TL_URGENT], &tl->list);
-			th_ctx->tl_class_mask |= 1 << TL_URGENT;
-		}
-		else {
-			LIST_APPEND(&th_ctx->tasklets[TL_NORMAL], &tl->list);
-			th_ctx->tl_class_mask |= 1 << TL_NORMAL;
-		}
-		_HA_ATOMIC_INC(&th_ctx->rq_total);
-	} else {
-		/* this tasklet runs on a specific thread. */
-		MT_LIST_APPEND(&ha_thread_ctx[thr].shared_tasklet_list, list_to_mt_list(&tl->list));
-		_HA_ATOMIC_INC(&ha_thread_ctx[thr].rq_total);
-		wake_thread(thr);
-	}
+	BUG_ON_HOT(thr < 0);
+
+	if (_HA_ATOMIC_LOAD(&ha_thread_ctx[thr].flags) & TH_FL_TASK_PROFILING)
+		tl->wake_date = now_mono_time();
+
+	MT_LIST_APPEND(&ha_thread_ctx[thr].shared_tasklet_list, list_to_mt_list(&tl->list));
+	_HA_ATOMIC_INC(&ha_thread_ctx[thr].rq_total);
+	wake_thread(thr);
 }
 
 /* Do not call this one, please use tasklet_wakeup_after_on() instead, as this one is
@@ -175,33 +193,17 @@ void __tasklet_wakeup_on(struct tasklet *tl, int thr)
 struct list *__tasklet_wakeup_after(struct list *head, struct tasklet *tl)
 {
 	BUG_ON(tl->tid >= 0 && tid != tl->tid);
+
 	/* this tasklet runs on the caller thread */
 	if (!head) {
-		if (tl->state & TASK_HEAVY) {
-			LIST_INSERT(&th_ctx->tasklets[TL_HEAVY], &tl->list);
-			th_ctx->tl_class_mask |= 1 << TL_HEAVY;
-		}
-		else if (tl->state & TASK_SELF_WAKING) {
-			LIST_INSERT(&th_ctx->tasklets[TL_BULK], &tl->list);
-			th_ctx->tl_class_mask |= 1 << TL_BULK;
-		}
-		else if ((struct task *)tl == th_ctx->current && !(tl->state & TASK_WOKEN_ANY)) {
-			LIST_INSERT(&th_ctx->tasklets[TL_BULK], &tl->list);
-			th_ctx->tl_class_mask |= 1 << TL_BULK;
-		}
-		else if (th_ctx->current_queue < 0) {
-			LIST_INSERT(&th_ctx->tasklets[TL_URGENT], &tl->list);
-			th_ctx->tl_class_mask |= 1 << TL_URGENT;
-		}
-		else {
-			LIST_INSERT(&th_ctx->tasklets[TL_NORMAL], &tl->list);
-			th_ctx->tl_class_mask |= 1 << TL_NORMAL;
-		}
+		__tasklet_wakeup_here(tl);
 	}
 	else {
+		if (_HA_ATOMIC_LOAD(&th_ctx->flags) & TH_FL_TASK_PROFILING)
+			tl->wake_date = now_mono_time();
 		LIST_APPEND(head, &tl->list);
+		_HA_ATOMIC_INC(&th_ctx->rq_total);
 	}
-	_HA_ATOMIC_INC(&th_ctx->rq_total);
 	return &tl->list;
 }
 
@@ -216,7 +218,22 @@ struct list *__tasklet_wakeup_after(struct list *head, struct tasklet *tl)
 void __task_wakeup(struct task *t)
 {
 	struct eb_root *root = &th_ctx->rqueue;
-	int thr __maybe_unused = t->tid >= 0 ? t->tid : tid;
+	/*
+	 * At this point the task tid should always be set to the relevant
+	 * thread, so we can just use __task_get_current_owner();
+	 */
+	int thr __maybe_unused = __task_get_current_owner(t->tid);
+
+	BUG_ON(t->tid == -1);
+
+	if (unlikely(_HA_ATOMIC_LOAD(&t->state) & TASK_RT)) {
+		/* real-time tasks must be super rare; they are woken up as tasklets. */
+		if (thr < 0 || thr == tid)
+			__tasklet_wakeup_here((struct tasklet *)t);
+		else
+			__tasklet_wakeup_on((struct tasklet *)t, thr);
+		return;
+	}
 
 #ifdef USE_THREAD
 	if (thr != tid) {
@@ -275,17 +292,37 @@ void __task_wakeup(struct task *t)
  * at all about locking so the caller must be careful when deciding whether to
  * lock or not around this call.
  */
-void __task_queue(struct task *task, struct eb_root *wq)
+void __task_queue(struct task *task)
 {
-#ifdef USE_THREAD
-	BUG_ON((wq == &tg_ctx->timers && task->tid >= 0) ||
-	       (wq == &th_ctx->timers && task->tid < 0) ||
-	       (wq != &tg_ctx->timers && wq != &th_ctx->timers));
-#endif
+	int old_state, new_state;
+	int old_tid;
+	int cur_owner;
+
 	/* if this happens the process is doomed anyway, so better catch it now
 	 * so that we have the caller in the stack.
 	 */
 	BUG_ON(task->expire == TICK_ETERNITY);
+
+	do {
+		new_state = old_state = _HA_ATOMIC_LOAD(&task->state);
+		if (old_state & TASK_KILLED)
+			return;
+		old_tid = _HA_ATOMIC_LOAD(&task->tid);
+		cur_owner = __task_get_current_owner(old_tid);
+		if (old_tid != -1 && cur_owner != tid)
+			new_state |= TASK_WOKEN_WQ;
+	} while (!(__task_set_state_and_tid(task, old_tid, __task_get_new_tid_field(old_tid), old_state, new_state)));
+
+	if (cur_owner != tid && cur_owner != -1) {
+		/*
+		 * If the task has already been woken up to be added in the
+		 * wait queue, nothing left to do, the target thread will
+		 * eventually do the right thing.
+		 */
+		if (!(old_state & TASK_WOKEN_WQ))
+			_task_wakeup(task, 0, NULL);
+		return;
+	}
 
 	if (likely(task_in_wq(task)))
 		__task_unlink_wq(task);
@@ -298,7 +335,7 @@ void __task_queue(struct task *task, struct eb_root *wq)
 		return;
 #endif
 
-	eb32_insert(wq, &task->wq);
+	eb32_insert(&th_ctx->timers, &task->wq);
 }
 
 /*
@@ -311,7 +348,6 @@ void wake_expired_tasks()
 	int max_processed = global.tune.runqueue_depth;
 	struct task *task;
 	struct eb32_node *eb;
-	__decl_thread(int key);
 
 	while (1) {
 		if (max_processed-- <= 0)
@@ -348,9 +384,55 @@ void wake_expired_tasks()
 
 		task = eb32_entry(eb, struct task, wq);
 		if (tick_is_expired(task->expire, now_ms)) {
+			int set_running = 0;
+
 			/* expired task, wake it up */
 			__task_unlink_wq(task);
-			_task_wakeup(task, TASK_WOKEN_TIMER, 0);
+			/*
+			 * If it's a shared task, see whether we should hand it
+			 * to a less loaded thread.
+			 */
+			if (unlikely(task->tid < 0) && global.nbthread > 1) {
+				int attempts = MIN(global.nbthread, 3);
+				while (attempts-- > 0) {
+					uint new_tid = statistical_prng_range(global.nbthread);
+
+					if (new_tid == tid)
+						continue;
+
+					ASSUME(new_tid < MAX_THREADS);
+					if (ha_thread_ctx[new_tid].rq_total * 2 < th_ctx->rq_total) {
+						int cur_state;
+						do {
+							cur_state = _HA_ATOMIC_LOAD(&task->state);
+							/*
+							 * Okay the task is already in our runqueue,
+							 * or somebody owns the
+							 * TASK_RUNNING flag because
+							 * it is calling task_schedule(), give up.
+							 */
+							if (cur_state & (TASK_QUEUED | TASK_RUNNING))
+								break;
+							/*
+							 * Make sure we have TASK_RUNNING set
+							 * so that the task don't
+							 * immediately run on the
+							 * new thread and gets
+							 * freed.
+							 */
+							if (__task_set_state_and_tid(task, task->tid, -2 - new_tid, cur_state, cur_state | TASK_RUNNING)) {
+								set_running = 1;
+								break;
+							}
+						} while (1);
+						break;
+					}
+				}
+			}
+			if (set_running)
+				task_drop_running(task, TASK_WOKEN_TIMER);
+			else
+				_task_wakeup(task, TASK_WOKEN_TIMER, 0);
 		}
 		else if (task->expire != eb->key) {
 			/* task is not expired but its key doesn't match so let's
@@ -358,7 +440,7 @@ void wake_expired_tasks()
 			 */
 			__task_unlink_wq(task);
 			if (tick_isset(task->expire))
-				__task_queue(task, &tt->timers);
+				__task_queue(task);
 		}
 		else {
 			/* task not expired and correctly placed. It may not be eternal. */
@@ -366,105 +448,12 @@ void wake_expired_tasks()
 			break;
 		}
 	}
-
-#ifdef USE_THREAD
-	if (eb_is_empty(&tg_ctx->timers))
-		goto leave;
-
-	HA_RWLOCK_RDLOCK(TASK_WQ_LOCK, &wq_lock);
-	eb = eb32_lookup_ge(&tg_ctx->timers, now_ms - TIMER_LOOK_BACK);
-	if (!eb) {
-		eb = eb32_first(&tg_ctx->timers);
-		if (likely(!eb)) {
-			HA_RWLOCK_RDUNLOCK(TASK_WQ_LOCK, &wq_lock);
-			goto leave;
-		}
-	}
-	key = eb->key;
-
-	if (tick_is_lt(now_ms, key)) {
-		HA_RWLOCK_RDUNLOCK(TASK_WQ_LOCK, &wq_lock);
-		goto leave;
-	}
-
-	/* There's really something of interest here, let's visit the queue */
-
-	if (HA_RWLOCK_TRYRDTOSK(TASK_WQ_LOCK, &wq_lock)) {
-		/* if we failed to grab the lock it means another thread is
-		 * already doing the same here, so let it do the job.
-		 */
-		HA_RWLOCK_RDUNLOCK(TASK_WQ_LOCK, &wq_lock);
-		goto leave;
-	}
-
-	while (1) {
-  lookup_next:
-		if (max_processed-- <= 0)
-			break;
-		eb = eb32_lookup_ge(&tg_ctx->timers, now_ms - TIMER_LOOK_BACK);
-		if (!eb) {
-			/* we might have reached the end of the tree, typically because
-			* <now_ms> is in the first half and we're first scanning the last
-			* half. Let's loop back to the beginning of the tree now.
-			*/
-			eb = eb32_first(&tg_ctx->timers);
-			if (likely(!eb))
-				break;
-		}
-
-		task = eb32_entry(eb, struct task, wq);
-
-		/* Check for any competing run of the task (quite rare but may
-		 * involve a dangerous concurrent access on task->expire). In
-		 * order to protect against this, we'll take an exclusive access
-		 * on TASK_RUNNING before checking/touching task->expire. If the
-		 * task is already RUNNING on another thread, it will deal by
-		 * itself with the requeuing so we must not do anything and
-		 * simply quit the loop for now, because we cannot wait with the
-		 * WQ lock held as this would prevent the running thread from
-		 * requeuing the task. One annoying effect of holding RUNNING
-		 * here is that a concurrent task_wakeup() will refrain from
-		 * waking it up. This forces us to check for a wakeup after
-		 * releasing the flag.
-		 */
-		if (HA_ATOMIC_FETCH_OR(&task->state, TASK_RUNNING) & TASK_RUNNING)
-			break;
-
-		if (tick_is_expired(task->expire, now_ms)) {
-			/* expired task, wake it up */
-			HA_RWLOCK_SKTOWR(TASK_WQ_LOCK, &wq_lock);
-			__task_unlink_wq(task);
-			HA_RWLOCK_WRTOSK(TASK_WQ_LOCK, &wq_lock);
-			task_drop_running(task, TASK_WOKEN_TIMER);
-		}
-		else if (task->expire != eb->key) {
-			/* task is not expired but its key doesn't match so let's
-			 * update it and skip to next apparently expired task.
-			 */
-			HA_RWLOCK_SKTOWR(TASK_WQ_LOCK, &wq_lock);
-			__task_unlink_wq(task);
-			if (tick_isset(task->expire))
-				__task_queue(task, &tg_ctx->timers);
-			HA_RWLOCK_WRTOSK(TASK_WQ_LOCK, &wq_lock);
-			task_drop_running(task, 0);
-			goto lookup_next;
-		}
-		else {
-			/* task not expired and correctly placed. It may not be eternal. */
-			BUG_ON(task->expire == TICK_ETERNITY);
-			task_drop_running(task, 0);
-			break;
-		}
-	}
-
-	HA_RWLOCK_SKUNLOCK(TASK_WQ_LOCK, &wq_lock);
-#endif
 leave:
 	return;
 }
 
 /* Checks the next timer for the current thread by looking into its own timer
- * list and the global one. It may return TICK_ETERNITY if no timer is present.
+ * list. It may return TICK_ETERNITY if no timer is present.
  * Note that the next timer might very well be slightly in the past.
  */
 int next_timer_expiry()
@@ -472,7 +461,6 @@ int next_timer_expiry()
 	struct thread_ctx * const tt = th_ctx; // thread's tasks
 	struct eb32_node *eb;
 	int ret = TICK_ETERNITY;
-	__decl_thread(int key = TICK_ETERNITY);
 
 	/* first check in the thread-local timers */
 	eb = eb32_lookup_ge(&tt->timers, now_ms - TIMER_LOOK_BACK);
@@ -487,19 +475,6 @@ int next_timer_expiry()
 	if (eb)
 		ret = eb->key;
 
-#ifdef USE_THREAD
-	if (!eb_is_empty(&tg_ctx->timers)) {
-		HA_RWLOCK_RDLOCK(TASK_WQ_LOCK, &wq_lock);
-		eb = eb32_lookup_ge(&tg_ctx->timers, now_ms - TIMER_LOOK_BACK);
-		if (!eb)
-			eb = eb32_first(&tg_ctx->timers);
-		if (eb)
-			key = eb->key;
-		HA_RWLOCK_RDUNLOCK(TASK_WQ_LOCK, &wq_lock);
-		if (eb)
-			ret = tick_first(ret, key);
-	}
-#endif
 	return ret;
 }
 
@@ -530,7 +505,8 @@ unsigned int run_tasks_from_lists(unsigned int budgets[])
 				 * budget to run them. Let's switch to it now.
 				 */
 				queue = (th_ctx->tl_class_mask & 1) ? 0 :
-					(th_ctx->tl_class_mask & 2) ? 1 : 2;
+					(th_ctx->tl_class_mask & 2) ? 1 :
+					(th_ctx->tl_class_mask & 4) ? 2 : 3;
 				continue;
 			}
 
@@ -652,6 +628,19 @@ unsigned int run_tasks_from_lists(unsigned int budgets[])
 			goto next;
 		}
 
+		if (state & TASK_WOKEN_WQ) {
+			/* We should add this task to our wait queue */
+			task_queue(t);
+			/*
+			 * If this is the only reason the task got scheduled,
+			 * then we don't actually have ot run it.
+			 */
+			if ((state & TASK_WOKEN_ANY) == TASK_WOKEN_WQ) {
+				task_drop_running(t, 0);
+				goto next;
+			}
+			state &= ~TASK_WOKEN_WQ;
+		}
 		/* OK now the task or tasklet is well alive and is going to be run */
 		if (state & TASK_F_TASKLET) {
 			/* this is a tasklet */
@@ -680,7 +669,8 @@ unsigned int run_tasks_from_lists(unsigned int budgets[])
 					__task_free(t);
 				}
 				else {
-					task_queue(t);
+					if (__task_get_current_owner(t->tid) == tid)
+						task_queue(t);
 					task_drop_running(t, 0);
 				}
 			}
@@ -728,6 +718,7 @@ void process_runnable_tasks()
 	struct eb32_node *grq; // next global run queue entry
 	struct task *t;
 	const unsigned int default_weights[TL_CLASSES] = {
+		[TL_RT]     = 1,  // never more than 1 RT task at once
 		[TL_URGENT] = 64, // ~50% of CPU bandwidth for I/O
 		[TL_NORMAL] = 60, // ~47% of CPU bandwidth for tasks
 		[TL_BULK]   = 4,  // ~3% of CPU bandwidth for self-wakers
@@ -739,6 +730,7 @@ void process_runnable_tasks()
 	unsigned int queue;
 	int max_processed;
 	int lpicked, gpicked;
+	int rt_queued = 0;
 	int heavy_queued = 0;
 	int budget, done;
 
@@ -765,6 +757,16 @@ void process_runnable_tasks()
 
  not_done_yet:
 	max[TL_URGENT] = max[TL_NORMAL] = max[TL_BULK] = 0;
+
+	/* RT tasklets list may be processed at most once */
+	if (!rt_queued) {
+		if ((tt->tl_class_mask & (1 << TL_RT))) {
+			max[TL_RT] = default_weights[TL_RT];
+			rt_queued = 1;
+		}
+		else
+			max[TL_RT] = 0;
+	}
 
 	/* urgent tasklets list gets a default weight of ~50% */
 	if ((tt->tl_class_mask & (1 << TL_URGENT)) ||
@@ -800,12 +802,16 @@ void process_runnable_tasks()
 	 * a first MT_LIST_ISEMPTY() to succeed for thread_has_task() and the
 	 * one above to finally fail. This is extremely rare and not a problem.
 	 */
-	max_total = max[TL_URGENT] + max[TL_NORMAL] + max[TL_BULK] + max[TL_HEAVY];
+	max_total = max[TL_RT] + max[TL_URGENT] + max[TL_NORMAL] + max[TL_BULK] + max[TL_HEAVY];
 	if (!max_total)
 		goto leave;
 
 	for (queue = 0; queue < TL_CLASSES; queue++)
 		max[queue]  = ((unsigned)max_processed * max[queue] + max_total - 1) / max_total;
+
+	/* The RT queue must never process more than one task at once */
+	if (max[TL_RT] > 1)
+		max[TL_RT] = 1;
 
 	/* The heavy queue must never process more than very few tasks at once
 	 * anyway. We set the limit to 1 if running on low_latency scheduling,
@@ -834,7 +840,7 @@ void process_runnable_tasks()
 	/* Note: the grq lock is always held when grq is not null */
 	lpicked = gpicked = 0;
 	budget = max[TL_NORMAL] - tt->tasks_in_list;
-	while (lpicked + gpicked < budget) {
+	while (lpicked + gpicked < budget && (!rt_queued || !(global.tune.options & GTUNE_SCHED_LOW_LATENCY))) {
 		if (!eb_is_empty(&th_ctx->rqueue_shared) && !grq) {
 #ifdef USE_THREAD
 			HA_SPIN_LOCK(TASK_RQ_LOCK, &th_ctx->rqsh_lock);
@@ -914,7 +920,7 @@ void process_runnable_tasks()
 	max_processed -= done;
 
 	/* some tasks may have woken other ones up */
-	if (done && max_processed > 0 && thread_has_tasks())
+	if (done && max_processed > 0 && !rt_queued && thread_has_tasks())
 		goto not_done_yet;
 
  leave:
@@ -947,14 +953,8 @@ void mworker_cleantasks()
 	while (tmp_rq) {
 		t = eb32_entry(tmp_rq, struct task, rq);
 		tmp_rq = eb32_next(tmp_rq);
-		task_destroy(t);
-	}
-	/* cleanup the timers queue */
-	tmp_wq = eb32_first(&tg_ctx->timers);
-	while (tmp_wq) {
-		t = eb32_entry(tmp_wq, struct task, wq);
-		tmp_wq = eb32_next(tmp_wq);
-		task_destroy(t);
+		if (!(t->state & TASK_KILLED))
+			task_destroy(t);
 	}
 #endif
 	/* clean the per thread run queue */
@@ -963,14 +963,16 @@ void mworker_cleantasks()
 		while (tmp_rq) {
 			t = eb32_entry(tmp_rq, struct task, rq);
 			tmp_rq = eb32_next(tmp_rq);
-			task_destroy(t);
+			if (!(t->state & TASK_KILLED))
+				task_destroy(t);
 		}
 		/* cleanup the per thread timers queue */
 		tmp_wq = eb32_first(&ha_thread_ctx[i].timers);
 		while (tmp_wq) {
 			t = eb32_entry(tmp_wq, struct task, wq);
 			tmp_wq = eb32_next(tmp_wq);
-			task_destroy(t);
+			if (!(t->state & TASK_KILLED))
+				task_destroy(t);
 		}
 	}
 }
@@ -979,9 +981,6 @@ void mworker_cleantasks()
 static void init_task()
 {
 	int i, q;
-
-	for (i = 0; i < MAX_TGROUPS; i++)
-		memset(&ha_tgroup_ctx[i].timers, 0, sizeof(ha_tgroup_ctx[i].timers));
 
 	for (i = 0; i < MAX_THREADS; i++) {
 		for (q = 0; q < TL_CLASSES; q++)

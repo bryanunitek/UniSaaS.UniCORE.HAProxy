@@ -11,6 +11,7 @@
 #include <haproxy/qcm_qmux.h>
 #include <haproxy/quic_frame.h>
 #include <haproxy/quic_tp-t.h>
+#include <haproxy/quic_tune.h>
 
 /* Default protocol when not running over SSL layer. */
 #define XPRT_QMUX_DEFAULT_ALPN  "h3"
@@ -302,7 +303,11 @@ static int xprt_qmux_init(struct connection *conn, void **xprt_ctx)
 	/* TP configuration advertised by us */
 	ctx->lparams.max_idle_timeout = 30;
 	ctx->lparams.initial_max_data = 1638400;
-	ctx->lparams.initial_max_streams_bidi = 100;
+	/* FE limit computed as in quic_transport_params_init() */
+	ctx->lparams.initial_max_streams_bidi = conn_is_back(conn) ? 100 :
+	  quic_tune.fe.stream_max_total ?
+	  MIN(quic_tune.fe.stream_max_concurrent, quic_tune.fe.stream_max_total) :
+	  quic_tune.fe.stream_max_concurrent;
 	ctx->lparams.initial_max_streams_uni = 3;
 	ctx->lparams.initial_max_stream_data_bidi_local = qcm_stream_rx_bufsz();
 	ctx->lparams.initial_max_stream_data_bidi_remote = qcm_stream_rx_bufsz();
@@ -350,6 +355,22 @@ static void xprt_qmux_close(struct connection *conn, void *xprt_ctx)
 	pool_free(xprt_qmux_ctx_pool, ctx);
 }
 
+/* Retrieve the ssl_sock_ctx of the lower layer. Contrary to most XPRTs, QMux
+ * is stacked on top of the SSL layer (and not the other way around), so during
+ * the QMux handshake conn->xprt points to xprt_qmux. Without this delegation,
+ * conn_get_ssl_sock_ctx() would return NULL for any code inspecting the SSL
+ * layer of the connection (sample fetches, logging, info callback, ...) while
+ * the QMux handshake is in progress.
+ */
+static struct ssl_sock_ctx *xprt_qmux_get_ssl_sock_ctx(struct connection *conn)
+{
+	struct xprt_qmux_ctx *ctx = conn->xprt_ctx;
+
+	if (ctx && ctx->ops_lower == xprt_get(XPRT_SSL))
+		return ctx->ctx_lower;
+	return NULL;
+}
+
 static int xprt_qmux_get_alpn(const struct connection *conn, void *xprt_ctx,
                               const char **str, int *len)
 {
@@ -371,6 +392,7 @@ struct xprt_ops xprt_qmux = {
 	.start     = xprt_qmux_start,
 	.close     = xprt_qmux_close,
 	.get_alpn  = xprt_qmux_get_alpn,
+	.get_ssl_sock_ctx = xprt_qmux_get_ssl_sock_ctx,
 	.name      = "qmux",
 };
 

@@ -1,6 +1,1987 @@
 ChangeLog :
 ===========
 
+2026/12/02 : 3.5.0
+    - BUG/MEDIUM: http-htx: normalize Host header carrying the scheme's default port
+    - MEDIUM: http: reject percent-encoded chars in the authority and Host
+    - DOC: security: a few more clarifications on report processing
+    - BUG/MINOR: jwt: Create jwt tree entry even for new empty certificates
+    - BUG/MEDIUM: jwt: Add refcount to jwt tree entry
+    - BUG/MINOR: jwt: Do not keep ckch_store if jwt tree entry creation failed
+    - BUG/MINOR: jwt: Create jwt tree entry even for new empty certificates
+    - Revert "BUG/MINOR: jwt: Create jwt tree entry even for new empty certificates"
+    - BUG/MAJOR: h3: prevent demux full BUG_ON() crash with incomplete DATA
+    - CLEANUP: mux_quic: fix indentation in rcv_buf
+    - DEV: sslkeylogger: mark it as a debugging tool only
+    - BUG/MEDIUM: mux-h2: don't block other streams while waiting for a tunnel
+    - BUG/MINOR: jwe: check that the EC point is on the curve
+    - BUG/MINOR: ocsp: Increment certificate_ocsp refcount in 'ssl_sock_copy_cert_key_and_chain'
+    - BUG/MEDIUM: ssl: prevent CN fallback when a SAN extension is present
+    - BUG/MINOR: http-fetch: only defrag HTX message with payload when fetching body
+    - MINOR: http-ana: remove the HTX defrag when waiting for a message payload
+    - BUG/MEDIUM: backend: only start the mux early when 0-RTT may be used
+    - BUG/MEDIUM: backend: read the cached ALPN only once in connect_server()
+    - BUG/MEDIUM: connection: use the websocket mux after the handshake too
+    - BUG/MINOR: connection: don't use the cached ALPN if SSL_NO_CACHED_INFO
+    - BUG/MINOR: stick-table: don't deinit the buckets of a never initialized table
+    - DOC: configuration: warn against using SSLKEYLOGFILE
+    - MINOR: ssl: warn at startup when SSLKEYLOGFILE is set
+    - BUILD: compression: silence clang's -Wunused-but-set-global on comp_res_ring
+    - BUG/MINOR: http-ana: let s-maxage override a null max-age whatever their order
+    - BUG/MEDIUM: http-ana: do not let "public" cancel directives forbidding storage
+    - MINOR: http-ana: add a transaction flag for requests forbidding storage
+    - BUG/MINOR: http-ana: do not store responses to requests with "no-store"
+    - MINOR: mux-quic: add conn flag on glitch error set
+    - BUG/MINOR: mux-quic: fix crash on frame alloc failure after glitch error
+    - BUG/MINOR: mux-quic: fix crash with double qcc_set_error() on QCS free
+    - BUG/MINOR: deviceatlas: fix free() of an uninitialized cnew in checkinst
+    - BUG/MINOR: log: preserve NULL bytes of strings with "bin"
+    - BUG/MINOR: quic-be: install the peer CID only from an accepted Initial
+    - REGTESTS: quic: backend must adopt the SCID of the first valid Initial
+    - BUG/MEDIUM: mux-h1: defer read0 while input is buffered
+    - BUG/MINOR: spoe: force "always" reuse policy when converting SPOP backend
+    - BUG/MINOR: stats: never add an empty DATA block in the HTX message
+    - BUG/MINOR: flt-decomp: don't leave an empty DATA block when draining
+    - MINOR: htx: never create, leave nor accept an empty HTX block
+    - DOC: config: Fix docroot description indentation
+    - DOC: config: document the FCGI path handling and its security implications
+    - BUG/MINOR: h1-htx: report the trailer parsing error position
+    - MINOR: tools: add memupper() / memlower() to convert a memory block
+    - CLEANUP: pattern: remove the unneeded strlen in pat_idx_tree_pfx()
+    - CLEANUP: sample: reduce struct sample by filling a hole
+    - OPTIM: acl: always keep the local sample 64-byte aligned
+    - OPTIM: acl: only reset ctx and flags, not the whole sample
+    - OPTIM: pattern: use ebst_lookup_len() when possible
+    - CLEANUP: quic: refactor qc_new_conn() to use an obj_type
+    - BUG/MINOR: ssl: free ech_filedir in ssl_sock_free_ssl_conf()
+    - BUG/MINOR: ssl: fix ALPN/NPN loss on duplicated crt-list ssl configs
+    - BUG/MEDIUM: ssl: fix verify bypass on duplicated crt-list ssl configs
+    - BUG/MEDIUM: leastconn: don't hide an avoided server from later lookups
+    - Revert "OPTIM: acl: only reset ctx and flags, not the whole sample"
+    - Revert "BUG/MINOR: http-ana: Increment scf bytes_out value if an haproxy error is sent"
+    - BUG/MEDIUM: peers: do not clear the alive flag of a replacement session
+    - BUILD: mux-quic: silence an invalid null-deref warning at -O1
+    - IMPORT: uslz: fix a build warning with gcc -O1
+    - BUG/MINOR: pattern: do not index too large prefixes using the tree
+    - BUG/MINOR: ocsp: Fix too strict parser of 'do-ocsp-request' action
+    - DOC: vars: Add missing http/tcp-check part of the set-vars-from-map action
+    - BUG/MEDIUM: ssl: ignore unexpected EOFs reported by the SSL library
+    - MEDIUM: ssl: never return 0 from the BIO read callback
+    - BUG/MEDIUM: peers: don't push updates before a reloaded process resyncs
+    - BUG/MINOR: server: reject from/name in peers section
+    - MINOR: ssl: unset SSLKEYLOGFILE unless explicitly allowed
+    - DOC: config: ssl_c_err, ssl_c_ca_err and ssl_c_ca_err_depth on resumed sessions
+    - BUG/MEDIUM: ssl: do not resume sessions whose client cert failed the verification
+    - CLEANUP: mux-quic: adjust includes statements
+    - BUG/MEDIUM: mux-h1: accept a late EOM on content-length messages
+    - BUG/MEDIUM: compression: finish the stream on a NOOP block with EOM
+    - BUG/MEDIUM: flt-decomp: don't forward trailers before pending data
+    - BUG/MEDIUM: flt-decomp: report an error on a truncated payload
+    - BUG/MEDIUM: flt-decomp: allocate the buffer to emit pending data
+    - BUG/MEDIUM: flt-decomp: skip responses without a transfer length
+    - BUG/MEDIUM: flt-decomp: accept an empty payload
+    - BUG/MINOR: flt-decomp: don't lose emitted data on a truncated payload
+    - BUG/MEDIUM: mux-h2: send END_STREAM when the trailers are dropped
+    - BUG/MINOR: mux-fcgi: don't send the empty STDIN record twice
+    - BUG/MEDIUM: mux-fcgi: send the empty STDIN record after a chunked request
+    - DEV: patchbot: prepare for new version 3.6-dev
+    - MINOR: version: mention that 3.5 is stable now
+
+2026/11/25 : 3.5-dev14
+    - BUG/MINOR: mux-quic: fix QMux Rx buffer leak on MUX init failure
+    - BUG/MEDIUM: quic: never advertise more streams than configured
+    - BUG/MEDIUM: mux-quic: cap elastic MAX_STREAMS to stream.max-total
+    - MINOR: reg-tests: add --extra to run tests needing optional tools
+    - REGTESTS: quic: add a Python QUIC client
+    - REGTESTS: quic: backend must drop packets with an unsupported version
+    - REGTESTS: quic: NEW_CONNECTION_ID must not reference a retired CID
+    - REGTESTS: quic: undecryptable 0-RTT packets must not exhaust the Rx buffer
+    - BUG/MEDIUM: payload: reject out-of-range payload and payload_lv arguments
+    - BUG/MINOR: payload: also encode an absolute payload_lv offset2
+    - BUG/MINOR: sample: do not parse compressed gRPC messages in ungrpc
+    - REGTESTS: protobuf: cover the gRPC message compression flag
+    - DOC: config: ungrpc does not support compressed messages
+    - BUG/MEDIUM: http-ana: restore the purge of backend analyzers on applets
+    - BUG/MINOR: quic: do not reject CRYPTO data exactly fitting in buffer
+    - CLEANUP/MINOR: ncbuf: avoid noop memcpy when data ends on wrapping
+    - CLEANUP/MINOR: ncbmbuf: avoid noop memcpy when data ends on wrapping
+    - BUG/MINOR: ncbuf/test: remove list dependency for standalone tests
+    - BUG/MINOR: ncbuf/test: remove unnecessary delay in random insert
+    - MINOR: ncbuf/test: extract random insert test in a dedicated function
+    - MINOR: ncbuf/test: define max iteration to random insert test
+    - MINOR: ncbuf/test: define seed for random insert test
+    - BUG/MEDIUM: hlua: make coroutine.create() safe under haproxy (new attempt)
+    - MINOR: hlua: add our own safe coroutine.wrap() wrapper
+    - BUG/MINOR: hlua: wait for the request in HTTP applets
+    - BUG/MINOR: hlua: reject interim responses in HTTP applets
+    - BUG/MINOR: h3: reject interim responses ending the stream
+    - BUG/MEDIUM: quic: refuse handshakes completed after the listener unbind
+    - BUG/MEDIUM: quic: do not spin on the accept tasklet of a blocked listener
+    - BUG/MEDIUM: xprt_qmux: apply the configured bidi streams limit on FE
+    - BUG/MEDIUM: log/tools: fix cbor binary integer encoding regression with x86_64 systems
+    - MINOR: jwt: Add rwlock to jwt_cert_tree
+    - BUG/MEDIUM: jwt: Use only JWT cert tree for jwt_verify
+    - BUG/MEDIUM: jwt: Use JWT cert tree for jwt_decrypt
+    - BUG/MINOR: ech: keep CLI success messages alive until printed
+    - BUG/MINOR: ssl/cli: use the right list member in "add ssl crt-list" release
+    - MINOR: ssl: allow prefix lookup for alpn_remove_token()
+    - MINOR: ssl/quic: mark hq-interop QUIC ALPN as experimental
+    - BUG/MINOR: httpclient/cli: fix NULL dereference when the response has no header
+    - BUG/MINOR: ocsp: fix NULL dereference when the OCSP responder sends no header
+    - BUG/MINOR: net_helper: check the TCP option length before reading its value
+    - BUG/MINOR: net_helper: accept an Ethernet header ending with the protocol
+    - BUG/MINOR: resolvers: reject DNS messages without the QR bit
+    - BUG/MINOR: intops: reject varints that do not fit in 64 bits in decode_varint()
+    - BUG/MINOR: mux-spop: match the AGENT-HELLO and AGENT-DISCONNECT keys exactly
+    - BUG/MINOR: mqtt: reject invalid CONNECT flags and MQTT 3.1.1 CONNACK return codes
+    - BUG/MINOR: mux-h2: reject non-numeric values in the tune.h2 keywords
+    - MINOR: tools: add some of the missing null-terminated integer parsers
+    - REORG: tools/intops: move the integer-specific functions from tools to intops
+    - REORG: tools/intops: move the int-to-str conversion functions to intops as well
+    - CLEANUP: tree-wide: remove unneeded dependencies on tools.h
+    - BUG/MEDIUM: stick-tables: update the bucket's next_exp before releasing its lock
+    - REGTEST: spoe: fix the SPOP varint encoding in the mock agent
+    - REGTEST: spoe: add large-frame tests for the applet and the mux
+    - BUG/MINOR: tcpcheck: fix out-of-bounds reads on truncated LDAP bind responses
+    - BUG/MINOR: tcpcheck: fix out-of-bounds reads on truncated SPOP hello frames
+    - MINOR: jwt: New jwt_verify_secret converter
+    - MINOR: jwt: Deprecate jwt_verify converter
+    - CLEANUP: mux-h2: get rid of the redundant h2_parse_int() function
+    - MINOR: init: automatically turn "set-dumpable" on when using "-d"
+    - MINOR: http: use fuzzy-match for the "return" action keywords
+    - BUG/MEDIUM: mux-h2: don't stall on a failed rxbuf alloc without stream
+    - BUG/MEDIUM: mux-fcgi: let the buffer callback allocate despite the queue
+    - BUG/MEDIUM: mux-spop: let the buffer callback allocate despite the queue
+    - BUG/MINOR: tcpcheck: fix out-of-bounds read on the MySQL server version
+    - BUG/MINOR: vars: fix missing string termination in get var on too long values
+    - BUG/MINOR: lua: channel: append() must insert data at the end, not at the start
+    - BUG/MINOR: quic: fix uninitialized read of pkt->rs.delivered in ACK processing (BBR)
+    - BUG/MINOR: payload: distcc_body must not sample unreceived buffer bytes
+    - MEDIUM: config: emit warnings when changing bufsize after other sections
+    - BUG/MEDIUM: pattern: check for non-empty string before matching regexes
+    - CLEANUP: pattern: don't even run string-based matches on empty strings
+    - REGTESTS: mysql: Close server s6 declaration
+    - BUG/MEDIUM: acme: take the resolvers lock when linking/unlinking DNS requesters
+    - BUG/MEDIUM: mux-fcgi: avoid out-of-bounds path decoding
+    - MINOR: filters: Register a dedicated trace source for the filters
+    - MINOR: htx: Add a noop block to carry the EOM flag on an empty message
+    - DOC: htx: add the NOOP block to the HTX API documentation
+    - BUG/MEDIUM: stconn: Do not install an applet on a busy stream connector
+    - BUG/MEDIUM: applets: do not wake up applets before the end of the request analysis
+    - BUG/MEDIUM: stconn: Only forward kip hint on streams committed to forward data
+    - BUG/MEDIUM: mux-h1: never forward more data than announced in a chunk
+    - MEDIUM: stconn: Forward kip hint right before the endpoint callback
+    - MINOR: tcpcheck: add TCPCHK_EXPT_FL_ALLOW_EMPTY flag on expect rules
+    - MINOR: tcpcheck: evaluate custom expect rules on empty response when allowed
+    - MEDIUM: tcpcheck: handle MySQL AuthSwitchRequest in mysql-check post-80 modes
+    - DOC: config: update mysql-check doc for the auth switch support
+    - REGTESTS: mysql-check: refresh the regtest for the auth switch support
+    - CLEANUP: tcpcheck: Stop to export most of custom expect functions
+    - BUG/MINOR: qmux: prevent pacing BUG_ON() on send syscall zero return
+    - MINOR: server: report incorrect usage of "from" keyword
+    - MINOR: server: lookup defaults section on "from srv:"
+    - MINOR: server: lookup defaults section on "from be:"
+    - BUG/MEDIUM: mux-h2: reject non-101 2xx responses to Extended CONNECT
+    - MINOR: mux-quic: remove error trace on transport failure
+    - DEV: phash: improve the output to permit an easier copy-paste
+    - MINOR: http: Add support for HTTP 411 status code
+    - MEDIUM: http_ana: control acceptance of 1xx status on HTTP/1.0
+    - MINOR: http_ana: always drop the Expect header in HTTP/1.0
+    - MEDIUM: http/hardening: delete untrusted headers/trailers with underscore
+    - MEDIUM: http/hardening: default to rejecting untrusted duplicate C-L
+    - MEDIUM: http/hardening: reject forbidden payload on 1xx/204 responses
+    - MEDIUM: http/hardening: filter out-of-range status codes from untrusted servers
+    - MINOR: http: add a new violation rule "trace-with-content" for TRACE methods
+    - BUG/MEDIUM: acme: match DNS challenges against all TXT records
+    - IMPORT: slz: update slz to v1.4.0 (commit 197db002f1)
+    - BUG/MINOR: h1: restrict a bit more the syntax of chunk extensions
+    - REGTESTS: http-messaging: test the strict parsing of HTTP/1 chunk extensions
+    - REORG: h1: move chunk extensions parsing to a dedicated inline function
+    - MEDIUM: h1: make h1_parse_chunk_size() rely on h1_parse_chunk_ext()
+    - REGTESTS: http-messaging: also test chunk extensions on chunks larger than the buffer
+    - MINOR: tools: add memcpy_opt_small() for ultra-small copies
+    - OPTIM: h1: use memcpy_opt_small() to copy chunks in the contiguous parser
+    - BUG/MINOR: h3: reject reserved HTTP/2 frame types
+    - BUG/MINOR: h3: support unknown frames of any length
+    - MINOR: http: add -dH at boot to dump HTTP specific settings
+    - BUILD: http: fix missing include in haproxy.c
+    - BUG/MEDIUM: startup: revisit the default chroot behavior
+    - BUG/MINOR: startup: also disable strict limits with -d
+    - MINOR: stream: use regular TRACE_* macros for stream traces
+    - BUG/MEDIUM: mux-h1: Don't shortcut h1_process() while a stream is attached
+    - DOC: config: Properly align table at begining of 7.5
+    - REGTESTS: tcp-check-ssl: tolerate an errno info in the SSL handshake failure
+    - REGTESTS: tcp-check-ssl: also support errno reporting on second test
+    - BUG/MINOR: h3: extend coverage for duplicate SETTINGS ids
+    - BUG/MEDIUM: acme: distinguish wildcard CLI and Lua acknowledgements
+    - BUG/MEDIUM: lua: handle apex and wildcard challenges in Gandi example
+    - DOC: lua: document wildcard ACME authorization readiness
+    - DOC: management: document ACME challenge readiness acknowledgements
+    - EXAMPLES: acme: add a Lua Gandi DNS-01 configuration
+    - BUG/MINOR: ssl: append OCSP base64 newline to the output buffer
+    - BUG/MINOR: mux-h1: properly handle NOOP blocks and track EOM emission
+    - MINOR: tools: add read_line_to_mem() to read a line into a growing buffer
+    - BUG/MINOR: pattern: don't rely on the trash size to read pattern files
+    - BUG/MINOR: pattern: do not index too large strings using the tree
+    - BUG/MEDIUM: ssl: trim dropped kTLS records from the end of the buffer
+    - BUG/MEDIUM: rawsock: don't take a short kTLS read for the end of data
+    - BUG/MINOR: resolvers: display the template name instead of "server '(null)'"
+    - MEDIUM: server: add a global setting "unresolvable-server-fqdn"
+    - BUG/MEDIUM: mjson: stop the lookup when the matched element ends
+    - BUG/MEDIUM: mjson: decode the escaped slash in strings
+    - DOC: config: mention the nesting limit of the json_query() converter
+    - BUG/MEDIUM: ssl/cli: reset the transaction on interrupted CA/CRL commits
+    - CI: github: enable slow regression tests for OpenSSL master
+    - BUG/MEDIUM: ssl/cli: restore the store conf on "add ssl crt-list" error
+    - BUG/MINOR: ssl/ckch: copy the origin of the conf in ckchs_dup()
+    - BUG/MEDIUM: ssl/cli: keep the crt-store conf on "add ssl crt-list"
+    - BUG/MINOR: ssl/cli: don't clear the jwt flag on "add ssl crt-list"
+    - BUG/MINOR: ssl/cli: fix ckch_conf leaks in "add ssl crt-list"
+    - BUG/MINOR: cache: free the blocks of aborted stores at once
+    - BUG/MEDIUM: cache: build the secondary key on an unusable first entry
+    - MINOR: github: disable blank issues
+    - MINOR: github: add documentation suggestion template
+    - MINOR: http/hardening: implement "reject-advanced-methods"
+    - REGTESTS: http-messaging: test reject-advanced-methods
+    - MINOR: http/hardening: implement "reject-unexpected-request-payload"
+    - REGTESTS: http-messaging: test reject-unexpected-request-payload
+    - MINOR: http/hardening: implement "reject-unexpected-request-upgrade"
+    - REGTESTS: http-messaging: test reject-unexpected-request-upgrade
+    - MINOR: http/hardening: add a new more protective "basic-web" profile
+    - REGTESTS: http-messaging: test the "basic-web" profile in http_hardening_profiles
+
+2026/11/18 : 3.5-dev13
+    - BUG/MINOR: tcpcheck: fix out-of-bounds reads on short MySQL error packets
+    - BUG/MEDIUM: mux-h2: put BE conn back in idle list after deferred shut
+    - BUG/MEDIUM: mux-spop: do not enforce the timeout on connections with streams
+    - MINOR: mux-spop: ignore conn->owner when deciding if a connection is dead
+    - BUG/MEDIUM: mux-spop: refresh the connection timeout before parking it idle
+    - MINOR: mux-spop: don't add a closing connection to an idle list on detach
+    - BUG/MEDIUM: mux-fcgi: put BE conn back in idle list after deferred shut
+    - BUG/MAJOR: cache: do not mix variants varying on different headers
+    - BUG/MEDIUM: cache: fix "show cache" crash/skip with several caches
+    - BUG/MEDIUM: cache: do not create a second applet when two cache-use rules hit
+    - BUG/MEDIUM: cache: forbid cache rules in defaults sections
+    - BUG/MEDIUM: filters: order the implicit filters around the explicit ones
+    - BUG/MINOR: cache: do not refuse to store responses with "Age: 0"
+    - BUG/MINOR: cache: do not remove the Age header from the forwarded response
+    - BUG/MINOR: cache: recognize null qvalues with decimals in Accept-Encoding
+    - BUG/MINOR: cache: do not eat the request while waiting for a buffer
+    - BUG/MINOR: cache: reduce the max-age lifetime by the response's Age
+    - BUG/MINOR: cache: compare the Age to the heuristic lifetime when none is given
+    - BUG/MINOR: cache: do not ignore null lifetimes not written as "max-age=0"
+    - REGTESTS: cache: cover the object lifetime with a single script
+    - BUG/MINOR: quic: fix ACK_ECN parsing after optional ack ranges
+    - BUG/MINOR: qmux: remove invalid BUG_ON() on empty record
+    - BUG/MINOR: init: fix missing error on no listener on config check
+    - BUG/MEDIUM: fd: Mark a fd as dead on early close
+    - BUG/MEDIUM: mux-h1: Report EOS when a demux error is handled by the app layer
+    - BUG/MINOR: cache: skip already resolved filters when resolving caches
+    - BUG/MINOR: quic: remove CID on BE conn alloc failure
+    - BUG/MINOR: h3: prevent missing request FIN on empty trailers
+    - BUG/MINOR: sample: fix host_only and port_only on empty input
+    - BUG/MINOR: sample: reject a \0 byte in raw string fetches
+    - BUG/MINOR: http-ana: don't emit a network-path Location for a "/" redirect prefix
+    - BUG/MINOR: log: don't let an LF in a forwarded message create new events
+    - BUG/MEDIUM: mux_quic: fix Rx flow control increment on RESET_STREAM
+    - OPTIM: lb-chash: don't look for more servers when there is only one
+    - OPTIM: lb-chash: limit the scan to few consecutive nodes
+    - MEDIUM: backend: avoid picking the same server twice in random draws
+    - DOC: config: explain the effect of the weights on random's draws
+    - IMPORT: slz: update slz to 1.4-dev5-24
+    - MINOR: compression: pass COMP_CT_EVENT to the algorithms for server-sent events
+    - MINOR: compression: add tune.comp.res.ring to disable the rings of responses
+    - MEDIUM: compression/slz: use the event content type for server-sent events
+    - DEV: sse-latency: add a parameter after the content-type
+    - MINOR: http-ana: also match text/event-stream with trailing parameters
+    - BUG/MINOR: h3: skip content-length check on backend bodyless responses
+    - BUG/MINOR: h3: reject CANCEL_PUSH on backend side
+    - MINOR: h3: reject malformed push frames
+    - BUG/MEDIUM: sample: parse json_query integers within the token length
+    - BUG/MINOR: mjson: bound the exponent in mystrtod()
+    - BUG/MEDIUM: stick-tables: compute the shard of string keys on the stored key
+    - BUG/MINOR: hq-interop: skip zero-copy with large buffers
+    - BUG/MINOR: hq-interop: ignore uni streams in HTTP/0.9
+    - BUG/MINOR: hq-interop: drop data after request
+    - REGTESTS: http-messaging: Fix abortonclose issue with connect_tunnels
+    - REGTESTS: http-messaging: Properly handle WINDOW_UPDATEs with connect_tunnels
+    - BUG/MEDIUM: quic: do not keep 0-RTT packets which cannot be decrypted
+    - BUG/MEDIUM: quic-be: keep the source port range of a closing backend connection
+    - BUG/MINOR: quic-be: do not register the connection before the quic_conn is initialized
+    - BUG/MINOR: quic: initialize the members read by quic_conn_release() first
+    - BUG/MINOR: debug: Do not allocate context when we don't need one
+    - DEV: h2: add h2dec, a raw HTTP/2 frame decoder
+    - DEV: h2: add mkhdr.c, a C port of mkhdr.sh
+    - DEV: h2: mkhdr: add -n to repeat the emitted frames
+    - DEV: h2: mkhdr: support stream ID ranges with -i
+    - DEV: h2: mkhdr: support "--" as a delimiter between frame descriptions
+    - MINOR: ssl: add alpn_remove_token() to drop a protocol from an ALPN string
+    - MINOR: global: add tune.options2 to host new GTUNE2_* flags
+    - MINOR: global: add tune.h2.fe.enabled to disable HTTP/2 on frontends
+    - MINOR: sample: add h2_enabled to report whether H2 may be used on frontends
+    - REGTEST: ssl: test tune.h2.fe.enabled and h2_enabled on two instances
+    - IMPORT: slz-prv: work around lobotomized compilers' fallthrough diagnostics
+    - MINOR: sample: add smp_prepare_out() to prepare an output buffer
+    - OPTIM: sample: use smp_prepare_out() in the lower and upper converters
+    - MINOR: sample: add a "tr" converter
+    - BUG/MINOR: http/hardening: free the new profile on strdup() failure
+    - BUG/MEDIUM: stick-tables/cli: "set table" without key must not clear the table
+    - BUG/MEDIUM: peers: make the soft-stop "dont_stop" state per peers section
+    - BUG/MEDIUM: htx: never merge the next DATA block into the referenced one on defrag
+    - BUG/MEDIUM: flt-decomp: don't expose EOM before the end of decompression
+    - REGTESTS: decompression: test a large decompressed Content-Length response
+    - BUG/MEDIUM: mux-h2: don't abort a tunnel attempt on interim responses
+    - REGTESTS: http-messaging: check that 1xx don't abort H2 backend tunnels
+    - REGTESTS: decompression: don't use yes(1) in http_large_cl
+    - BUG/MEDIUM: dns: release the session slot of expired TCP queries
+    - BUG/MAJOR: buf: make the shift distance check less strict in b_move()
+    - BUG/MAJOR: mux-h2: fail on impossible data transfers in rcv_buf()
+    - BUG/MAJOR: h3: do not panic on HTX_FL_PARSING_ERROR after htx_xfer()
+    - BUG/MAJOR: mux-quic: fail on impossible data transfers in rcv_buf()
+    - Revert "BUG/MINOR: h3: fix missing EOM after trailers without FIN"
+    - CI: github: include WolfSSL version in job name
+    - CI: github: test WolfSSL with and without debugging
+    - Revert "MINOR: http: add <need_eot> to trailers parsing function"
+    - CI: github: restrict WolfSSL sanitizer flags to debug jobs
+    - BUG/MINOR: ssl: exclude wolfSSL from custom extension support
+    - BUG/MEDIUM: stream: keep channel_auto_close() on the request error path
+    - REGTESTS: http-messaging: send h1_big_chunk_size_line request at once
+    - BUG/MINOR: checks: only trigger a DNS resolution with the resolvers lock
+    - BUG/MINOR: dns: detect the server's shutdown on a partial TCP response
+    - SCRIPTS: vtest: allow overriding the Git repository URL
+    - BUG/MINOR: map: split "add map/acl" payload keys on line breaks
+    - CI: github: use haproxytech/VTest2 for regression tests
+    - BUG/MEDIUM: peers: bound stick-table update messages
+    - BUG/MEDIUM: peers: bound stick-table switch messages
+    - BUG/MINOR: peers: bound stick-table acknowledge messages
+    - CLEANUP: peers: remove the unused intencode()
+    - BUG/MINOR: quic/ssl: report SSL_CTX allocation failure
+    - MINOR: peers: move message length constants to peers-t.h
+    - BUG/MEDIUM: stick-table: fix the peers overhead in proto_size
+    - BUG/MEDIUM: peers: trim received string keys to fit in a buffer
+
+2026/11/12 : 3.5-dev12
+    - CLEANUP: quic: compute the STREAM frame end offset once in qc_stream_frm_is_acked()
+    - CLEANUP: quic: fix and complete the comments in quic_retransmit.c
+    - CLEANUP: quic: remove a redundant test in the fast retransmission lookups
+    - CLEANUP: quic: use QUIC_PACKET_PN_MAXLEN instead of the magic 4
+    - CLEANUP: quic: remove the dead encryption level variable in qc_prep_hdshk_fast_retrans()
+    - CLEANUP: quic: drop the intermediate packet tree pointer in the fast retransmissions
+    - CLEANUP: quic: remove the duplicate qc_prep_hdshk_fast_retrans() prototype
+    - REGTESTS: protobuf: cover the ungrpc message realignment
+    - BUG/MINOR: fd: allow fd_write_frag_line() to run before fdtab allocation
+    - BUG/MINOR: http/hardening: don't count unregistered hdr/tlr too early
+    - MINOR: http/hardening: turn it to a macro and count matches with COUNT_IF()
+    - BUG/MEDIUM: stream: reset analyse_exp when analysers are stripped on error
+    - BUG/MINOR: http-ana: also set FINAL on http-response actions on server error
+    - BUG/MEDIUM: spoe: stop waiting on a dead producer channel
+    - BUG/MINOR: tcpcheck: check the number of "hdr" in http-check send
+    - MINOR: tcpcheck: add post-80-sha2 mode to mysql-check for caching_sha2_password
+    - BUG/MINOR: stick-table: reject invalid gpc/gpt array indexes
+    - MEDIUM: h1/violations: restrict valid version strings to "1.0" and "1.1"
+    - BUG/MEDIUM: filters: avoid NULL block access in decompression
+    - BUG/MEDIUM: mux-fcgi: do not enforce the timeout on connections with streams
+    - BUG/MEDIUM: quic: fix loss time selection in quic_loss_pktns()
+    - BUILD: http: fix build of macro http_harden() with clang
+    - MINOR: debug: add a COUNT() macro which doesn't take a condition
+    - CLEANUP: debug/tree-wide: replace COUNT_IF(1, ...) with COUNT()
+    - BUG/MINOR: applet: accept a temporarily owned tid in appctx_init()
+    - BUG/MINOR: server: fix a leak when completing a named default-server
+    - DOC: minor: update VTest2 URL everywhere
+    - BUG/MEDIUM: compression: use a trash chunk as large as the buffer for the output
+    - BUILD: debug: fix _COUNT undefinied with USE_OBSOLETE_LINKER
+    - BUG/MEDIUM: mux-h2: consider the send list as pending data for the timeout
+    - BUG/MEDIUM: mux-h2: refresh the connection timeout before parking it idle
+    - BUG/MEDIUM: mux-fcgi: arm the connection timeout only when data remains
+    - BUG/MEDIUM: mux-fcgi: detect an early connection error during the handshake
+    - BUG/MEDIUM: mux-fcgi: ignore conn->owner when deciding if a connection is dead
+    - MINOR: mux-fcgi: check for a dead connection before refreshing the timeout
+    - MINOR: mux-fcgi: don't add a closed connection to an idle list on detach
+    - BUG/MEDIUM: mux-h2: also consider the fctl_list as pending data for the timeout
+    - BUG/MEDIUM: ssl: don't use MSG_MORE for kTLS control records
+    - MINOR: cli: factorize CLI session reset
+    - MINOR: cli: store active CLI sessions in a global list
+    - MINOR: cli: implement basic mechanism for uninterruptible jobs
+    - MINOR: cli: implement uninterruptible mode for wait
+    - MINOR: ring: support inactivity timeout in show ring CLI handler
+    - MINOR: sink: add timeout argument for "show events"
+    - MINOR: cli: add "kill" CLI command
+    - REGTESTS: cli: check uninterruptible mode
+    - CLEANUP: mux-h2: clarify that bptr is not NULL when calling to h2_get_buf()
+    - BUG/MEDIUM: mux-h2: always return already allocated buffers in h2_get_buf()
+    - BUG/MEDIUM: mux-h2: permit the buffer callback to allocate despite the queue
+    - BUG/MEDIUM: mux-h2: wake the connection up after a delayed mbuf allocation
+    - BUG/MEDIUM: mux-h2: serve all pending buffer allocations in the buffer callback
+    - BUG/MINOR: mux-h2: unblock the demux when destroying the stream it was blocked on
+    - BUG/MEDIUM: mux-h2: don't send RST_STREAM for backend streams whose HEADERS were not sent
+    - BUG/MEDIUM: mux-h2: also emit the HPACK dynamic table size update on requests
+    - BUG/MINOR: mux-h2: also emit the HPACK Dynamic Table Size Update before trailers
+    - BUG/MINOR: mux-h2: only convert GET upgrade requests to Extended CONNECT
+    - BUG/MINOR: mjson: fix out-of-bounds reads on malformed JSON paths
+    - BUG/MEDIUM: flt-decomp: preserve pending output before decoding again
+    - REGTEST: ocsp: make the ocsp_client_check test fast
+    - CI: github: switch development builds back to ubuntu-latest
+    - CI: github: remove MIPS targets from cross-zoo.yml
+    - CI: temporarily disable AWS-LC 3.x (fips-2024-09-27)
+    - CI: github: install libcrypt-dev:i386 for the i686 build
+    - BUG/MEDIUM: resolvers: detach servers without resolvers from the SRV request
+    - BUG/MEDIUM: resolvers: don't ignore records not matching a resolve-net family
+    - BUG/MEDIUM: resolvers: skip the data of ignored additional records
+    - BUG/MINOR: resolvers: reject a null or negative resolve_retries value
+    - BUG/MINOR: resolvers: reject null "timeout resolve" and "timeout retry" values
+    - BUG/MINOR: resolvers: preserve nameserver identity on "clear counters all"
+    - BUG/MINOR: resolvers: don't dump a nameserver twice in "show resolvers"
+    - BUG/MINOR: resolvers: Always init a new resolution's list element
+    - BUG/MINOR: resolvers: count nameserver timeouts
+    - BUG/MEDIUM: resolvers: reject servers sharing an SRV record with different resolvers
+    - BUG/MINOR: resolvers: check the SRV expiration date again under the lock
+    - OPTIM: resolvers: only walk duplicates when looking up an existing record
+    - BUG/MINOR: resolvers: warn about ignored arguments on datagram nameservers
+    - BUG/MINOR: resolvers: fix leaks on do-resolve's fetch availability error
+    - BUG/MINOR: resolvers: report a timeout when a TCP fallback gets no response
+    - BUG/MINOR: resolvers: use truncated SRV responses when no TCP fallback is possible
+    - BUG/MEDIUM: resolvers: properly skip root-named authority and additional records
+    - BUG/MINOR: resolvers: compute a name's wire length by walking its labels
+    - BUG/MINOR: quic/ssl: record TLS version bounds for certificate selection
+    - CI: github: pin ARM development builds to Ubuntu 26.04
+    - BUG/MINOR: cfgparse: detect unsupported crypt() hashes on Debian/Ubuntu
+    - DOC: configuration: clarify normalize-uri version availability
+    - BUG/MINOR: ssl/ckch: fix an invalid free() in the domains/ips error paths
+    - BUG/MINOR: tools: ha_freearray() must also free the array
+    - CI: github: re-enable AWS-LC 3.x (fips-2024-09-27)
+    - BUG/MAJOR: quic: don't reference a retired CID from a NEW_CONNECTION_ID frame
+    - BUG/MINOR: quic: reject RETIRE_CONNECTION_ID for a CID not sent to the peer
+    - BUG/MINOR: ssl: skip the cipher workaround with AWS-LC API 38 and newer
+    - BUILD: Makefile: force $(shell command -v ...) to run through the shell
+    - BUG/MINOR: quic: reject invalid stream ID after MUX closure
+    - BUG/MEDIUM: quic: limit reject after MUX closure to once per stream
+    - BUG/MINOR: quic-be: fix Initial token length check on backend connections
+    - BUG/MINOR: mux_quic: remove dangling qc->qcc ref on MUX init failure
+    - MINOR: http: add <need_eot> to trailers parsing function
+    - MINOR: mux_quic: refactor qcs_http_handle_standalone_fin()
+    - BUG/MINOR: h3: fix missing EOM after trailers without FIN
+    - BUG/MINOR: h3: close connection on response start-line alloc failure
+    - BUG/MINOR: h3: fix error code on incomplete request
+    - BUG/MEDIUM: h3: reject standalone FIN on invalid request/response
+    - BUG/MEDIUM: threads: don't read lock history entries that don't fit in ulong
+    - BUG/MINOR: quic-be: drop long header packets with unsupported version
+    - BUG/MINOR: stick-table: release server_key on any stksess destruction
+    - BUG/MINOR: acl: check the presence of an argument to "-u"
+    - BUG/MINOR: server: don't report dyncookie collision on same IP servers
+    - SCRIPTS: create-release: do not match the word "version" isolated
+    - MEDIUM: sched: fix the default runqueue-depth
+    - DOC: security: clarify how to send proper reports
+    - DOC: threat-model: add a few more entries for stuff that should be public
+    - DOC: configuration: add a section on secure filtering of HTTP requests
+    - MINOR: sample: add SMP_USE__MAY_ALIAS to mark fetches returning aliasable contents
+    - MINOR: http-fetch: mark URI-based sample fetches with SMP_USE__MAY_ALIAS
+    - MINOR: acl: add acl_cond_find_positive_use() to find positive terms by usage
+    - MINOR: http-act: mark http-request access control actions with KWF_ACCESS_CTRL
+    - MINOR: http-rules: accept "no-warn" before the condition of access control rules
+    - REGTESTS: add a no-warn directive on deny rules using a path
+    - MEDIUM: http-rules: report access control rules relying on aliasable contents
+    - MINOR: http: add a global setting to decide on warnings for http rules
+    - DEBUG: stream: do not emit debug messages for internal proxies
+    - MINOR: mux-quic: add an sctl() callback to the application ops
+    - MINOR: mux: add sctl MUX_SCTL_GET_HDNG_FOUND/FIXED to report hardening results
+    - MINOR: http-fetch: add {fs,bs}.hdng.{found,fixed} to report hardening results
+    - MINOR: http-conv: add hdng_rej_name to name the HTTP hardening reject rule
+    - REGTESTS: http-messaging: test the reporting of HTTP hardening results
+
+2026/11/04 : 3.5-dev11
+    - BUILD: sym: Fix build on recent glibc
+    - BUG/MINOR: checks/log: force implicit UDP checks as TCP for log backend
+    - CLEANUP: sym: factor out the short object name extraction
+    - MINOR: sym: use the symbol table to resolve a DSO name
+    - BUG/MINOR: errors: reset diagnostic buffers after thread cleanup
+    - BUG/MINOR: sample: fix NULL dereference in the ltime/utime converters
+    - BUILD: Makefile: extend the capabilities of EXTRA_MAKE
+    - MINOR: thread: add EXTRAS_LOCK so addons can name their locks
+    - BUG/MINOR: debug: fix "debug dev fd" crash on unknown address families
+    - BUILD: Makefile: allow external makefiles to provide build targets
+    - BUG/MEDIUM: ssl: skip TLS 1.3 suites in the FIPS TLS 1.2 cipher check
+    - REGTESTS: ssl: skip AWS-LC FIPS rejected crypto in ciphersuites/curves tests
+    - CI: github: add AWS-LC FIPS testing workflow
+    - BUILD: github: run FreeBSD CI on every branch
+    - CI: github: cache VTest binary in FreeBSD workflow
+    - BUG/MEDIUM: proxy: fix stick table expired entries cleanup on stopping
+    - BUG/MINOR: http-ana: fix response compression for applets
+    - DOC: configuration: Clarify wait-for-body doc for the response side
+    - MINOR: http-act: Add 'no-fail' option on 'wait-for-body' action
+    - BUG/MEDIUM: leastconn: reset the smallest key when backups take over
+    - CLEANUP: quic: remove duplicated key phase pointer assignments
+    - MINOR: quic: use the right trace event in quic_tls_key_update()
+    - CLEANUP: quic: remove duplicated rx offset initialization in quic_cstream_new()
+    - CLEANUP: quic: remove the unused tx part of struct quic_cstream
+    - CLEANUP: quic: remove unused tx crypto size and offset counters
+    - BUG/MINOR: quic: fix the header protection key length dump with AWS-LC
+    - CLEANUP: quic: remove the unused key parameter from quic_tls_decrypt()
+    - CLEANUP: quic: remove the unused count and flags from struct quic_tls_kp
+    - CLEANUP: quic: remove the stale initial_salt declaration
+    - CLEANUP: quic: remove duplicated quic_cstream_new() declaration
+    - CLEANUP: quic: remove the unneeded quic_rx.h include from quic_tls.c
+    - CLEANUP: quic: update the outdated comment of quic_tls_derive_keys()
+    - BUG/MINOR: sample: realign the ungrpc converter on message boundaries
+    - BUG/MEDIUM: compression: fix incompatibility between compression and large-buffers
+    - CLEANUP: tools: make inetaddr_host_lim*() usable on untrusted inputs
+    - BUG/MINOR: flt-http-comp: check the block returned by htx_replace_blk_value()
+    - BUG/MINOR: compression: pass the configured level to slz
+    - OPTIM: flt-http-comp: only flush the compressor after the last DATA block
+    - IMPORT: slz: update slz to version 1.4-dev4
+    - MINOR: compression: pass the content type to the algorithms' init function
+    - MINOR: flt-http-comp: size the compression reserve using SLZ_MAX_OVERHEAD()
+    - REGTESTS: compression: check hard to compress contents and nearly full buffers
+    - BUG/MEDIUM: mux-h1: don't drop pending output on a short content-length
+    - BUG/MINOR: filters: Reject id-less implicit instances of multi-instance classes
+    - BUG/MINOR: ssl/ckch: free the new instance when ckch_inst_rebuild() fails
+    - BUG/MEDIUM: ssl/cli: reset the ongoing transaction when "commit ssl cert" is interrupted
+    - BUG/MEDIUM: ssl/cli: don't unlock the certificate lock after a failed trylock
+    - BUG/MINOR: httpclient/lua: fix stack overread when copying the headers
+    - BUG/MINOR: httpclient/lua: raise an error on too many request headers
+    - BUG/MINOR: resolvers: validate TXT RDATA before reading
+    - MINOR: stream: add per-stream memory slots
+    - BUG/MINOR: haterm: fix the response body phase on short writes
+    - BUG/MEDIUM: haload: restore request accounting after user timeouts
+    - BUG/MEDIUM: ssl: disable kTLS on OpenSSL versions affected by a known bug
+    - DOC: config: add missing empty line before tune.ssl.ktls-unsafe
+    - BUG/MINOR: ist: make ist_find_range() accept non-zero min boundaries
+    - MINOR: ist: add ist_find_http_ctl() to match http CTL chars
+    - MINOR: ist: add ist_find_outside() to find offending characters
+    - MINOR: http: use ist_find_http_ctl() instead of ist_find_ctl()
+    - MINOR: h1: indicate the trailers state to h1_parse_msg_tlrs()
+    - MINOR: http: introduce the notion of http-hardening flags and sections
+    - MINOR: cfgparse/http: add a simple parser for new section "http-fingerprint"
+    - MINOR: http: support default hardening names "untrusted" and "trusted"
+    - MINOR: cfgparse: dump the "http-hardening" keywords with -dKcfg
+    - MINOR: cli/http: add the "show http-hardening" CLI command
+    - MINOR: listener: add the "http-hardening" bind keyword
+    - MINOR: server: add the "http-hardening" server keyword
+    - MINOR: tools: add is_ip_untrusted() to check for non-local addresses
+    - DOC: config: document the "http-hardening" section and server/bind options
+    - MINOR: http: define http_hdng_chk for ambient hardening checks to be run
+    - MINOR: mux-h1: pass the profile's HTTP hardening checks into the h1c and h1s
+    - MINOR: mux-h2: pass the profile's HTTP hardening checks into the h2c and h2s
+    - MINOR: h3: pass the HTTP hardening checks to the h3s and h3c
+    - MINOR: http: add the "set http-hardening" CLI command
+    - MINOR: http/hardening: implement hardening "reject-duplicate-host-header"
+    - MINOR: http/hardening: implement hardening "reject-lowercase-method"
+    - MINOR: http/hardening: implement hardening "reject-underscore-in-header-name"
+    - MINOR: http/hardening: implement hardening "reject-underscore-in-trailer-name"
+    - MINOR: http/harderning: implement "delete-underscore-in-header-name"
+    - MINOR: http/harderning: implement "delete-underscore-in-trailer-name"
+    - MINOR: http/hardening: add "delete-unregistered-header-fields"
+    - MINOR: http/hardening: add "delete-unregistered-trailer-fields"
+    - MINOR: http/hardening: add "delete-all-trailer-fields"
+    - MINOR: http/hardening: implement hardening "reject-header-trailer-folding"
+    - MINOR: h1: rearrange the header value parser to better deal with CTL chars
+    - MINOR: http: speed up http_header_has_forbidden_char() to make it work alone
+    - MINOR: http: don't call ist_find_http_ctl() before up http_header_has_forbidden_char()
+    - MEDIUM: http/hardening: implement hardening "reject-ctl-in-header-trailer"
+    - MINOR: http/hardening: implement hardening "reject-content-length-with-te"
+    - MINOR: http/hardening: implement hardening "reject-content-length-leading-zero"
+    - MINOR: http/hardening: add aliases "all-reject" and "all-delete"
+    - MEDIUM: http: enable a few important hardening rules on untrusted connections
+    - REGTESTS: http-messaging: test the http-hardening checks on HTTP/1 headers
+    - REGTESTS: http-messaging: test the http-hardening checks on HTTP/2 headers
+    - REGTESTS: http-messaging: test the http-hardening checks on trailers
+    - REGTESTS: http-messaging: test http-hardening profiles and their CLI
+
+2026/10/28 : 3.5-dev10
+    - BUG/MEDIUM: stats-file: shm-stats-file be counters not working anymore
+    - BUG/MINOR: quic: rearm packet on packet received even non ack-eliciting
+    - REGTESTS: use HAPROXY_TEST_TIMEOUT for wait in purge srv/be
+    - BUILD: sym: Make sure minidebug works correctly with most environments
+    - BUILD: sym: Use dl_iterate_phdr() for more OSes.
+    - BUILD: sym: Get it to build and work on various OSes
+    - BUILD: sym: Make sure __always_inline always is inline.
+    - BUILD: sym: Build properly with gold as a linker
+    - BUILD: sym: Keep a temporary binary without .gnu_debugdata
+    - BUILD: sym: Don't add a minidebug section to haterm and haload
+    - MINOR: quic: use the listener for Retry and Version Negotiation emission
+    - MINOR: quic: define a function to emit a datagram on a listener socket
+    - BUG/MEDIUM: quic: use datagram destination as source for Retry
+    - BUG/MINOR: quic: use datagram destination as source for stateless reset
+    - BUG/MINOR: quic: use datagram destination as source for version negotiation
+    - REGTESTS: quic: check Retry source address on a wildcard listener
+    - BUG/MINOR: quic: handle EINTR on emission of packets without connection
+    - MINOR: quic: rename confusing qc_purge_txbuf() to qc_flush_txbuf()
+    - BUG/MEDIUM: mux_quic: prevent uaf on fctl frame after send error
+    - BUG/MINOR: mux_quic: prevent RS/SS on unistream with hq-interop
+    - BUG/MINOR: check: do not inspect errno if conn FDLESS
+    - BUG/MINOR: mux_quic: do not crash on SE_SHR_DRAIN shut
+    - MEDIUM: quic: implement the AEAD confidentiality limit
+    - OPTIM: quic: use native HKDF APIs where available
+    - TESTS: quic: add HKDF unit tests using RFC 5869 vectors
+    - BUG/MEDIUM: peers: keep the earliest sync task deadline
+    - DOC: config: explain per ACL line limitations
+    - MINOR: quic: use the same HP encryption helpers for RX and TX
+    - BUG/MINOR: quic: valid NEW_TOKEN connections are counted as half-open
+    - BUG/MEDIUM: cli: Fix parsing of big payloads with dynamically allocated buffer
+    - BUG/MINOR: filters: fix silent compression disable with legacy "filter compression" first
+    - MINOR: filters: Support the global side in filter_place_class()
+    - OPTIMIZE: stream: Stop holding a reference on the frontend during stream_free()
+    - BUG/MEDIUM: mux-h1: Don't close the connection on a payload parsing error
+    - BUG/MEDIUM: h1: make the Connection/Upgrade headers cleanup idempotent
+    - BUG/MINOR: h1: keep accepting unsafe violations after a parser reset
+    - BUG/MEDIUM: h1: don't rewrite the Upgrade header when not cleaning headers
+    - BUG/MEDIUM: h1-htx: don't stall on messages ending exactly at the buffer's end
+    - BUG/MEDIUM: mux-h1: don't truncate the response when closing after draining
+    - BUG/MEDIUM: mux-h1: don't truncate responses on soft-stop
+    - BUG/MINOR: h1: don't use uninitialized start line pointers when restarting
+    - BUG/MINOR: mux-h1: only reset the session's timing info on the frontend side
+    - BUG/MINOR: mux-h1: fix the open streams counter on stream creation failure
+    - BUG/MINOR: mux-h1: wake the connection up when a pending error can be sent
+    - BUG/MINOR: mux-h1: don't dereference a NULL opposite sedesc in h1_fastfwd()
+    - BUG/MEDIUM: h1: reject CONNECT request targets other than "host:port"
+    - BUG/MEDIUM: mux-h1: don't lose the end of the previous chunk in h1_make_chunk()
+    - BUG/MEDIUM: mux-h1: don't stall when draining more than a buffer of data
+    - BUG/MINOR: mux-h1: reset the content-length/chunking state after a 1xx response
+    - BUG/MINOR: mux-h1: don't keep fast-forwarding disabled for the next streams
+    - BUG/MINOR: mux-h1: don't report a 408 error on timeout of a closed connection
+    - BUG/MEDIUM: mux-h1: don't swap buffers when transferring data with a reserved offset
+    - BUG/MINOR: mux-h1: report payload parsing glitches to the session
+    - BUG/MEDIUM: mux-h1: don't lose error responses once a content-length was parsed
+    - BUG/MEDIUM: h1: build a missing Host header from the authority of the URI
+    - BUG/MINOR: h1: reject CONNECT authorities with an empty host
+    - BUG/MINOR: h1: forget a previous pass' results when parsing headers only
+    - BUG/MEDIUM: mux-h1: don't send chunked responses to HTTP/1.0 clients
+    - BUG/MINOR: mux-h1: convert the <from> argument of h1-case-adjust to lower case
+    - BUG/MEDIUM: h1: reject absolute http(s) URIs with an empty host
+    - BUG/MINOR: mux-h1: only rely on the client's method for bodyless responses
+    - BUG/MINOR: mux-h1: search the websocket key in the right message
+    - BUG/MINOR: mux-h1: don't forward request trailers named like server name header
+    - BUG/MEDIUM: mux-h1: don't spread-close idle conns with idle-close-on-response
+    - BUG/MINOR: mux-h1: Don't subscribe for receives once read0 or error received
+    - BUILD: makefile: better support git worktrees
+    - BUG/MINOR: sym: don't crash on images linked at a fixed base
+    - CI: github: run several weekly/monthly jobs daily
+    - DOC: remove the AWS-LC CI image
+    - BUG/MEDIUM: resolvers: reject too long labels when encoding a name
+    - CI: github: fix VTest cache paths in container jobs
+    - BUG/MAJOR: mux-quic: do not crash on connection error after glitch threshold
+    - BUG/MAJOR: mux-h2: split absolute URIs like the HTTP analysers do on output
+    - BUG/MEDIUM: h3: split absolute URIs like the HTTP analysers do on output
+    - BUG/MINOR: filters: free the error message of the filter-config parsers
+    - MINOR: filters: initialize the filter classes before the register stage
+    - BUG/MEDIUM: bwlim: never burst more than the pending data in input
+    - MINOR: filters: Move cache-store after decompression in global classes list
+    - BUG/MINOR: sample: Fix wrong 'base64urldec' return value check in 'jwt_member_query'
+    - BUG/MEDIUM: h3: fix BUG_ON() crash with glitch on SETTINGS parsing
+    - BUG/MEDIUM: h3: fix BUG_ON() crash with glitch on GOAWAY parsing
+    - BUG/MEDIUM: h3: fix BUG_ON() crash with glitch after QPACK dec err
+    - MINOR: h3: remove dead code on h3_rcv_buf() error path
+    - BUG/MINOR: h3: fix risk of BUG_ON() crash with glitch on unknown frame
+    - BUG/MINOR: h3: fix BUG_ON() crash with glitch on htx_set_eom() failure
+    - REGTESTS: filters: Fix the global filters order as reported on the CLI
+    - Revert "BUG/MAJOR: mux-quic: do not crash on connection error after glitch threshold"
+    - MEDIUM: filters: automatically order the implicit core filters in legacy mode
+    - DOC: filters: document the automatic ordering of the legacy core filters
+    - MEDIUM: filters: eval the backend instances first on the response path
+    - MEDIUM: filters: eval the legacy backend filters first on the response path
+    - BUG/MINOR: flt-decomp: Report error about filter order in lagacy mode only
+    - BUG/MEDIUM: h3: fix memory corruption on trailers parsing realign
+    - BUG/MINOR: mux_quic: wake streams on soft-stop using listener socket
+    - BUG/MINOR: h3: enforce maxrewrite on request headers
+    - BUG/MINOR: h3: fix crash with maxrewrite on response headers
+    - BUG/MINOR: cfgparse/peers: warn and prevent undefined behavior when peers is missing bind info
+    - BUG/MEDIUM: task: do not destroy twice the tasks already killed in mworker_cleantasks()
+    - BUG/MEDIUM: mux_quic: fix crash on QCS double remote close
+    - BUG/MEDIUM: mux_quic: ensure FIN is reported after Rx data transfer
+    - MINOR: thread: split out thread_bind_to_cpu_map()
+    - OPTIM: fd: Make each thread group's FD table NUMA-local
+    - OPTIM: fd: make each thread group's polled_mask NUMA-local
+    - MINOR: ssl: Add new 'pha' server option
+    - BUILD: thread: fix builds without thread support
+    - DOC: config: add missing acme.scheduler in the global index
+    - MINOR: tools: add find_word_index_in_array() to find a keyword
+    - MINOR: http/config: add acceptable-http-re{quest,sponse}-violations
+    - MINOR: http: add one control per existing HTTP violation
+    - MEDIUM: http: add the "short-status-code" violation exception
+    - BUG/MINOR: jwt: don't truncate binary HMAC secrets at the first NULL byte
+    - BUG/MINOR: jws: fix ECDSA_SIG leak in jws_b64_signature()
+    - BUG/MINOR: jwe: only accept exact "alg" and "enc" names in JWE tokens
+    - BUG/MINOR: jwe: reject non-empty encrypted keys with "dir" and "ECDH-ES"
+    - BUG/MINOR: jwe: only match the exact "ALL" word in jwt.decrypt_{alg,enc}_list
+    - BUG/MINOR: jwt: enforce the ECDSA signature length in jwt_verify
+    - BUG/MINOR: mux-quic: prevent send corruption on buf realign
+    - BUG/MEDIUM: mux_quic: fix FIN received with an already known offset
+    - BUG/MINOR: quic: fix "show quic" filtered connection
+    - BUG/MINOR: mux_quic: fix MAX_STREAMS limit
+    - BUG/MINOR: mux_quic: fix overflow on avail_streams
+    - MINOR: cli/server: speed up proxy/server purge via the CLI
+    - BUG/MINOR: promex: don't loop forever when a module skips a time series
+    - BUG/MINOR: http-ana: call the http_reset filter callback on L7 retries
+    - DOC: filters: channel_start_analyze is called again on L7 retries
+    - BUG/MEDIUM: server: Don't use the cached ALPN for websocket
+    - BUG/MAJOR: h3: always check :path for all scheme values
+    - BUG/MEDIUM: h3: prevent conn failure on trailers decoding without space
+    - BUG/MINOR: h3: do not retry on trailers too large
+    - BUG/MINOR: h3: do not wait after Tx realloc failure
+    - BUG/MEDIUM: connection: don't leak the fd of an accepted connection
+    - BUG/MINOR: hlua/filters: Track the payload phase per channel
+    - BUG/MEDIUM: hlua/filters: make HTTPMessage.eom/may_recv relative to the filter's data
+    - MINOR: hlua/filters: Add HTTPMessage.closed() to check if input is closed
+    - BUG/MINOR: hlua/filters: Restrict HTTPMessage.set_eom/unset_eom to visible data
+    - BUG/MEDIUM: hlua/filters: Make Channel.may_recv relative to the filter's data
+    - BUG/MEDIUM: hlua/filters: Never arm the analysis timer for the lua wake-ups
+    - BUG/MEDIUM: filters: Don't propagate a close while a filter waits on a channel
+    - BUG/MEDIUM: deviceatlas: isolate threads while swapping the reloaded atlas
+    - BUG/MINOR: deviceatlas: refresh the user-agent evidence id after a reload
+    - BUG/MINOR: deviceatlas: ignore the scheduler's update in progress marker
+    - BUG/MINOR: deviceatlas: use the result's property type when printing
+    - BUG/MINOR: deviceatlas: consume a scheduled update before loading it
+    - BUG/MEDIUM: peers: do not keep a dict entry cached when its update was not sent
+    - BUG/MEDIUM: peers: fix byte order of last_get on updates without identifier
+    - BUG/MINOR: peers: forget the appctx when the peer session init fails
+    - BUG/MINOR: peers: don't lose the peer's version when the hello is fragmented
+    - BUG/MINOR: peers: reject over-long varints in intdecode()
+    - BUG/MINOR: peers: account incoming sessions in the per-thread applet counters
+    - BUG/MINOR: peers: compare the received expiration date as unsigned
+    - BUG/MINOR: peers: don't use remote table definitions from a previous session
+    - BUG/MINOR: peers: forget the remote table when ignoring an unknown key type
+    - BUG/MEDIUM: listener: enforce rate-limit sessions across thread groups
+    - BUG/MINOR: hlua: unlock Patref before add_bulk type error
+    - MINOR: filters: Set the class flags on filter class registration
+    - MINOR: filters: Deduce the default filter API from the implied filters
+    - MINOR: filters: Warn about ignored legacy filters for a proxy
+    - MINOR: filters: Declare a proxy as using the legacy API before parsing filter directive
+    - MINOR: filters: Add a function to remove a filter conf from all proxy lists
+    - MINOR: filters: Add a function to find a legacy filter configuration during parsing
+    - MINOR: cache: Stop to explicitly loop on the proxy's filter_configs list
+    - MINOR: fcgi-app: Stop to explicitly loop on the proxy's filter_configs list
+    - MINOR: bwlim: Stop to explicitly loop on the proxy's filter_configs list
+    - MINOR: flt-decomp: Stop to explicitly loop on the proxy's filter_configs list
+    - MINOR: flt-http-comp: Stop to explicitly loop on the proxy's filter_configs list
+    - MINOR: filters: Document the public helpers missing from the filters guide
+    - BUG/MEDIUM: applet: check buffer sizes before HTX transfer
+    - DOC: config: Fix documentation about dot character in variable names
+    - DOC: configuration: document library compatibility for TLS keywords
+    - DOC: configuration: document library compatibility for pha
+    - MINOR: filters: Pre-initialize the instances in check_config_validity()
+    - BUG/MAJOR: mux_quic: remove data not yet sent on reset stream
+    - BUG/MEDIUM: mux_quic: do not reset timeout after shut
+    - BUG/MINOR: mux_quic: fix possible BUG_ON() after frame alloc failure
+    - BUG/MINOR: mux_quic: fix ALPN retrieval from server
+    - BUG/MINOR: mux_quic: fix stream elasticity dec on qcm_init() failure
+    - BUG/MINOR: h3: reset HTX message after trailers parsing error
+    - BUG/MINOR: thread: don't turn reversed thread ranges into "even"
+    - BUG/MINOR: tools: make strl2irc() and strl2llrc() reject a lone minus sign
+    - BUG/MINOR: cfgparse-listen: reject negative capture lengths
+    - BUG/MINOR: stick-table: reject negative stick counter IDs in sc-* actions
+    - CLEANUP: resolvers: don't close the nameserver socket twice on deinit
+    - BUG/MINOR: connection: check the NetScaler CIP header length against received data
+    - BUG/MINOR: connection: check the IP header length in NetScaler CIP
+    - BUG/MEDIUM: ssl-gencert: fix a NULL dereference with QUIC listeners
+    - BUG/MEDIUM: ssl: fix an out-of-bounds read on SSL_CTX switch with a .sctl file
+    - BUG/MEDIUM: ssl: support SCTL with AWS-LC
+    - BUG/MINOR: ssl: fix a double-free of the .sctl buffer with several contexts
+    - BUG/MINOR: ssl: support SCTL in TLS 1.3 Certificate messages
+    - DOC: configuration: clarify SCT support by TLS library and version
+    - BUG/MINOR: server: free the sample expression when it is not usable on a server
+    - BUG/MEDIUM: mux-spop: Don't include DALLOC/DFULL flags in SPOP_CF_DEM_BLOCK_ANY
+    - DOC: config: add missing entry for health checks
+    - IMPORT: slz: update slz to version 1.4-dev3
+
+2026/10/14 : 3.5-dev9
+    - CLEANUP: sym: move symbol resolution out of tools.c
+    - MINOR: sym: add an in-process symbol table for backtraces
+    - MINOR: sym: collect the symbols known to the dynamic linker
+    - MINOR: sym: add helpers to collect the symbols of an ELF image
+    - IMPORT: xz: import the xz-embedded decoder
+    - MEDIUM: sym: store a compressed symbol table in a loadable section
+    - MINOR: sym: read local symbols and debug info from ELF files
+    - MINOR: sym: also read the compressed symbol tables from the ELF files
+    - OPTIM: sym: skip the embedded table when the file provided the symbols
+    - MINOR: makefile: add CROSS_TOOLCHAIN to prefix the target's tools
+    - BUG/MINOR: proxy: add PR_CAP_LB for dynamically added backend
+    - BUG/MINOR: server: fix "del server" description
+    - BUG/MINOR: cli: update wait help usage
+    - BUG/MEDIUM: server: remove immediately from GUID tree on delete server
+    - DOC: server: explicit refcount interaction in "del server"
+    - MINOR: ocsp: Remove free of main structure from ssl_sock_free_ocsp_data
+    - MINOR: ocsp: Send OCSP response status back to caller
+    - MINOR: ocsp: Raise specific ocsp error code in ocsp parsing/verifying functions
+    - MINOR: ocsp: Dup OCSP_CERTID in ssl_ocsp_create_request_details
+    - MEDIUM: ocsp: Create new do-ocsp-request action
+    - MINOR: ocsl: Add 'inapplicable' return code to client certificate ocsp check
+    - DOC: ocsp: Add doc for the new 'do-ocsp-request' action
+    - REGTESTS: ocsp: Add 'do-ocsp-request' tests
+    - BUILD: ssl: fix build without USE_OPENSSL + clear_ocsp_clt_check_ctx
+    - DEV: sse-latency: add a latency measuring tool for SSE response streams
+    - MINOR: http-ana: automatically enable http-no-delay for streaming events (SSE)
+    - REGTESTS: cli: don't check the HAProxy string
+    - BUILD: Hopefully fix build on FreeBSD
+    - BUILD: sym: Define HA_HAVE_DL_ITERATE_PHDR on FreeBSD
+    - BUG/MINOR: log: fix erroneous error message in log-steps parser
+    - MINOR: log: add "loggers" section
+    - MINOR: log: support 'to' parameter for "log" directive
+    - MINOR: log: support explicit <loggers> list for do_log_ctx()
+    - MINOR: log: support 'to' parameter fo do-log action
+    - DOC: config: document new "loggers" section and relevant uses
+    - MINOR: ssl: support curve fetches with AWS-LC API 30
+    - BUILD: ssl: avoid mixed declarations in the AWS-LC curve fetch
+    - DEBUG: support reading set-dumpable from HAPROXY_FORCE_DUMPABLE
+    - BUG/MINOR: hq-interop: prevent double EOM on request with standalone FIN
+    - BUG/MINOR: ssl: fix trace crash on FE conn release in io cb
+    - BUG/MINOR: ssl: fix trace crash on BE conn release in io cb
+    - BUG/MEDIUM: ssl: crt-list ciphers ignored with AWS-LC
+    - BUG/MEDIUM: ssl: crt-list curves ignored with AWS-LC
+    - CI: github: test AWS-LC 3.x and 4.x LTS branches
+    - CI: github: test the latest AWS-LC release on development branches
+    - CI: github: cache QuicTLS builds
+    - CI: github: move wolfSSL 5.7.0 testing to a nightly workflow
+    - BUG/MEDIUM: listener: Consider maxconn before waking listeners
+    - BUG/MINOR: ssl: don't uppercase the native group name
+    - DOC: ssl: clarify the NID-based curve fetch branch
+    - BUG/MINOR: ssl: use standard names for X25519 and X448 groups
+    - MINOR: ssl: split curve names into ANSI, IANA and NIST columns
+    - MINOR: ssl: skip unavailable NIDs in curves2nid lookup
+    - MINOR: ssl: complete registered group names and library NID mappings
+    - MINOR: ssl: add curve2name converter
+    - MINOR: ssl: accept integer group IDs in curve2name
+    - BUG/MAJOR: mux-quic: prevent crash on QCS already set for purging
+    - BUG/MINOR: mux_quic: prevent purgeable QCS lingering
+    - BUG/MINOR: mux_quic: extend FINAL_SIZE_ERROR detection on stream
+    - BUG/MINOR: mux_quic: report conn error on RESET_STREAM fctl violation
+    - BUG/MEDIUM: mux_quic: account discarded data in connection flow control
+    - BUG/MINOR: mux_quic: account data in conn fctl on early detach
+    - BUG/MINOR: h3: reject frames with truncated header
+    - BUG/MINOR: h3: close connection on GOAWAY frame too long
+    - BUG/MINOR: h3: reject RS/SS for QPACK uni streams
+    - BUG/MEDIUM: mux_quic: notify stream on RESET_STREAM reception
+    - BUG/MINOR: ssl: Fix potential NULL-deref in "dump ssl cert" with AWS-LC
+    - BUG/MEDIUM: h3: fix end-of-input report on DATA wrapping
+    - MEDIUM: h3: do not close conn on unaligned non DATA frame
+    - MINOR: doc: elaborate on diagnostic mode behavior
+    - BUG/MEDIUM: h3: fix incorrect DATA size block on DEM FULL
+    - BUG/MAJOR: cfgparse: properly check userlist section when scanning keywords
+    - BUG/MINOR: cfgparse-global: add missing gotos to error label in max-spread-checks
+    - BUG/MINOR: cfgparse-global: add missing calloc() check for the global description
+    - BUG/MINOR: cfgparse-listen: release the previous description of the proxy
+    - BUG/MINOR: cfgparse-listen: fix the argument checked by "email-alert"
+    - BUG/MINOR: cfgparse-listen: fix quoting of the condition conflict warning
+    - BUG/MINOR: cfgparse-global: reject extra arguments to numa-cpu-mapping and anonkey
+    - BUG/MINOR: cfgparse-listen: always reject extra arguments to "persist"
+    - BUG/MINOR: cfgparse-listen: don't lose the errors reported while creating a proxy
+    - BUG/MINOR: cfgparse-listen: properly reject extra args in a backend section
+    - BUG/MINOR: proxy: also look for the closest option among cfg_opts3
+    - BUG/MINOR: cfgparse-listen: complete the list of options for the suggestions
+    - CLEANUP: proxy: adapt the error message for removed "option transparent"
+    - MINOR: cfgparse: expose the keyword modifier to the keyword parsers
+    - CLEANUP: cfgparse-global: move the argument-less boolean options to a parser
+    - CLEANUP: cfgparse-global: move "set-dumpable" to its own parser
+    - CLEANUP: cfgparse-global: move "uid", "gid", "user" and "group" to its own parser
+    - CLEANUP: cfgparse-global: move "external-check" to its own parser
+    - CLEANUP: cfgparse-global: move "cluster-secret" to its own parser
+    - CLEANUP: cfgparse-global: move the process-wide limits to a single parser
+    - CLEANUP: cfgparse-global: move the compression limits to a single parser
+    - CLEANUP: cfgparse-global: move "ssl-server-verify" to its own parser
+    - CLEANUP: cfgparse-global: move "node" and "description" to their own parser
+    - CLEANUP: cfgparse-global: move "unix-bind" to its own parser
+    - CLEANUP: cfgparse-global: move the log keywords to a single parser
+    - CLEANUP: cfgparse-global: move the state file keywords to their own parser
+    - CLEANUP: cfgparse-global: move the spread-checks keywords to their own parser
+    - CLEANUP: cfgparse-global: move "cpu-map" to its own parser
+    - CLEANUP: cfgparse-global: move "anonkey" to its own parser
+    - CLEANUP: cfgparse-global: ask not to add new keywords in common_kw_list[]
+    - CLEANUP: cfgparse-global: simplify cfg_parse_global()
+    - MINOR: cfgparse-listen: introduce proxy_parse_removed_kw() and use it
+    - MEDIUM: cfgparse-listen: move removed keywords' help messages into an array
+    - CLEANUP: cfgparse-listen: move "disabled" and "enabled" to their own parser
+    - CLEANUP: cfgparse-listen: move the connection limits to thier own parser
+    - CLEANUP: cfgparse-listen: move the backend one-arg keywords to their own parser
+    - CLEANUP: cfgparse-listen: move "mode" to its own parser
+    - CLEANUP: cfgparse-listen: move "id" and "description" to their own parser
+    - CLEANUP: cfgparse-listen: move "acl" to its own parser
+    - CLEANUP: cfgparse-listen: move the monitor keywords to their own parser
+    - CLEANUP: cfgparse-listen: move the persistence keywords to their own parser
+    - CLEANUP: cfgparse-listen: move "capture" to its own parser
+    - CLEANUP: cfgparse-listen: move the log format keywords to their own parser
+    - CLEANUP: cfgparse-listen: add parser for "log", "log-tag" and "unique-id-header"
+    - CLEANUP: cfgparse-listen: move the load-balancing keywords to their own parser
+    - CLEANUP: cfgparse-listen: move "source" "usesrc" and "interface" to their own parser
+    - CLEANUP: cfgparse-listen: add parser for server/backend sekection keywords
+    - CLEANUP: cfgparse-listen: move the HTTP rule sets to their own parser
+    - CLEANUP: cfgparse-listen: move "redirect" to its own parser
+    - CLEANUP: cfgparse-listen: move "stick-table" to its own parser
+    - CLEANUP: cfgparse-listen: move "stick" to its own parser
+    - CLEANUP: cfgparse-listen: move "cookie" to its own parser
+    - CLENAUP: cfgparse-listen: move "email-alert" to its own parser
+    - CLEANUP: cfgparse-listen: move "stats" to its own parser
+    - CLENAUP: cfgparse-listen: move the "server" keywords to their own parser
+    - CLEANUP: cfgparse-listen: move "bind" to its own parser
+    - MINOR: log: add proxy_logformat_origin() to detect a proxy's log-format type
+    - CLEANUP: cfgparse-listen: move "option" to its own parser
+    - CLEANUP: cfgparse-listen: simplify the second half of cfg_parse_listen()
+    - MINOR: cfgparse: always suggest the section names on an unknown keyword
+    - CLEANUP: cfgparse: remove the unused common_kw_list[] definitions
+    - MEDIUM: spoe: add the "on-switching-rules" event
+    - BUG/MEDIUM: cli: fix the last command detection on a full command line
+    - REGTESTS: cli: test a command line of exactly tune.bufsize bytes
+    - BUG/MEDIUM: log: do not ignore the peer's shutdown in the syslog applet
+    - REGTESTS: log: check that a log-forward TCP session ends on client close
+    - BUG/MINOR: spoe: Fix the message list splice with an empty list
+    - BUG/MINOR: flt-decomp: Fix the decompression filter keyword list name
+    - MEDIUM: flt-http-comp: Enable compression directions from algorithms
+    - MINOR: flt-http-comp: Use compression options as filter config
+    - BUG/MINOR: flt-http-comp: Enable implicit filters independently per direction
+    - MINOR: flt-http-comp: Don't uselessly init a compression filter
+    - MINOR: flt-decomp: Don't instantiate a filter without applicable direction
+    - MINOR: bwlim: Use a different filter ID for in/out filters
+    - MINOR: fcgi: Move application validation to the post-check stages
+    - MINOR: filters: Introduce filter classes and per-side class ordering
+    - MINOR: filters: Add per-proxy filter instance storage and lookup
+    - MINOR: filters: Inherit filter instances from defaults sections
+    - MINOR: filters: Add instance parsers for the built-in classes
+    - MEDIUM: filters: Parse and finalize filter-config instances
+    - MINOR: filters: Add filter-enable and filter-disable directives
+    - MINOR: filters: Add per-side filter-sequence constraints
+    - MINOR: filters: Mirror implicit filters as filter instances
+    - MINOR: filters: Expose classes and instances through the CLI
+    - MINOR: filters: Reject filter-* directives in anonymous defaults
+    - MINOR: filters: Restrict defaults inheritance with explicit filter directives
+    - MINOR: filters: Reject mixing legacy and filter-* directives
+    - MINOR: filters: Maintain a global instance list per proxy
+    - MINOR: filters: Use global instance order for startup operations
+    - MINOR: filters: Support global instance sequencing
+    - MINOR: filters: Expose global filter ordering through the CLI
+    - MINOR: filters: Use a proxy flag to detect use of legacy 'filter' directive
+    - MINOR: filters: Don't finalize filter instances in legacy mode
+    - MINOR: filters: Add helpers to iterate and find filter configurations
+    - MINOR: filters: Add flt_has_filter() and use it in proxy_finalize()
+    - MINOR: filters: Select legacy or instance model in lifecycle callbacks
+    - MEDIUM: filters: Attach filter instances to streams
+    - MEDIUM: cache: Resolve cache rules during the check stage
+    - MINOR: cache: Use the filter helpers for cache checks and post-check
+    - MINOR: fcgi-app: Use the filter configuration helpers for lookups and checks
+    - MINOR: bwlim: Look up the bandwidth filter with the filter helpers
+    - MINOR: flt-decomp: Use the filter helpers for implicit decompression checks
+    - MINOR: flt-http-comp: Use the filter helpers for implicit compression checks
+    - MINOR: spoe: Use the filter configuration helpers for lookups and checks
+    - REGTESTS: filters: Add a test for per-proxy stream filter ordering
+    - REGTESTS: filters: Exercise Lua inheritance and state selection
+    - REGTESTS: filters: Exercise stream isolation across backend modes
+    - REGTESTS: filters: Exercise Lua callback resumption
+    - REGTESTS: filters: Exercise Lua filters across HTTP retries
+    - REGTESTS: filters: Exercise Lua probes around mixed built-in filters
+    - REGTESTS: filters: Exercise TCP Lua payload chains and sequencing
+    - REGTESTS: filters: Exercise per-thread Lua instance state
+    - REGTESTS: filters: Record Lua callback waits across backend EOF
+    - REGTESTS: filters: Check non-HTX Lua filters in HTTP chains
+    - MINOR: filters: Add a global option to enforce the legacy filter api
+    - DOC: filters: Document the filter instance mode and the legacy mode
+    - DOC: lua: Document the filter instance declaration of Lua filters
+    - CLEANUP: filters: Use the stream filter instance wording in comments
+    - MINOR: filters: List the filter classes in haproxy -vv
+    - DOC: config: Review "Supported filters" section
+    - MINOR: lua: Protect the common Lua state during a runtime filter deinit
+    - MEDIUM: stream: Hold a reference on the frontend during stream_free()
+    - MINOR: applet: Add a destroy callback to the applets
+    - BUG/MEDIUM: spoe: Let an agent outlive its applets during a backend deletion
+    - MEDIUM: filters: Activate the instances inherited by dynamic backends
+    - DOC: filters: Document how to port an existing filter
+    - BUG/MINOR: hlua: assume proxy_find_by_id() may return NULL on previously existing server
+    - MINOR: event_hdl: add PROXY family events
+    - MINOR: proxy: add e_sub proxy subscrition list
+    - MINOR: event_hdl/proxy: publish EVENT_HDL_SUB_PROXY_{ADD,DEL,PUB,UNPUB} events
+    - MINOR: hlua: expose PROXY event family through Lua
+    - BUG/MEDIUM: mux-h2: don't return a freed tasklet from h2_deferred_shut()
+    - BUG/MEDIUM: mux-fcgi: don't return a freed tasklet from fcgi_deferred_shut()
+    - BUG/MEDIUM: mux-h1: don't pass an upgraded connection to traces in h1s_destroy()
+    - BUG/MEDIUM: mux-h2: report a dead rhttp connection in h2_wake()
+    - BUG/MEDIUM: mux-h2: fix a possible crash on rxbuf allocation failure
+    - MINOR: cache: Remove a useless variable in http_action_req_cache_use
+    - BUG/MEDIUM: mux-h1: also release the embryonic stream when the error is empty
+    - BUG/MINOR: http-fetch: don't report pseudo-headers in TCP mode
+    - BUG/MEDIUM: mux-h1: only accept the H2 preface on the first request
+    - MINOR: stats: report the SSL library FIPS mode in "show info"
+    - REGTESTS: http-messaging: Fix http_fail_cnt_body to succeed with small timeouts
+    - REGTEST: ssl: require OpenSSL 1.1.1 for crt-list ciphersuites tests
+    - DOC: make: fix EXTRA_MAKE fragment filename
+    - BUG/MINOR: cfgparse-global: only warn when "localpeer" is set together with -L
+    - DOC: configuration: document AWS-LC compatibility restrictions
+    - OPTIM/MINOR: server: restrict <all_servers> list usage
+    - MINOR: server: rename <all_servers> list to <servers_to_init>
+    - MINOR: server: refactor cli_find_server()
+    - MINOR: server: extract unregistering from "delete server" CLI parser
+    - MINOR: proxy: define purge task and purge servers list
+    - MEDIUM: server: implement "purge server" CLI
+    - MINOR: server: set maintenance mode on "purge server"
+    - MINOR: proxy: yield during servers purge
+    - MINOR: cli: refactor CLI wait command parser
+    - MINOR: cli: implement wait srv-unknown
+    - OPTIM/MINOR: server: remove unnecessary server lookup during purge
+    - REGTESTS: server: test "purge server" CLI command
+    - MEDIUM: server: implement "purge all servers" CLI
+    - MINOR: server: yield during "purge all servers"
+    - REGTESTS: server: test "purge all servers" CLI command
+    - MINOR: proxy: extract proxy runtime deletion in a specific function
+    - MEDIUM: proxy: implement purge backend
+    - MINOR: cli: implement wait be-unknown
+    - OPTIM/MINOR: proxy: remove unnecessary lookup during purge
+    - REGTESTS: proxy: test "purge backend" CLI
+    - BUG/MAJOR: mux-h2: properly handle short reads on PING frames
+    - BUG/MAJOR: h1-htx: report an error on a too long chunk-size line
+
+2026/10/01 : 3.5-dev8
+    - BUG/MEDIUM: task: Do not destroy a task that is not ours in task_destroy
+    - BUG/MEDIUM: http-client: Don't use the httpclient context if it was released
+    - MINOR: http-client: Add an option to not stop the reception of the response
+    - BUG/MEDIUM: ssl/ocsp: Set HTTPCLIENT_O_RES_ACCUM option on the http-client
+    - BUG/MEDIUM: acme: Set HTTPCLIENT_O_RES_ACCUM option on the http-client
+    - MINOR: http-client: Add a function to notify some data were consumed
+    - BUG/MEDIUM: http-client/cli: Notify the http-client when the response is consumed
+    - MINOR: ssl/ocsp: Remove the useless res_payload callback of the http-client
+    - BUG/MINOR: ssl/ocsp: Report an error when an empty OCSP response is received
+    - BUG/MEDIUM: htx: Fix the position returned by htx_defrag()
+    - BUG/MINOR: tools: Don't try to anonymize a NULL string
+    - BUG/MAJOR: htx: Check the header/trailer length limits when one is updated
+    - MINOR: htx: Add macros for the header/trailer name and value max lengths
+    - BUG/MINOR: mux-h2: Reject trailers received on a tunneled stream
+    - MEDIUM: htx: Skip UNUSED blocs when getting previous,next and first blocks
+    - MEDIUM: htx/tree-wide: Remove tests on HTX_BLK_UNUSED when possible
+    - MEDIUM: htx: Insert headers and trailers before corresponding end-of block
+    - MINOR: htx: Add support for flags on HTX blocks
+    - MAJOR: htx: Use htx_set_eom() instead of setting HTX_FL_EOM by hand
+    - MAJOR: htx: Rename HTX_FL_EOM into HTX_FL_HAS_EOM
+    - MEDIUM: htx: Add HTX_BLK_FL_EOM flag and set it on last block of the message
+    - MINOR: compression: Rely on HTX block flags to detect the end of message
+    - MINOR: fcgi-app: Stop on last HTX block when getting the payload size
+    - MINOR: mux-h2: Use flags of HTX blocks to detect end of message during sending
+    - MINOR: mux-h1: Use flags of HTX blocks to detect end of message during sending
+    - MINOR: mux-fcgi: Use flags of HTX blocks to detect end of message during sending
+    - MEDIUM: h3: Use flags of HTX blocks to detect end of message during sending
+    - MINOR: stats-html: Detect a complete request by testing flags on the tail bloc
+    - MINOR: hlua: Use flags of HTX blocks to detect EOM from an HTTP applet
+    - MINOR: htx: Add function to know if the tail block carry EOM flag
+    - MAJOR: tree-wide: No longer use HTX_FL_HAS_EOM to detect end of message
+    - MAJOR: htx: Remove HTX_FL_HAS_EOM flag
+    - MEDIUM: mux-h2: Don't mix HTTP and tunneled data in the same buffer
+    - MEDIUM: htx: Harden HTX API to avoid invalid uses when EOM was reached
+    - MEDIUM: htx: Remove usless htx_is_unique_blk() function
+    - DOC: internals: Update the HTX API documentation
+    - MINOR: htx: Rename htx_has_eom() into htx_msg_ended()
+    - MINOR: htx: Add HTX_BLK_RAW_DATA block type
+    - MINOR: htx: Add the block type as argument of the data insertion functions
+    - MINOR: htx: Handle RAW_DATA blocks like DATA blocks in the HTX API
+    - MEDIUM: htx: Allow tunneled data to be added in a message already ended
+    - MINOR: mux-h1: Handle RAW_DATA blocks when sending data
+    - MINOR: mux-h2: Handle RAW_DATA blocks when sending data
+    - MEDIUM: mux-h1: Use RAW_DATA blocks to store tunneled data
+    - MEDIUM: mux-h2: Use RAW_DATA blocks to store tunneled data
+    - Revert "MEDIUM: mux-h2: Don't mix HTTP and tunneled data in the same buffer"
+    - MINOR: http-htx: Really test the EOM flag presence in internal.htx.has_eom
+    - MINOR: http-htx: Report the payload of RAW_DATA blocks in internal.htx_blk.data
+    - MINOR: mux-h1: Only handle RAW_DATA blocks when emitting tunneled data
+    - DOC: internals: Update the HTX API documentation for tunneled data
+    - REGTESTS: http-messaging: Add a test for the CONNECT tunnels
+    - BUG/MINOR: hlua: release private Lua rule data on teardown
+    - BUG/MINOR: ssl: Fix possible null deref on the SSL context in ssl_sock_to_buf()
+    - MEDIUM: ssl: add ocsp-update.timeout global option
+    - BUG/MINOR: http-client: Convert server timeout ticks when setting it
+    - BUG/MEDIUM: h1-htx: Don't report EOM for H1 interim responses during parsing
+    - BUG/MINOR: mux-h2: Don't expect more HTX data on 1xx interim responses
+    - REG-TESTS: http-messaging: Add a script to test interim responses for H1/H2
+    - BUG/MEDIUM: log: reserve the trailing 0 in CBOR int and bool encoders
+    - BUG/MEDIUM: http-htx: don't build the new authority in a rotating trash chunk
+    - BUG/MEDIUM: http-act: ignore "capture len" rules evaluated from a backend
+    - BUG/MEDIUM: tcp-rules: ignore "capture len" rules evaluated from a backend
+    - BUG/MINOR: http-ana: count response body failures only once in http_fail_cnt
+    - BUG/MINOR: http-fetch: http_auth_bearer() must not match a missing header
+    - BUG/MINOR: http-fetch: fix the space check of http_auth_bearer(<hdr>)
+    - BUG/MINOR: mux-h1: only mark C-L and T-E as sent once the header is emitted
+    - BUG/MINOR: tcpcheck: refresh the start-line after updating the authority
+    - CLEANUP: mux-h2: replace a non-UTF-8 character in a comment
+    - BUG/MINOR: http-ana: restore the transaction status after early hints
+    - REG-TESTS: http-messaging: Send one request per h2 client in h2_trailers.vtc
+    - BUG/MEDIUM: h3: Set FIN when last DATA block is sent via zero-copy
+    - BUG/MAJOR: mux_quic: fix leak on RESET_STREAM reception
+    - BUG/MEDIUM: mux_quic: activate timeout on FE init
+    - BUG/MINOR: h2: reject :protocol pseudo-header in H2 responses
+    - MINOR: ssl: cleanse TLS ticket keys before freeing
+    - MINOR: init: also set the worker-id in file-less mode
+    - BUG/MINOR: acme: exact domain match in acme_challenge_ready()
+    - BUG/MINOR: ssl: copy curves, sigalgs and client_sigalgs in srv_ssl_settings_cpy()
+    - BUG/MINOR: ssl: free curves, sigalgs and client_sigalgs in ssl_sock_free_srv_ctx()
+    - BUG/MINOR: ssl: free curves, sigalgs and client_sigalgs in srv_parse_*()
+    - MINOR: log: pass the input end to the _lf_encode_bytes() byte encoders
+    - MINOR: log: add the +utf8 encoding option to let valid UTF-8 pass
+    - BUG/MAJOR: mux_quic: fix potential crash on RESET_STREAM receive
+    - BUG/MEDIUM: sink: reconnect attempt not working after session lasted more than ~25 days
+    - BUG/MEDIUM: server: skip log backend addr checks for internal proxies
+    - REGTESTS: log: check that a ring's internal server may target a UNIX socket
+    - Revert "CLEANUP: proxy: mention that px->conn_retries isn't relevant in some cases"
+    - BUILD: haring: fix compile issue due to nop warning.
+    - BUG/MINOR: chunk: Allow large chunks uses from large const buffers
+    - MINOR: htx: Remove htx_move_blk_before() function
+    - BUG/MAJOR: mux-h2: Preserve raw data on aborted frontend tunnels
+    - BUG/MEDIUM: mux-h1: Don't subscribe for sends while output is blocked
+    - BUG/MINOR: mux-h1: Discard pending raw data after a tunnel rejection
+    - MINOR: stick-table: provide a function to estimate on-wire data size
+    - MINOR: stick-table: calculate the on-wire size of each key
+    - BUG/MEDIUM: stick-table: restrict key sizes to what fits in a buffer
+    - REGTESTS: http-messaging: consume window update before txdata
+    - BUG/MEDIUM: pattern: don't dereference static_pattern's data when not filling it
+    - BUG/MINOR: jwe: Buffer overflow when filling fake cek in case of RSA1.5
+    - BUG/MINOR: jwe: Avoid buffer overflow in fake cek (RSA1.5)
+    - BUG/MINOR: startup: don't chroot by default when set-dumpable is set
+    - BUG/MINOR: http: do not consume the delimiter of a truncated q-factor
+    - BUG/MINOR: sample: apply the ms_/us_ time offsets in the input unit
+    - BUG/MINOR: sample: zero-pad the fractional part emitted by http_date()
+    - BUG/MINOR: sample: make quic_enabled() always succeed
+    - BUG/MINOR: http-ana: return a 502 when checkcache blocks a response
+    - BUG/MINOR: stick-table: do not count the lookup itself in table_trackers()
+    - BUG/MINOR: payload: always report a boolean from req.ssl_ec_ext
+    - BUG/MINOR: http-fetch: do not count Set-Cookie attributes as cookies
+    - BUG/MEDIUM: tcpcheck: do not run a regex on an unallocated buffer
+    - BUG/MINOR: sample: return the decoded JWT part when no path is given
+    - DOC: config: mention other responses not blocked by option checkcache
+    - DOC: config: fix doc for hex2i() converter on unparsable input
+    - DOC: config: mention that url_ip and url_port fail when passed a name
+    - REGTESTS: converter: add a test for the arithmetic and bitwise converters
+    - REGTESTS: converter: add a test for the string trimming and parsing converters
+    - REGTESTS: converter: add a test for the date formatting converters
+    - REGTESTS: converter: cover all the map match methods and output types
+    - REGTESTS: http-rules: test the run-time ACL and map update actions
+    - REGTESTS: http-rules: test the ACL and map management commands of the CLI
+    - REGTESTS: sample_fetches: add a test for the HTTP response fetches
+    - REGTESTS: sample_fetches: add a test for the HTTP request fetches
+    - REGTESTS: sample_fetches: add a test for the connection address fetches
+    - REGTESTS: sample_fetches: add a test for the proxy and server state fetches
+    - REGTESTS: stick-table: test the general purpose counters and tags
+    - REGTESTS: stick-table: test the traffic counters of the stick counters
+    - REGTESTS: http-rules: test the HTTP authentication action, fetches and ACL
+    - REGTESTS: log: test the transaction state fetches and the logging actions
+    - REGTESTS: http-rules: test the binary header manipulation actions
+    - REGTESTS: http-rules: test replace-uri and the header replacement actions
+    - REGTESTS: tcp-rules: test the set-src, set-dst and port rewriting actions
+    - REGTESTS: sample_fetches: add a test for the constant and process fetches
+    - REGTESTS: converter: add a test for the when() and debug() converters
+    - REGTESTS: http-errorfiles: test the errorloc directives
+    - REGTESTS: proxy: test the "option checkcache" response filter
+    - REGTESTS: proxy: test the connection retries, retry-on and redispatch
+    - REGTESTS: http-rules: test the tarpit, deny and silent-drop actions
+    - REGTESTS: log: test the log filtering options of a frontend
+    - REGTESTS: proxy: test monitor-uri and the monitor fail condition
+    - REGTESTS: cli: add a smoke test for the read-only CLI commands
+    - REGTESTS: cli: test the commands which change the run-time settings
+    - REGTESTS: http-rules: test the declared capture slots
+    - REGTESTS: tcp-rules: test the raw payload fetches
+    - REGTESTS: sample_fetches: pin one thread in the connection address test
+    - REGTESTS: sample_fetches: pin one thread in the proxy state test
+    - REGTESTS: server: test the server settings reported by the runtime
+    - REGTESTS: checks: test the health adjusting from observed traffic
+    - REGTESTS: cli: test the privilege levels of the CLI
+    - REGTESTS: connection: test the expect-proxy action
+    - REGTESTS: sample_fetches: test the raw TLS hello fetches
+    - REGTESTS: connection: do not race with the reset in the expect-proxy test
+    - REGTESTS: ssl: test the ssl_fc_* and ssl_bc_* connection fetches
+    - REGTESTS: protobuf: add a test for the ungrpc converter
+    - REGTESTS: http-messaging: test the options dropping the HTTP trailers
+    - REGTESTS: protobuf: cover all the field types of the ungrpc converter
+    - REGTESTS: sample_fetches: test req.ssl_ver on an SSLv2 CLIENT-HELLO
+    - REGTESTS: sample_fetches: test the req.ssl_alpn fetch
+    - REGTESTS: ssl: test ssl_c_used, ssl_c_san and ssl_c_ca_err_depth
+    - REGTESTS: stick-table: read the counters through sc1_ and sc2_ as well
+    - REGTESTS: stick-table: cover the remaining gpc and gpt spellings
+    - REGTESTS: http-rules: cover the rfc7239_nn and rfc7239_np converters
+    - REGTESTS: proxy: test the disable-l7-retry action
+    - REGTESTS: connection: test the NetScaler CIP protocol
+    - REGTESTS: tcp-rules: test the RDP cookie fetches
+    - REGTESTS: tcp-rules: read the payload through the deprecated spellings
+    - REGTESTS: sample_fetches: test the TCP_INFO counters
+    - REGTESTS: sample_fetches: check the rtt headers this test was filling
+    - REGTESTS: sample_fetches: test the req.cook() fetch itself
+    - REGTESTS: sample_fetches: test fe_tarpit_timeout
+    - REGTESTS: sample_fetches: test res.body, res.body_len and server_status
+    - REGTESTS: sample_fetches: test the request_date fetch
+    - REGTESTS: sample_fetches: test the stream state fetches over HTTP/2
+    - REGTESTS: ssl: test the wait-for-handshake action and fc.timer.handshake
+    - REGTESTS: http-messaging: test the option httpclose
+    - REGTESTS: http-messaging: test the option http-no-delay
+    - REGTESTS: http-messaging: check that a truncated response loses no byte
+    - REGTESTS: sample_fetches: do not race with the server close in proxy_state
+    - REGTESTS: sample_fetches: make the raw hello test parallel-safe
+    - REGTESTS: http-messaging: widen the abort window of the abortonclose test
+    - REGTESTS: log: serve the transaction state test on a single connection
+    - REGTESTS: http-messaging: give each frontend its own syslog server
+    - REGTESTS: converter: serve the two sha2 requests on one connection
+    - REGTESTS: http-messaging: make the /c5 abort land during the retries
+    - REGTESTS: http-rules: one connection per request in the replace-uri test
+    - MINOR: vars: Add a helper to parse a variable scope name
+    - MINOR: vars: Add 'var_name_is_valid' helper function
+    - MEDIUM: vars: Add the set-vars-from-map action
+    - REGTESTS: vars: Add a test for the set-vars-from-map action
+
+2026/09/18 : 3.5-dev7
+    - BUG/MINOR: quic: leak of the NEW_TOKEN frame on token generation failure
+    - MINOR: quic: implement the AEAD integrity limit
+    - DOC: config: clarify tune tune.bufsize doc regarding various limits
+    - BUG/MEDIUM: hlua: Never release a cosocket applet from the GC
+    - BUG/MINOR: mux-h1: Return an error on trailers if last chunk is unfinished
+    - BUG/MINOR: hlua: Always return nil if there is no data to dup for HTTP messages
+    - BUG/MEDIUM: htx: Don't reset flags when source must be preserved during transfer
+    - BUG/MINOR: flt-http-comp: Rely on htx_set_eom() to restore EOM flag
+    - MINOR: httpclient: Don't manually set HTX_FL_EOM flag after calling htx_xfer()
+    - MINOR: htx: Remove htx_xfer_blks function
+    - CLEANUP: htx: Remove ref to EOM block on HTX_FL_EOM flag comment
+    - DOC: htx: Fix comment of htx_expect_more() function
+    - REORG: htx: Move functions to deal with first block after ones about next block
+    - MINOR: mux-h1: loop on HTX blocks using _blk() functions to look for WS key
+    - BUG/MINOR: stream/debug: harden the stream dump function regarding signals
+    - MINOR: stconn: prefer to replace endpoints rather than detaching them
+    - BUILD: fd: unshare is not available on NetBSD
+    - MINOR: ring: add "-r" to "show events" to dump in raw mode (undoes "-s")
+    - MINOR: ring: permit to combine options on "show events"
+    - MINOR: ring/cli: improve the "show events" parser regarding options
+    - MINOR: ring/cli: also support "show events -h" to display the help
+    - MINOR: http: define new HTTP status codes for parsers
+    - MINOR: http-htx: add a new generic trailers parser
+    - REGTESTS: http-messaging: add tests for the H2 and H3 trailers
+    - MEDIUM: mux-h2: rely on the generic trailers parser
+    - MINOR: mux-h2: report more accurate traces and glitches on trailers errors
+    - CLEANUP: h2: get rid of the now unused h2_make_htx_trailers()
+    - MEDIUM: h3: rely on the generic trailers parser
+    - BUG/MINOR: h3: reject truncated frames with mandatory payload
+    - BUG/MEDIUM: h3: do not block FIN on empty DATA frame
+    - BUG/MINOR: h3: handle empty HEADERS frame as specified
+    - BUG/MINOR: h3: handle unknown frame type on request stream as specified
+    - BUG/MINOR: h3: only increment frame type counter on new header
+    - BUILD: fd: Make sure to include sched.h
+    - BUG/MEDIUM: http-ana: apply tunnel timeout with data filters
+    - SCRIPTS: run-regtests: Increase internal buffer size used for logs
+    - REGTESTS: specify explicit chroot in confs using unix-stream servers
+    - MAJOR: startup: use chroot auto by default when available
+    - BUG/MINOR: ssl: don't pass the address of a size_t as an int* to OpenSSL
+    - BUG/MEDIUM: map: do not overwrite the fetch context in pat_match_regm()
+    - REGTESTS: map: check map_regm inside an ACL over an iterating fetch
+    - BUG/MINOR: cli: Make sure two instances of _getsocks don't run
+    - BUG/MEDIUM: listener: Don't drop suspend/resume deferred requests
+    - MEDIUM: twork: Introduce a new cross-thread/thread-group deferred work API
+    - MEDIUM: listener: make the rx_agent use the generic twork API
+    - MINOR: fd: add fd_tables_are_split() to test for split FD tables
+    - BUG/MEDIUM cli: dump other thread groups' FDs from their own threads
+    - BUG/MINOR: stream: resolve foreign groups' addresses for "show sess"
+    - REGTESTS: http-messaging: add tests for the H1 trailers
+    - MINOR: http-htx: pass extra flags to the HTTP trailers parser
+    - MINOR: http-htx: condition uppercase acceptance in trailer names to HTTP_PF_UPCASE_OK
+    - MEDIUM: h1: switch to the generic trailers parser
+    - REGTESTS: update trailers tests to cover H1's refusal of forbidden names
+    - BUG/MEDIUM: http_act: fix normalize-uri normalizer selection with a condition
+    - REGTESTS: uri_normalizer: test a normalizer used with a condition
+    - BUG/MEDIUM: cli: Don't parse next command if input buffer is empty
+    - BUG/MEDIUM: cli: Don't read a command or payload line into a full buffer
+    - BUG/MINOR: cli: Reject payload with no command
+    - BUG/MINOR: pattern: do not match a string with an embedded \0 on its prefix
+    - REGTESTS: http-rules: check "-m str" on a sample with an embedded \0
+    - BUILD: ssl: ASN1_STRING_length() is deprecated since OpenSSL 4.1
+    - IMPORT: uslz: reject codes from an empty distance table
+    - MINOR: htx: don't reserve a block when there is no free space left
+    - MEDIUM: jwt: Reject "none" alg in jwt_verify by default
+    - BUG/MINOR: ssl: Fix leak of ca_list in cafile_entry
+    - BUG/MINOR: sample: reject a \0 byte in url_dec, json_query and jwt_*_query
+    - DOC: configuration: clarify the validity ranges of sample types
+    - BUG/MEDIUM: ssl: don't set a 0 timeout on an expired TLS session
+    - BUG/MEDIUM: htx: Reserve a block descriptor for zero-sized blocks
+    - CLEANUP: stream: Remove an excess newline in the stream dump
+    - BUG/MEDIUM: tcp-rules: Don't restart tcp-request content evaluation on yield
+    - BUG/MINOR: proxy: pass PR_FL_DEF_EXPLICIT_MODE through cascaded defaults
+    - MAJOR: filters: Revert the filter-sequence directive
+    - MINOR: promex: properly use alt_name and val instead of hard-coded values
+    - MINOR: mworker: assign a unique ID to the master process
+    - MINOR: config: add a "worker-id" global keyword to identify the worker
+    - MINOR: sample: add the "master_id" and "worker_id" sample fetches
+    - MINOR: stats: report the master and worker IDs in "show info"
+    - MINOR: promex: expose the master and worker IDs as labels
+    - MINOR: extcheck: pass the master and worker IDs to external checks
+    - MINOR: stats: report the process IDs on the HTML page with "stats show-node"
+    - REGTESTS: mcli: check the master and worker unique identifiers
+    - DOC: config: fix indent issue introduced with worker id
+    - MINOR: sample: add the "be_sort" converter
+    - REGTESTS: converter: add a test for the "be_sort" converter
+
+2026/09/03 : 3.5-dev6
+    - OPTIM: log/tools: switch from function pointer design to dual mode HEX/BIN design for CBOR encoding
+    - IMPORT: slz/uslz: support SLZ_FMT_NONE format and force its value to 0
+    - MINOR: haload: add -get/-head/-post options to select the HTTP method
+    - BUG/MINOR: haload: count timed-out requests as errors, not successes
+    - BUG/MINOR: haload: make -e react to request timeouts too
+    - MINOR: haload: add -ee to probe and ramp back up after an error
+    - MINOR: quic: add tune.quic.sec.stateless-reset-rate
+    - BUG/MINOR: haload: split the rate exactly across threads
+    - BUG/MINOR: haload: -ee could burst past its floor when many users fail at once
+    - CLEANUP: haload: factor out the per-thread rate share computation
+    - CLEANUP: haload: factor out two more duplicated -ee blocks
+    - MINOR: haload: keep old-scheduled users under -ee's floor rate
+    - BUILD: ssl: avoid a potential null-dereference warning on OpenSSL 1.0.2
+    - BUG/MEDIUM: mux-h1: close the connection on a short content-length
+    - MEDIUM: mux-h2: don't report EOM on a short content-length message
+    - BUG/MEDIUM: connection: fix an infinite loop in the fc_pp_tlv() fetch
+    - BUG/MEDIUM: sink: do not hold the sft lock around ring_dispatch_messages()
+    - MEDIUM: threads: always abort when calling thread_isolated() under a lock
+    - MEDIUM: ring: attach readers under the tail lock instead of isolating
+    - BUG/MEDIUM: cache: ignore cache on redundant origin/referer
+    - BUG/MINOR: fcgi-app: allow explicit filter declaration with non-cache/non-compression filters
+    - BUG/MINOR: flt-http-comp: Don't read next block to detect end of data
+    - BUG/MEDIUM: flt-http-comp: Block HTX_FL_EOM flag till the end of compression
+    - BUG/MEDIUM: sink: initialize the settings of the implicit log server
+    - BUG/MEDIUM: sink: do not create one implicit ring per logger copy
+    - CLEANUP: sink: initialize and finalize the implicit forward proxy
+    - MINOR: haload: add -T to add a think time after each response
+    - MINOR: haload: always track and resend cookies per user
+    - BUG/MINOR: haload: fix hld_new_usr()'s error path
+    - MINOR: haload: add -P to report ttfb/ttlb percentiles
+    - BUG/MINOR: cache: Manage collisions on primary key
+    - BUG/MINOR: cache: Seed cache primary hash
+    - OPTIM: server: remember the lowest known unused server ID
+    - BUG/MEDIUM: mux-spop: Properly handle parsing of split HELLO/DISCONNECT frames
+    - MEDIUM: servers: Do not allow reverse HTTP with per-tg fd tables
+    - BUG/MEDIUM: server: Fix server-template with default-server
+    - MINOR: buf: make b_rep_blk() wrapping-proof
+    - MINOR: (de)compression: add decompression infrastructure
+    - MEDIUM: flt-decomp: implement decomp-req and decomp-res filters
+    - MINOR: flt-http-comp: Check request headers for response compression earlier
+    - MINOR: flt-decomp: add support for HTTP decompression
+    - DOC: config: add documentation for decompression filter
+    - REG-TESTS: decompression: add basic decompression test
+    - MINOR: flt-decomp: warn if built without USE_SLZ
+    - MEDIUM: filters: implicitly enable "decomp-req" and "decomp-res" when decompression options are used
+    - REG-TESTS: decompression: check the response header rewriting
+    - REGTESTS: decomp: Add more scripts to test HTTP/TCP decompression
+    - BUILD: flt-decomp: Remove unused stream_get_decomp() function
+    - MINOR: haload: enable per-thread-group FD tables when available
+    - BUG/MINOR: quic: fix zero value of tune.quic.sec.stateless-reset-rate
+    - BUG/MINOR: payload: fix the cipher_len bound check in smp_client_hello_parse()
+    - BUG/MINOR: payload: bound ClientHello extension lists by the extension length
+    - BUG/MEDIUM: quic: crash on key update phase change after a failed one
+    - BUG/MINOR: quic: late packets of the first key phase are dropped
+    - CLEANUP: quic: remove the unused packet number of the key phase structure
+    - BUG/MEDIUM: filters: check the filter name before comparing it
+    - IMPORT: uslz: do not replay the header-detection bytes on the raw deflate path
+    - IMPORT: slz: get rid of the bogus USE_64BIT_QUEUE and check siezof(long) instead
+    - MEDIUM: ssl: do not fall back to Subject CN when a SAN dNSName is present
+    - REGTESTS: ssl: add verifyhost SAN vs CN matching test
+    - MINOR: haload: rename <hld_http_ver> to <hld_proto>
+    - MINOR: mux-fcgi: also skip sc_opposite() for haload streams
+    - MINOR: haload: add FastCGI support
+    - BUN/MINOR: hlua: reset hlua_body variable after per-thread files loading
+    - BUG/MEDIUM: resolvers: Use the right server to init DNS streams
+    - BUG/MINOR: resolvers: classify empty truncated responses
+    - CLEANUP: resolvers: stop clearing the DNS response buffer
+    - MINOR: tools: report explicit address type selection
+    - CLEANUP: dns: use a single maximum DNS message size
+    - MINOR: dns: select the nameserver server type explicitly
+    - MEDIUM: resolvers: accept full-size DNS messages over streams
+    - MEDIUM: resolvers: retry truncated UDP responses over TCP
+    - REGTEST: resolvers: cover UDP to TCP fallback
+    - MINOR: quic: protect the ChaCha20 header protection context from being freed
+    - BUG/MINOR: qpack: encoder and decoder stream data is never consumed
+    - BUG/MINOR: qpack: accept a Required Insert Count which cannot be reached
+    - BUG/MINOR: quic: delete the wrong CIDs when post-handshake frames fail
+    - MINOR: ring: add "-s" flag to "show events" to sanitize the output
+    - REGTESTS: log: add a test for "show events -s"
+    - REGTESTS: log: check which log-format tags escape control characters
+    - BUG/MINOR: tools: support the documented NULL in cbor_encode_bytes_prefix_bin()
+    - BUG/MEDIUM: log: encode the whole non-printable range in the +json output
+    - REGTESTS: log: check the escaping performed by the +json option
+    - DOC: config: mention that section 8.6 does not apply to the cbor encoding
+    - REGTESTS: log: check that the +cbor output passes the logged bytes through
+    - BUG/MINOR: debug: restore complain tail jumps with clang
+    - MEDIUM: mux-h1: Harden test for short data at end of stream
+    - BUG/MEDIUM: mux-h2: Make sure we remove H2_SF_NOTIFIED on subscribe
+    - BUG/MAJOR: h3: reject H3 truncated frames
+    - CLEANUP: h2: remove dead code around FND_AUTH in h2_prepare_htx_reqline()
+
+2026/08/21 : 3.5-dev5
+    - MINOR: config: support "all" and "none" on "tune.defaults.purge"
+    - BUG/MINOR: proxy: release watcher in various commands on CLI abort
+    - BUG/MINOR: proxy: release watcher in "show default-server" on CLI abort
+    - REGTESTS: proxy: complete "del backend" test
+    - BUG/MEDIUM: hpack: encode long methods and schemes using the long form
+    - BUG/MINOR: stats-file: reject tgid 0 when preloading shm objects
+    - BUG/MINOR: hlua: use a local buffer to format the socket addresses
+    - DEV: haring: bound the ring geometry to the size of the file
+    - BUG/MEDIUM: mux-fcgi: check the room left before appending the index
+    - BUG/MEDIUM: spoe: clear the applet pointer when the applet fails to start
+    - BUG/MINOR: mux-fcgi: don't call fcgi_strm_destroy() on a NULL stream
+    - BUG/MEDIUM: http-ana: don't crash on "keep-query" in a response redirect
+    - BUG/MEDIUM: stick-tables: use the same bucket for string keys with a NUL
+    - BUG/MEDIUM: sock: bound the recvmsg() length when receiving old sockets
+    - BUG/MEDIUM: http-ana: check the cookie rewrite result before moving the offsets
+    - BUG/MINOR: mux-fcgi: sanitize the STDERR records before logging them
+    - MINOR: log/tools: fix ambiguous comments for some log encoding helpers
+    - BUG/MEDIUM: log: always reserve room for trailing 0 when using CBOR encoding helpers
+    - BUG/MEDIUM: jwe: validate the secret length against the algorithm of the token
+    - BUG/MINOR: jwt: don't take an extra reference on the certificate public key
+    - BUG/MEDIUM: ssl: require a full-length AEAD tag when decrypting with AES-GCM
+    - BUG/MEDIUM: acme: don't delete a NULL token from the map
+    - BUG/MINOR: ssl: reject server certificate names containing a NUL byte
+    - BUG/MINOR: acme: restrict the permissions of the generated account key
+    - MINOR: backend: Do not always allow takeover across thread groups
+    - MINOR: backend: Deprecate tune.takeover-other-tg-connections.
+    - DOC: Document limitations of tune.fd.tables
+    - MEDIUM: pipes: Never allocate more than maxpipes
+    - BUG/MEDIUM: fd: release the port range entry in host byte order
+    - BUG/MINOR: connection: reserve the whole CRC32C TLV before saving its pointer
+    - BUG/MEDIUM: session: don't release a reversed connection twice on error
+    - BUG/MINOR: lb-chash: bound the walk when the saved cursor changed tree
+    - BUG/MINOR: debug: only dump the trace once in __BUG_ON_ONCE()
+    - BUG/MINOR: mux-h2: strip the userinfo when deriving :authority for a server
+    - BUG/MEDIUM: quic: prevent out-of-bound read on wrapping CRYPTO content
+    - MINOR: quic: stress CRYPTO Rx buffer wrapping
+    - BUG/MINOR: quic: drop multiple Retry on same connection
+    - BUG/MEDIUM: lua: resume Channel:send() from the unsent part of the string
+    - BUG/MEDIUM: hlua_fcn: ensure systematic bref cleanup for patref list iterator
+    - DOC: config: clarify req.ssl_sni
+    - MINOR: ssl: add ssl_c_policies sample fetch
+    - REGTESTS: ssl: add ssl_c_policies test
+    - IMPORT: slz: update slz to version 1.3.0
+    - IMPORT: slz: do not read past the end of the input around the match loop
+    - IMPORT: slz: fix the documented worst case size of flush() and finish()
+    - IMPORT: slz: use the exact switch cost for the last literals of a block
+    - IMPORT: slz: bound the bits wasted by the 9-bit literals
+    - IMPORT: slz: do not append a block to an already finished stream
+    - IMPORT: slz: fix the adler32 accumulators signedness on 32-bit
+    - IMPORT: slz: avoid undefined shifts when building the word byte by byte
+    - IMPORT: slz: clarify that the size promise applies to the stream, not to a call
+    - IMPORT: slz/uslz: fix incorrect sign extension in shift when reading the adler32 trailer
+    - IMPORT: slz/uslz: don't reset the drain offset when nothing was decoded
+    - IMPORT: slz/uslz: don't lose the bytes consumed by the header fast paths
+    - IMPORT: slz/uslz: make the gzip FEXTRA field resumable
+    - IMPORT: slz/uslz: widen crc_flush, it overflowed on large stored blocks
+    - IMPORT: slz/uslz: verify the trailer checksum before reporting completion
+    - IMPORT: slz/uslz: decode all the members of a multi-member gzip stream
+    - IMPORT: slz/uslz: add a method to impose an envelope format (gzip or zlib)
+    - IMPORT: slz/uslz: inline the bit reader and the huffman decoders
+    - IMPORT: slz/uslz: defer the output bookkeeping to a checkpoint
+    - BUG/MEDIUM: cache: retain the primary or secondary entry only when detaching its row
+    - BUG/MINOR: cache: do not retain imcomplete or stripped secondary entry
+    - BUG/MEDIUM: cache: do not release an entry under the cache read lock
+    - BUG/MINOR: wurfl: fix memory leak of information list and patch strings at deinit
+    - IMPORT: slz: prevent build compilation error due to unused __slz_make_crc_table()
+    - BUG/MINOR: ssl: reject an embedded NUL in the ssl_*_dn(entry) fetches
+    - BUG/MINOR: ssl: reject an embedded NUL in the full-DN ssl_*_dn() fetches
+    - BUG/MINOR: quic: avoid a division by zero in the BBR pacing interval
+    - BUG/MINOR: server: fix memory leak on "default-server" parsing failures
+    - BUG/MINOR: h3: fix potential NULL pointer dereference in _h3_trace_header()
+    - BUG/MINOR: hq_interop: fix potential NULL dereference in _hq_trace_http()
+    - BUG/MINOR: server: fix off-by-one error when parsing and copying source port range
+    - BUG/MEDIUM: http: fix authority parsing for absolute-form URI with empty path
+    - DOC: security: clarify that only up-to-date versions may get securty reports
+    - MINOR: sample: add new converter has_ctl() to detect control characters
+    - BUG/MEDIUM: bwlim: fix a stick-table entry leak in shared mode
+    - MEDIUM: ssl: add fips_mode() config condition predicate
+    - MINOR: ssl: report FIPS mode in -vv for OpenSSL >= 3.0 too
+    - REGTESTS: ssl: skip tests broken by FIPS mode
+    - REGTESTS: checks: skip tcp-check-client-hello.vtc under FIPS mode
+    - DEBUG: cli: unstatify cli_process_cmdline()
+    - CLEANUP: debug: move ha_backtrace_to_stderr() declaration to bug.h
+    - CLEANUP: debug: reorder definitions in bug.h
+    - MINOR: debug: check the match count in __BUG_ON_ONCE() and not in complain()
+    - DEBUG: cli: add a "debug dev abort" debugging command
+    - DEBUG: deduplicate __ABORT_NOW() between DEBUG_USE_ABORT and ha_crash_now()
+    - MINOR: debug: move printing of the hint to ha_backtrace_to_stderr()
+    - MINOR: debug: use bit fields for the debug type and fatality
+    - MINOR: debug: only emit and count warnings when explicitly requested
+    - CLEANUP: debug: remove the now unused counter argument to complain()
+    - MINOR: debug: make the complain() function start to complete the message
+    - MEDIUM: debug: make the complain() function print the prefix
+    - MEDIUM: debug: use \x1e (RS) to delimit the condition from vaargs in DBG_COUNT()
+    - MEDIUM: debug: use \x1e (RS) to delimit the condition from vaargs in complain()
+    - MEDIUM: debug: make the complain() function print the suffix
+    - MINOR: debug: pass the type to the __BUG_ON*() macros
+    - MINOR: debug: unify __BUG_ON() and __BUG_ON_ONCE()
+    - MINOR: debug: avoid the break in __BUG_ON()
+    - CLEANUP: debug: remove the unneeded do { } while (0) on __BUG_ON()
+    - MINOR: debug: make a pair of __BUG_ON() for modern and obsolete linkers
+    - MINOR: debug: rely on the __dbg_cnt_ counter for _BUG_ON_ONCE()
+    - MINOR: debug: store the caller's details in debug_count
+    - MINOR: debug: prepare complain() to be used in multiple ways
+    - MEDIUM: debug: add a new version of complain() that takes a debug_count struct
+    - MEDIUM: debug: do not dump a context-less backtrace in ABORT_NOW()
+    - CLEANUP: debug: make __BUG_ON() use abort_with_line()
+    - MEDIUM: debug: merge the counter and message emission into complain()
+    - MINOR: compiler: add a function attribute to disable tail calls
+    - MINOR: debug: force complain's backtrace to be a tail jump instead of a tail call
+    - BUG/MINOR: payload: fix handshake length off-by-4 in ssl_hello_sni/alpn
+    - MINOR: payload: make smp_fetch_ssl_hello_sni() use smp_client_hello_parse()
+    - MINOR: payload: make smp_fetch_ssl_hello_alpn() use smp_client_hello_parse()
+    - MINOR: ssl-gencert: use a 64-bit hash for the LRU cache key
+    - MINOR: ssl-gencert: enforce a stronger seed for the LRU cache key
+    - BUG/MINOR: spoe: check snprintf() return value in spoe_set_var/spoe_unset_var
+    - BUG/MINOR: qpack: missing shift count check in qpack_get_varint() (UB)
+    - BUG/MEDIUM: pollers: create the poller pipes in builds without threads
+    - BUG/MEDIUM: tasks: don't type-pun state and tid in builds without threads
+    - BUG/MINOR: log: fix double-free error when error in parse_loger occurs
+    - BUG/MINOR: uri-auth: never risk to dereference a NULL on error path
+    - BUG/MINOR: mux-h2: harden h2_dump_h2s_info() against potentially null h2s->sd
+    - BUILD: protocol: silence -Warray-bounds in single-group builds
+    - CI: github: add a TARGET=generic job in matrix.py
+    - BUG/MINOR: conn: Do not check 'sess_el' list on frontend connections in __trace_enabled
+    - BUG/MINOR: ssl: Fix leak of X509_NAME in traces
+    - BUG/MINOR: ssl: release the previous client cert reference at depth > 0
+    - BUG/MEDIUM: ssl: Fix unprotected 'ssl_sock_choose_sni_ctx' calls
+    - BUG/MEDIUM: ssl: enforce tune.ssl.lifetime across TLS1.3 session renewals
+    - BUG/MINOR: ssl: apply tune.ssl.lifetime to TLS1.3 sessions on BoringSSL/AWS-LC
+    - BUILD: ssl: disable the TLS1.3 session timeout clamp on wolfSSL
+    - BUG/MEDIUM: ssl: isolate TLS session resumption per X509 server certificate
+    - BUG/MINOR: ssl: isolate TLS session resumption per crt-list filter
+    - BUG/MEDIUM: ssl: isolate TLS session resumption per authentication policy
+    - BUG/MEDIUM: tasks: don't type-pun state and tid in builds without threads
+    - BUG/MEDIUM: pollers: really create the poller pipes in builds without threads
+    - REGTESTS: don't rely on the stick-table dump order in the ipmask test
+    - CLEANUP: payload: remove dead code in smp_client_hello_parse()
+    - BUG/MINOR: haproxy: fix out-of-scope tmpdir usage in do_chroot()
+    - BUG/MINOR: ssl/cli: fix frontend-not-found detection in 'show ssl sni -f'
+    - MINOR: backend: Do not bother stopping if there is only one thread group
+    - REGTESTS: converters: use connection: close in the has_ctl() test
+    - BUG/MINOR: resolvers: accept fields at the response boundary
+    - BUG/MINOR: dns: schedule idle task after setting its thread
+    - CLEANUP: dns: centralize nameserver transport cleanup
+    - MINOR: ssl: Forbid using ssl-mode-async with per tgroup fd tables
+    - MINOR: hlua: Forbid lua-load with per-tgroup fd tables
+    - MINOR: addons/51d: Forbid use with per tgroup fd tables
+    - MINOR: addons/wurfl: Forbid use with per tgroup fd tables
+    - MINOR: addons/deviceatlas: Forbid use with per tgroup fd tables
+    - BUG/MEDIUM: sink: pre-initialize the implicit log forwarding server
+
+2026/08/06 : 3.5-dev4
+    - CLEANUP: mux_quic: remove unused prototype
+    - BUG/MEDIUM: proxy: protect "show errors" against backend deletion
+    - MINOR: proxy: stress "show errors" handler
+    - BUG/MINOR: haload: fix use-after-free upon updating task expiration
+    - BUG/MINOR: haload: set default thread count to 1
+    - BUG/MINOR: haload: fix display glitches by flushing stdout in summary
+    - MINOR: haload: add rate limiting support using -R option
+    - MINOR: log: use curproxy during config parsing
+    - MINOR: config: define wrapper for proxies loop during check config
+    - MINOR: log: convert list to standard doubly linked one
+    - MINOR: sink: convert list to standard doubly linked one
+    - MINOR: proxy: centralize proxies_list insert during config parsing
+    - MINOR: proxy: define proxies_list iteration functions
+    - MAJOR: proxy: convert proxies_list to a doubly linked struct list
+    - OPTIM/MEDIUM: proxy: avoid main proxies list reordering on startup
+    - CLEANUP: proxy/config: clean up after proxies list conversion
+    - MINOR: proxy: rename proxies list to all_proxies
+    - BUG/MEDIUM: ssl: Spell HAVE_VANILLA_OPENSSL correctly
+    - BUG/MEDIUM: ssl: Handle non-application data record while splicing
+    - MEDIUM: ssl: Add a way to rate-limit TLSv1.3 KeyUpdate
+    - DOC: ssl: Document tune.ssl.keyupdate-rate-limit
+    - BUG/MEDIUM: ssl: Put CO_ER_SSL_KEYUPDATE at the right place
+    - BUILD: ssl: Do not use SSL3_MT_KEY_UPDATE, hardcode 24 instead
+    - MINOR: server: rename global servers_list to all_servers
+    - MINOR: server: do not return next server on srv_drop()
+    - MINOR: proxy: define server list iteration functions
+    - MAJOR: proxy: convert server list to a doubly linked struct list
+    - OPTIM/MEDIUM: proxy/server: avoid server list reordering on startup
+    - OPTIM: tools: keep a cache of recent localtime() and gmtime()
+    - DEBUG: fd: catch access attempts to closed FDs
+    - MINOR: halog: Add reusable function to extract the value of header captures
+    - CLEANUP: halog: Clean up naming for variables related to `-hdr` processing
+    - MINOR: halog: Add support filtering on header capture values using -hdr-match
+    - REORG: h1-htx: Move h1 headers map in h1-htx
+    - BUG/MEDIUM: mux-h1: Always adjust case for all outgoing headers as expected
+    - MINOR: mux-h1: Lower the case for Sec-Websocket-* headers when manually added
+    - MINOR: mux-h1: Use htx version to send default low-level errors
+    - BUG/MINOR: haload: fix CPU topology detection by omitting forced "nbthread"
+    - CLEANUP: haload: use <arg_thrd> instead of <global.nbthread> where applicable
+    - BUG/MINOR: http-htx: fix the length moved when removing a header value
+    - BUG/MEDIUM: http-fetch: don't parse a non-HTTP check buffer as an HTX message
+    - BUG/MEDIUM: http-fetch: reject a negative capture id in capture.{req,res}.hdr
+    - BUG/MINOR: http-fetch: fix a NULL channel dereference in smp_fetch_body()
+    - BUG/MINOR: http: fix an out-of-bounds read in http_get_host_port() on empty host
+    - BUG/MINOR: http-htx: check the trash allocation in http_scheme_based_normalize()
+    - BUG/MINOR: h1: report the right error position on authority/host mismatch
+    - BUG/MINOR: h2: don't use a block pointer to roll back a partial HTX conversion
+    - BUG/MINOR: h3: don't use a block pointer to roll back a partial HTX conversion
+    - BUG/MINOR: http-ana: fix a one-byte over-read in the client-side cookie parser
+    - CLEANUP: htx: remove the unreachable "append_data" label in htx_reserve_max_data()
+    - CLEANUP: flt-comp: remove a no-op http_remove_header() call
+    - BUG/MINOR: http-act: fix a double free of the regex on a rule parsing error
+    - BUG/MINOR: http-act: fix a double free of the map reference on a parsing error
+    - BUG/MINOR: http-act: restore the response buffer state in the early-hint action
+    - BUG/MINOR: http-act: work on a copy of the sample in del-headers-bin
+    - BUG/MINOR: http-act: reject a negative capture id in the capture actions
+    - CLEANUP: http-conv: index the captures array with hdr->index in the converters
+    - BUG/MINOR: http-htx: check the strdup() of the "lf-string" http reply argument
+    - BUG/MEDIUM: tools: make string encoding possible to fail instead of truncating
+    - CLEANUP: http-conv: Remove useless enc_type init to ENC_QUERY
+    - CLEANUP: http-conf: rename local trash variable
+    - BUG/MINOR: htx: Perform raw copy for messages of same size in htx_copy_msg()
+    - BUG/MINOR: htx: Transfer HTX_FL_EOM flag on success in htx_append_msg()
+    - BUG/MINOR: http-rules: fix release of a failed "set-cookie-fmt" redirect rule
+    - BUG/MINOR: slz: do not read past the end of the input around the match loop
+    - CLEANUP: slz: fix the documented worst case size of flush() and finish()
+    - BUG/MINOR: slz: use the exact switch cost for the last literals of a block
+    - BUG/MEDIUM: slz: bound the bits wasted by the 9-bit literals
+    - BUG/MINOR: slz: do not append a block to an already finished stream
+    - BUG/MINOR: slz: fix the adler32 accumulators signedness on 32-bit
+    - BUG/MINOR: slz: avoid undefined shifts when building the word byte by byte
+    - CLEANUP: slz: clarify that the size promise applies to the stream, not to a call
+    - BUG/MEDIUM: peers: check the available room before encoding dict values
+    - BUG/MEDIUM: sample: reject the deprecated protobuf group wire types
+    - BUG/MAJOR: ssl/ocsp: lock the OCSP response around reads in the stapling callback
+    - MINOR: server: improve parsing error for server-template
+    - BUG/MINOR: server: fix QUIC on server-template
+    - BUG/MINOR: server: duplicate server alt_proto in srv_settings_cpy()
+    - MINOR: server: ensure check-reuse-pool is init in srv_settings_init()
+    - BUG/MINOR: server: fix check reuse-pool in srv_settings_cpy()
+    - IMPORT: cebtree: private: fix the duplicate detection in the lookup shortcut
+    - BUG/MINOR: cli: use the current argument to parse the FD spec in "show fd"
+    - BUG/MINOR: cli: do not reject the "/<fd>" form of "show fd"
+    - CLEANUP: haload: embed rate_task into hld_thr_info structure
+    - CLEANUP: haload: factor out user scheduling into hld_usr_schedule()
+    - BUG/MINOR: haload: fix rate limit bypass during stream errors
+    - MEDIUM: fd: Remove fdinfo
+    - MEDIUM: fd: Make it possible to have one fdtab per thread-group
+    - MEDIUM: pollers: Allow one polled_mask per thread group
+    - MEDIUM: pollers: Create the poller pipes before we create the thread
+    - MEDIUM: listeners: Don't always balance connections across thread groups
+    - MEDIUM: backend: Do not always allow takeover across thread groups
+    - MEDIUM: listener: Properly handle unshared fd tables between tgroups
+    - MEDIUM: cli: Transfer sockets with unshared file descriptor tables
+    - MEDIUM: pollers: Only allow epoll when each tgroup has its fd table
+    - MEDIUM: pipes: Have one pool of free pipes per thread group
+    - MINOR: cli: Make "show fd" aware of per-thread-group FD tables
+    - MINOR: debug: Report the current tgid in "debug dev fd"
+    - MINOR: cli: Report the tgid along the FD in "show sess"
+    - MEDIUM: dns: Stick the TCP nameserver tasks to the resolvers' thread
+    - MEDIUM: server: Do not close other thread groups' connections at deinit
+    - MEDIUM: resolvers: Do not close another thread group's socket at deinit
+    - MEDIUM: quic: Do not use another thread group's listener FD
+    - MINOR: connection: Do not retrieve src/dst on another thread group's FD
+    - MEDIUM: fd: Add the tune.fd.tables option
+    - BUILD: listener: Fix the build on platforms without MSG_CMSG_CLOEXEC
+    - DOC: config: Document the tune.fd.tables option
+    - BUG/MINOR: ech: propagate error from load_echkeys()
+    - BUG/MINOR: ech: reject an ECH store with no usable private key
+    - BUG/MEDIUM: counters: preserve shared.tg pointer on 'clear counters all'
+    - MINOR: counters: add max-only reset helpers and use them for clear counters
+    - MINOR: server: add 'clear counters server <backend>/<server>' CLI command
+    - REGTESTS: stats: add test for 'clear counters server'
+    - DOC: management: document 'clear counters server'
+    - BUG/MEDIUM: filter: Disable auto-close on channel during TCP payload filtering
+    - CLEANUP: haload: drop unused flags field from struct hld_url
+    - BUG/MINOR: haload: fix stale global variables affecting URL allocations
+    - MINOR: haload: support HTTP status code by version
+    - DEV: patchbot: add an "O" filter to hide original lines without new notes
+    - DEV: patchbot: retrieve the shared state on page load, with a timeout
+    - DEV: patchbot: support passing the page settings in the URL fragment
+    - OPTIM: pattern: try literal IPv6 parsing before DNS resolution in pat_parse_ip
+    - OPTIM: tools/str2net: only duplicate the string when a slash is present
+    - BUILD: tools: fix C23 incompatible strrchr usage
+    - CLEANUP: server: remove wrong comments about server-template ID
+    - MINOR: errors: further improve parsing error for server-template
+    - BUG/MINOR: server: check strdup return value on server ID
+    - MINOR: server: do not ignore errors during server-template init
+    - BUG/MINOR: server: check strdup return on server-template ID generation
+    - MINOR: server: detect name conflict earlier during parsing
+    - MINOR: server: treat proxy server tree as without duplicate
+    - BUG/MINOR: ech: fix label at end of compound statement
+    - MINOR: ech: introduce an ech_store type and helpers in load_echkeys()
+    - MEDIUM: ech: implement a lighter ECH feature for AWS-LC
+    - CI: github: add USE_ECH=1 in OpenSSL and AWS-LC jobs
+    - DOC: stop supporting OpenSSL version < 1.1.1
+    - CI: github: remove OpenSSL 1.0.2 job
+    - BUG/MINOR: proxy: fix default-server leak on post-parsing cleanup
+    - MINOR: proxy: implement unpublished backend keyword
+    - MINOR: server: define _srv_parse_from() for server "from" keyword
+    - MINOR: server: implement "from none"
+    - MINOR: proxy: keep default-server unless empty setting
+    - MINOR: proxy: extend global tune.defaults.purge for default-server
+    - MEDIUM: server: implement from be:
+    - MINOR: server: set default-server id to NULL
+    - MEDIUM: proxy: implement named default-server
+    - MINOR: server: prevent name collision with a default-server
+    - MEDIUM: server: implement "from srv:"
+    - CLEANUP: xprt_quic: remove dead callbacks prepare_srv/destroy_srv
+    - MINOR: sample: make the param converter support control characters
+    - DOC: explain better that named defaults are preserved
+    - DOC: better explain that default-server are now preserved
+    - BUG/MINOR: proxy: fix "show backend"
+    - MINOR: list: define watcher_is_attached()
+    - MINOR: proxy: implement "show default-server"
+    - MINOR: proxy: complete "add backend" reg-test
+    - MINOR: proxy: implement "show defaults"
+
+2026/07/22 : 3.5-dev3
+    - BUILD: haload: Increase a buffer size so that gcc will stop complaining
+    - BUILD: task: Fix build when no 8B CAS is available at all
+    - BUG/MINOR: hlua: Apply socket timeout on server side only
+    - BUG/MEDIUM: applet: Reenable reads in applet context if requesting a connection
+    - MINOR: stats: factor the proxy vs scope check into its own function
+    - BUG/MEDIUM: stats: subject "stats admin" accesses to "stats scope" filtering
+    - BUG/MINOR: shctx: fix shctx_row_data_get() when offset exceeds a block
+    - MINOR: shctx: clamp shctx_row_data_get() reads against the offset
+    - DOC: stats: document the per-proxy byte count fields in the CSV list
+    - BUG/MEDIUM: cache: reattach the row when a secondary entry is incomplete
+    - MINOR: http: add two header parsing functions
+    - MINOR: cache: minor changes ahead of support for sending early hints
+    - MINOR: cache: add config options for early hints support
+    - MINOR: cache: add helper functions for early hints support
+    - MINOR: shctx: allow consumers to customize eviction strategy
+    - MINOR: cache: track full and hints entries in per-pool LRU lists
+    - MEDIUM: cache: early hints-aware eviction code
+    - MINOR: cache: indicate whether entries are stripped or not
+    - MINOR: http: factor 103 emission into start/end helpers
+    - MEDIUM: cache: emit early hints if configured to do so
+    - MINOR: cache: add a counter for cache hits serving early hints
+    - MINOR: cache: allow opting out of early hints at the rule level
+    - MINOR: cache: allow customizing ratio for early hints
+    - REGTESTS: cache: validate the emission of 103s
+    - MINOR: cache: factor cache_extract_link_hints out of cache_extract_hints
+    - MEDIUM: cache: add support for hints-only HTTP caches
+    - MEDIUM: ssl: introduce src/fips.c with TLS version check
+    - MEDIUM: ssl: add FIPS TLS 1.2 cipher check for AWS-LC
+    - MEDIUM: ssl: set FIPS-approved cipher defaults for AWS-LC FIPS builds
+    - MEDIUM: ssl: add FIPS TLS 1.3 ciphersuite check for AWS-LC
+    - MEDIUM: ssl: set FIPS-approved curve defaults for AWS-LC FIPS builds
+    - MEDIUM: ssl: add FIPS elliptic curve check for AWS-LC
+    - MEDIUM: ssl: set FIPS-approved sigalgs defaults for AWS-LC FIPS builds
+    - MEDIUM: ssl: add FIPS signature algorithm check for AWS-LC
+    - CLEANUP: cache: align the cache_hint_hits increment with its siblings
+    - BUG/MEDIUM: stats: Ensure that Origin is valid on POSTs
+    - DOC: stats: Document that stats admin is vulnerable to a CSRF attack
+    - BUG/MEDIUM: ssl-gencert: Don't forget to free memory when done
+    - BUG/MEDIUM: protobuf: adjust sample size capacity after pointer shift
+    - BUG/MEDIUM: protobuf: fix nested path bypass in field lookup
+    - BUG/MINOR: ssl: fix proxy lookup for show ssl sni
+    - REGTESTS: protobuf: add regression test for nested vs flat paths
+    - DEBUG: add BUG_ON_STATIC(): a compile-time BUG_ON()
+    - CLEANUP: event_hdl: Use BUG_ON_STATIC()
+    - DOC: internals: update core-principles with initializations
+    - BUG/MINOR: mux-h1: Don't delay send if message with c-l was fully sent
+    - BUG/MEDIUM: net-helper: Adjust sample size capacity after pointer shift
+    - BUG/MEDIUM: sample: Adjust sample size capacity after pointer shift for bytes()
+    - BUG/MEDIUM: sample: Adjust sample size capacity after pointer shift for ltrim()
+    - BUG/MINOR: sample: Fix bytes() when length it greater than remaining data
+    - BUILD: Makefile: error when trying to build with aws-lc with the wrong flags
+    - DOC: fix typo in "del ssl ech" command
+    - DOC: remove outdated experimental mention on dynamic backends
+    - BUG/MEDIUM: proxy: protect "show servers ..." against server deletion
+    - BUG/MEDIUM: proxy: protect "show servers ..." against backend deletion
+    - BUG/MEDIUM: proxy: protect show backend against be deletion
+    - MINOR: proxy: stress CLI commands with backends/servers loop
+    - BUG/MEDIUM: server: Properly check for streams before deletion
+    - BUG/MINOR: resolvers: do not index resolvers names in the proxies
+
+2026/07/08 : 3.5-dev2
+    - MINOR: proxy: permit to report version info for option deprecation
+    - MAJOR: proxy: remove support for "dispatch" and "transparent" proxy keywords
+    - MEDIUM: cli/show-fd: no longer accept filtering for dispatch mode
+    - CLEANUP: connection: remove some checks for objt_proxy(conn->target)
+    - CLEANUP: backend: drop checks for OBJ_TYPE_PROXY in connect() code
+    - CLEANUP: trace: remove backend retrieval attempt from conn->target
+    - MAJOR: ot: remove deprecated OpenTracing support
+    - BUG/MEDIUM: h3: fix trace crash on frontend response headers
+    - CI: github: remove OpenTracing leftovers
+    - BUG/MEDIUM: mux_quic: fix memory leak of rx app_buf on stream free
+    - MINOR: ssl: export ssl_sock_init_srv()
+    - MEDIUM: httpclient: initialize the httpclient with default SSL values
+    - BUG/MINOR: hq-interop: fix transcoding of wrapping response buffer
+    - BUG/MINOR: hq-interop: support transcoding of absolute URI
+    - BUG/MINOR: h3: adjust HTTP headers traces
+    - MINOR: mux_quic: add minimal traces for QUIC MUX init/release
+    - MINOR: hq-interop: add request start-line traces
+    - MINOR: hq-interop: trace transcoding of response status line
+    - MINOR: hq-interop: trace HTX headers
+    - BUG/MEDIUM: server: initialise agent.health in srv_settings_init()
+    - BUG/MINOR: sample: set SMP_F_CONST on srv_name fetch
+    - MINOR: server: distinguish name references with new SRV_F_NAME_REFD flag
+    - MEDIUM: server: add 'set server name' CLI command for runtime server renaming
+    - REGTESTS: server: add test for 'set server name' CLI command
+    - DOC: server: document 'set server name' CLI command
+    - BUG/MEDIUM: servers: Use a refcount for port_range and free it properly
+    - MINOR: hbuf: new lightweight hbuf API
+    - MINOR: init: add no listener mode
+    - MINOR: trace: add definitions for haload streams
+    - MINOR: hldstream: add definition of hldstream struct objects
+    - MINOR: obj_type: add OBJ_TYPE_HALOAD for haload stream objects
+    - MINOR: stconn: add sc_hastream() and __sc_hastream() helpers
+    - MINOR: stconn: export sc_new()
+    - MINOR: server: export functions used during server initialization
+    - MINOR: haload: import source code and documentation
+    - MINOR: log: add app_log_raw() and send_log_raw() for binary-safe logging
+    - BUG/MINOR: init: fix default global settings being overwritten by -G
+    - BUG/MINOR: tools: fix invalid character detection in strl2ic()
+    - BUG/MAJOR: htx: Don't swap buffers for empty HTX message with an error
+    - CLEANUP: applet/http-client: Don't needlessly copy HTX flags after htx_xfer()
+    - BUG/MINOR: mux-quic: Fix handling EOM after in qcs_http_rcv_buf()
+    - BUG/MINOR: http-htx: Don't by-pass HTX API when merging cookie values
+    - BUG/MEDIUM: h3: fix parser desync on error with multiple frames
+    - BUG/MINOR: mux_quic: prevent multiple STOP_SENDING emission per stream
+    - BUILD: quic: workaround a gcc bug saying "maybe used uninitialized" when USE_TRACE=0
+    - CLEANUP: traces: get rid of a few rare empty args in TRACE calls
+    - MINOR: compiler: add a macro to ignore all arguments
+    - MINOR: trace: always pretend to use args when disabled
+    - BUILD: ssl: avoid a wrong null deref warning in ssl_sock_handshake
+    - CLEANUP: haproxy: remove -dt parsing and help when !USE_TRACE
+    - CLEANUP: mux-h2/traces: remove unused trace code when building without USE_TRACE
+    - CLEANUP: debug/trace: remote "debug dev trace" when USE_TRACE is not set
+    - BUG/MINOR: trace/quic_frame: use buf, not trace_buf in chunk_frm_appendf()
+    - CLEANUP: trace/h3: allow to disable traces in H3
+    - CLEANUP: trace/config: do not register section "traces" with USE_TRACE=0
+    - CLEANUP: trace/tree-wide: drop trace decoding/definition when USE_TRACE=0
+    - BUILD: makefile: only build trace.c and ssl_trace.c when USE_TRACE is set
+    - BUILD: makefile: add macros enable_opts and disable_opts
+    - BUILD: makefile: add an option to enable or disable HTTP/2 (USE_H2)
+    - BUILD: makefile: add an option to enable or disable FCGI (USE_FCGI)
+    - BUILD: makefile: add an option to enable or disable SPOE (USE_SPOE)
+    - BUILD: makefile: add a new generic target "tiny"
+    - BUG/MEDIUM: mux_quic: do not free QCS if STOP_SENDING to sent
+    - MINOR: mux_quic: use separate error code for STOP_SENDING
+    - MINOR: mux_quic: adjust shut stream callback
+    - BUG/MEDIUM: mux_quic: complete stream shutdown for read channel
+    - BUG/MINOR: quic: ignore STREAM after MUX closure on BE side
+    - BUG/MEDIUM: fd: Fix a deadlock when closing other tgroups fds
+    - MEDIUM: quic: remove deprecated keywords
+    - DEV: patchbot: keep the review start in sync with the radios on reload
+    - DEV: patchbot: only display the first 8 chars of the commit id
+    - DEV: patchbot: pass the branch version to the generated page
+    - DEV: patchbot: let the page fetch the shared review state
+    - DEV: patchbot: let the page save the review edits to the server
+    - DEV: patchbot: let the page edit and delete whole notes
+    - DEV: patchbot: gray the save button when there is nothing to save
+    - DEV: patchbot: don't pretend a save succeeded when the server ignored it
+    - DEV: patchbot: tolerate polluted save responses and show server warnings
+    - DEV: patchbot: repeat the syncing buttons at the bottom of the page
+    - DEV: patchbot: update: add an awk backend to persist review edits
+    - DEV: patchbot: update: return the stored overlay as JSON on GET
+    - DEV: patchbot: update: support replacing a whole note blob (setnotes)
+    - DEV: patchbot: update: report git commit failures in the save response
+    - DEV: patchbot: update: report the exact git error to the user
+    - DEV: patchbot: update: never write to stderr, thttpd sends it first
+    - DEV: patchbot: update: name the touched commits in the storage messages
+    - DEV: patchbot: document the shared review persistence
+    - BUG/MINOR: haload: fix spurious task wakeup in hld_strm_task()
+    - BUG/MINOR: hbuf: treat unexpected escape sequences as literals
+    - BUG/MEDIUM: tcpcheck: Add proxy used for healthcheck sections in proxies list
+    - BUG/MINOR: sample: Fix a possible underflow on be2hex for large chunk size
+    - MINOR: chunks: Add function to get a large/regular chunk depending on a buffer
+    - BUG/MEDIUM: chunk: Review chunks usage to not retrieve a large buffer by error
+    - MINOR: htx: Add a field to save the headers data size
+    - MEDIUM: htx: Be sure size of headers never exceed regular buffer on update
+    - BUG/MINOR: stream: Fix custom timeouts initialization when setting backend
+    - REGTESTS: Improve script testing the set-timeout action
+    - BUG/MINOR: stream: Fix custom max-retries initialization when setting backend
+    - MINOR: stream: Add be_max_retries/cur_max_retries sample fetch functions
+    - BUG/MINOR: http-conv: Make url-dec failed if no space for trailing null byte
+    - MAJOR: mworker: remove deprecated "master-worker" global keyword
+    - DOC: haterm: add a missing 'haterm' build target on an example
+    - DOC: readme: add a pointer to haterm/haload docs
+    - MINOR: ocsp: Do not see ocsp loading failures as fatal anymore
+    - REGTESTS: Remove unused `add_range_to_test_list` function from `scripts/run-regtests.sh`
+    - REGTESTS: Remove unused `_version` function from `scripts/run-regtests.sh`
+    - REGTESTS: Migrate REQUIRE_OPTION to `haproxy -cc`
+    - REGTESTS: Remove support for `REQUIRE_OPTION` from scripts/run-regtests.sh
+    - REGTESTS: Migrate `REQUIRE_SERVICE=prometheus-exporter` to a `feature(PROMEX)` check
+    - REGTESTS: Remove support for `REQUIRE_SERVICE` from scripts/run-regtests.sh
+    - CI: github: update vmactions/freebsd-vm to 14.4
+    - MINOR: haload: move statistics header printing to mtask_cb
+    - MINOR: haterm: add note about QUIC usage on SSL port
+    - MINOR: haload: allow "0" shortcut for IPv4 bind address
+
+2026/06/25 : 3.5-dev1
+    - BUG/MEDIUM: check: Skip tcpcheck post-config for external checks
+    - BUG/MEDIUM: check: Ignore small-buffer option when starting an external check
+    - MINOR: check: Don't dump buffers state in check traces for external checks
+    - BUG/MEDIUM: server/checks: Support healtcheck keyword on default-server lines
+    - BUG/MEDIUM: mux_quic: prevent risk of infinite loop on recv
+    - OPTIM: mux_quic: remove QCS from recv_list on reset
+    - BUG/MINOR: mux_quic: do not interrupt recv on error/incomplete data
+    - BUG/MINOR: tcpcheck: Override external check if healthcheck section is set
+    - REGTESTS: checks: Add script for external healthchecks
+    - BUG/MEDIUM: regex: initialize the match array earlier during boot
+    - BUG/MEDIUM: threads: Fiw build when using no thread
+    - BUG/MEDIUM: xprt_qmux: implement ->get_ssl_sock_ctx() to get the SSL laye
+    - CLEANUP: sessions: simplify the sess_priv_conns pool name
+    - MINOR: pools: reject creation of pools containing invalid chars in their name
+    - BUG/MINOR: acl: report "ACL" not "map" in ACL ID lookup failures
+    - MINOR: memprof: make in_memprof a bitfield instead of a counter
+    - MINOR: memprof: be careful to account allocations only once
+    - BUG/MEDIUM: checks: Dequeue checks on purge
+    - MINOR: servers: Add a back-pointer to the server in srv_per_thread
+    - MEDIUM: servers: Move to a per-thread idle connection cleanup task
+    - REGTESTS: Fix log matching in healthcheck-section.vtc
+    - BUG/MINOR: quic: fix Initial length value in sent packets
+    - BUILD: servers: Fix build with -std=gnu89
+    - BUG/MEDIUM: acme: stuck ACME task when authz is already "valid"
+    - MINOR: acme: introduce acme_challenge_ready() for reuse outside the CLI
+    - MINOR: h3: extend trace verbosity
+    - MINOR: h3: trace HTTP headers on FE side
+    - MINOR: h3: trace HTTP headers on BE side
+    - BUILD: h3: fix compilation with USE_TRACE=0
+    - MINOR: lua: add REGISTER_HLUA_STATE_INIT() to register state init callbacks
+    - MEDIUM: lua: move longjmp annotation macros to hlua.h
+    - MINOR: acme/lua: implement ACME.challenge_ready() Lua function
+    - BUG/MEDIUM: ktls: defer enabling TLS ULP on a socket until connected
+    - MINOR: errors: add ha_diag_notice() to report diag-level notifications
+    - BUG/MINOR: cpu-topo: use ha_diag_notice() to report thread creations
+    - MINOR: acme: publish ACME_NEWCERT event via event_hdl
+    - MINOR: acme: publish ACME_DEPLOY event via event_hdl
+    - EXAMPLES: lua/acme: add a dns-01 handler for Gandi LiveDNS API
+    - DOC: acme: add mentions of lua features
+    - MINOR: tasks: Introduce __task_set_state_and_tid
+    - MINOR: tasks: Add __task_get_new_tid_field()
+    - MINOR: tasks: Introduce __task_get_current_owner
+    - MINOR: tasks: Use __task_get_current_owner() in task_kill.
+    - MINOR: tasks: Start using __task_set_state_and_tid()
+    - MEDIUM: tasks: Remove the per-thread group wait queue
+    - MINOR: tasks: Use __task_set_state_and_tid() in task_instant_wakeup()
+    - MINOR: tasks: Remove wq_lock and the per-thread group wait queues
+    - MEDIUM: tasks: Redispatch shared tasks when the thread is loaded
+    - BUG/MEDIUM: h3: Properly handle PUSH_PROMISE on backend connections
+    - BUG/MINOR: server: fix add server with consistent hash balancing
+    - MINOR: lua: export hlua_pusherror() and check_args()
+    - REORG: httpclient/lua: move the lua httpclient code to http_client.c
+    - MEDIUM: httpclient/lua: allow multiple requests from a single core.httpclient() instance
+    - MEDIUM: httpclient: set res.status to 0 upon SF_ERR_MASK
+    - DOC: httpclient: document status 0 on internal error
+    - DEBUG: stconn: Add a BUG_ON on shut flags when the endpoint is shut
+    - BUG/MINOR: http-ana: Remove a debugging memset on redirect
+    - BUG/MEDIUM: http-ana: Don't ignore L7 retry errors
+    - BUG/MINOR: mux-h1: Properly resolve file path for 'h1-case-adjust-file'
+    - BUG/MINOR: quic: fix rxbuf settings on backend side
+    - EXAMPLES: lua/acme: fix acme-gandi-livedns.lua configuration example
+    - BUG/MEDIUM: ssl: Don't free the early data buffer too early
+    - BUG/MINOR: hpack-tbl: add missing NULL check after hpack_dht_defrag()
+    - BUG/MEDIUM: mux_quic: fix freeze transfer after QCS rxbuf realign
+    - BUG/MEDIUM: http-act: Make a copy of the sample expr in (set/add)-headers-bin
+    - BUG/MEDIUM: mux-fcgi: fix uint16_t overflow in drl += drp
+    - OPTIM: mux-fcgi: Reorganise fcgi_conn structure to fill some holes
+    - BUG/MINOR: hq-interop: reject too big content
+    - MINOR: hq_interop: do not rely on stream layer for HTX stline encoding
+    - BUG/MINOR: hq-interop: prevent reset if missing content-length
+    - BUG/MEDIUM: hlua: Properly report EOS when http applet exits
+    - BUG/MINOR: hq-interop: support full demux buf on large response
+    - BUG/MINOR: hq-interop: support response buffer wrapping
+    - DOC: sched: Document the wait queue modifications
+    - DOC: lua: remove incorrect init tags
+    - BUG/MEDIUM: h3: increment unknown request payload length
+    - REGTESTS: quic: test H3 request without content-length
+    - DEBUG: cli: relax tid check in "debug dev task" for recent sched changes
+    - MINOR: debug: add "print" to "debug dev sched"
+    - BUG/MINOR: poller: fix wait time calculation that is always 1 extra ms
+    - BUILD: quic_pacing: add missing includes for api and activity in the file
+    - MINOR: task: move the profiling checks to the called functions not callers
+    - MINOR: task: add a new explicitly local tasklet wakeup function
+    - MINOR: task: make tasklet_wakeup() explicitly call _tasklet_wakeup_here()
+    - MINOR: task: make task_instant_wakeup() explicitly call _tasklet_wakeup_here()
+    - MEDIUM: task: make __tasklet_wakeup_on() only accept non-local threads
+    - MEDIUM: task: add a new flag TASK_RT to permit a task to skip the priority queue
+    - MINOR: debug: add "rt=1" to "debug dev task" to tune the RT flag
+    - BUG/MEDIUM: mux-fcgi: Truly drain outgoing HTX data when the stream is closed
+    - BUG/MEDIUM: mux-h2: Truly drain outgoing HTX data when the stream is closed
+    - BUG/MEDIUM: mux-spop: Truly drain outgoing data when the stream is closed
+    - BUG/MEDIUM: mux-quic: Drain the given amount of data in qcs_http_reset_buf()
+    - CLEANUP: task: remove duplicated code in __tasklet_wakeup_after()
+    - BUILD: task: silence a build warning with threads disabled
+    - MINOR: task: do not try to redistribute the WQ when single-threaded
+    - MEDIUM: task: add a new tasklet class for real-time: TL_RT
+
+2026/06/03 : 3.5-dev0
+    - MINOR: version: mention that it's development again
+
 2026/06/03 : 3.4.0
     - BUG/MINOR: tcpcheck: Check LDAP response to not read more data than available
     - BUG/MINOR: ssl-gencert: validate SNI characters to prevent SAN certificate injection

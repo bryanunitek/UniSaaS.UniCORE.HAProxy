@@ -80,16 +80,21 @@
 #define GTUNE_DISABLE_ACTIVE_CLOSE (1<<22)
 #define GTUNE_QUICK_EXIT         (1<<23)
 #define GTUNE_COLLECT_LIBS       (1<<24)
-/* (1<<25) unused */
+#define GTUNE_PURGE_DEF_SRV      (1<<25)
 #define GTUNE_USE_FAST_FWD       (1<<26)
 #define GTUNE_LISTENER_MQ_FAIR   (1<<27)
 #define GTUNE_LISTENER_MQ_OPT    (1<<28)
 #define GTUNE_LISTENER_MQ_ANY    (GTUNE_LISTENER_MQ_FAIR | GTUNE_LISTENER_MQ_OPT)
 #define GTUNE_NO_KTLS            (1<<29)
 #define GTUNE_NO_MAX_COUNTER     (1<<30)
+#define GTUNE_NO_TG_FD_SHARING   (1U<<31)
+
+/* Global tuning options for tune.options2, since tune.options is full */
+#define GTUNE2_DISABLE_H2_FE     (1U<<0)
 
 /* subsystem-specific debugging options for tune.debug */
 #define GDBG_CPU_AFFINITY           (1U<< 0)
+#define GDBG_NO_ELF_SYMS            (1U<< 1)
 
 #define NO_ZERO_COPY_FWD             0x0001 /* Globally disable zero-copy FF */
 #define NO_ZERO_COPY_FWD_PT          0x0002 /* disable zero-copy FF for PT (recv & send are disabled automatically) */
@@ -157,9 +162,13 @@ struct global {
 	int spread_checks;
 	int max_spread_checks;
 	int max_syslog_len;
+	uint acc_hreq_vio;
+	uint acc_hres_vio;
 	char *chroot;
 	char *pidfile;
 	char *node, *desc;		/* node name & description */
+	char *master_id;		/* master process' unique ID, preserved upon reload */
+	char *worker_id;		/* worker process' unique ID, renewed upon reload */
 	int localpeer_cmdline;		/* whether or not the commandline "-L" was set */
 	int fd_hard_limit;		/* hard limit on ulimit-n : 0=unset */
 	struct buffer log_tag;           /* name for syslog */
@@ -175,8 +184,10 @@ struct global {
 		int max_rules_at_once; /* max number of rules executed in a single evaluation loop */
 		int maxaccept;     /* max number of consecutive accept() */
 		int options;       /* various tuning options */
+		uint options2;     /* more tuning options (GTUNE2_*) */
 		uint debug;        /* various debugging options (GDBG_*) */
 		int runqueue_depth;/* max number of tasks to run at once */
+		uint twork_budget; /* max number of cross-thread work items to run at once */
 		uint recv_enough;  /* how many input bytes at once are "enough" */
 		uint bufsize;      /* buffer size in bytes, defaults to BUFSIZE */
 		uint bufsize_small;/* small buffer size in bytes */

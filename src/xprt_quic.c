@@ -165,8 +165,9 @@ static int qc_conn_init(struct connection *conn, void **xprt_ctx)
 			goto out;
 		}
 
-		qc = qc_new_conn(srv, NULL, NULL, conn, conn_id, NULL, &srv->addr);
+		qc = qc_new_conn(&srv->obj_type, NULL, NULL, conn, conn_id, NULL, &srv->addr);
 		if (!qc) {
+			quic_cid_delete(conn_id);
 			pool_free(pool_head_quic_connection_id, conn_id);
 			goto out;
 		}
@@ -175,6 +176,7 @@ static int qc_conn_init(struct connection *conn, void **xprt_ctx)
 
 		conn->flags |= CO_FL_SSL_WAIT_HS | CO_FL_WAIT_L6_CONN | CO_FL_FDLESS;
 		conn->handle.qc = qc;
+		qc->conn = conn;
 	}
 
 	ret = 0;
@@ -265,8 +267,11 @@ static struct xprt_ops ssl_quic = {
 	.start    = qc_xprt_start,
 	.prepare_bind_conf = ssl_sock_prepare_bind_conf,
 	.destroy_bind_conf = ssl_sock_destroy_bind_conf,
-	.prepare_srv = ssl_sock_prepare_srv_ctx,
-	.destroy_srv = ssl_sock_free_srv_ctx,
+
+	/* These callbacks are only called through XPRT_SSL even for QUIC servers. */
+	.prepare_srv = NULL,
+	.destroy_srv = NULL,
+
 	.get_alpn = qc_get_alpn,
 	.get_ssl_sock_ctx = qc_get_ssl_sock_ctx,
 	.dump_info = qc_xprt_dump_info,

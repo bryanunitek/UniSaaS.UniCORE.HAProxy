@@ -26,8 +26,9 @@
 
 /* Flags set on a filter config */
 #define FLT_CFG_FL_HTX    0x00000001  /* The filter can filter HTX streams */
+#define FLT_CFG_FL_EXPLICIT 0x00000002 /* Explicitly declared with the legacy "filter" directive */
 
-/* Flags set on a filter instance */
+/* Flags set on a stream filter instance */
 #define FLT_FL_IS_BACKEND_FILTER  0x0001 /* The filter is a backend filter */
 #define FLT_FL_IS_REQ_DATA_FILTER 0x0002 /* The filter will parse data on the request channel */
 #define FLT_FL_IS_RSP_DATA_FILTER 0x0004 /* The filter will parse data on the response channel */
@@ -43,6 +44,8 @@ struct stream;
 struct channel;
 struct flt_conf;
 struct filter;
+struct filter_class_ref;
+struct filter_instance;
 
 /* Descriptor for a "filter" keyword. The ->parse() function returns 0 in case
  * of success, or a combination of ERR_* flags if an error is encountered. The
@@ -82,7 +85,7 @@ struct flt_kw_list {
  *                          done.
  *
  *
- *  - attach              : Called after a filter instance creation, when it is
+ *  - attach              : Called after a stream filter instance creation, when it is
  *                          attached to a stream. This happens when the stream
  *                          is started for filters defined on the stream's
  *                          frontend and when the backend is set for filters
@@ -103,7 +106,7 @@ struct flt_kw_list {
  *  - stream_stop         : Called when a stream is stopped. This callback will
  *                          only be called for filters defined on the stream's
  *                          frontend.
- *  - detach              : Called when a filter instance is detached from a
+ *  - detach              : Called when a stream filter instance is detached from a
  *                          stream, before its destruction. This happens when
  *                          the stream is stopped for filters defined on the
  *                          stream's frontend and when the analyze ends for
@@ -207,22 +210,18 @@ struct flt_ops {
  * accessible from a filter when instantiated in a stream
  */
 struct flt_conf {
-	const char     *name; /* The filter name (same name used to select the filter from config) */
-	const char     *id;   /* The filter id */
-	struct flt_ops *ops;  /* The filter callbacks */
-	void           *conf; /* The filter configuration */
-	struct list     list; /* Next filter for the same proxy */
-	unsigned int    flags; /* FLT_CFG_FL_* */
-};
-
-struct filter_sequence_elt {
-	char *flt_name; /* filter name (set during parsing) */
-	struct flt_conf *flt_conf; /* associated filter conf (set after parsing) */
-	struct list list; /* list element */
+	const char     *name;   /* The filter name (same name used to select the filter from config) */
+	const char     *id;     /* The filter id */
+	struct flt_ops *ops;    /* The filter callbacks */
+	void           *conf;   /* The filter configuration */
+	unsigned int    flags;  /* FLT_CFG_FL_* */
+	struct list     list;   /* Next filter for the same proxy */
+	struct list     by_req; /* Link in the list of filter to eval on the requet path */
+	struct list     by_res; /* Link in the list of filter to eval on the response path */
 };
 
 /*
- * Structure reprensenting a filter instance attached to a stream
+ * Structure representing a stream filter instance attached to a stream
  *
  * 2D-Array fields are used to store info per channel. The first index stands
  * for the request channel, and the second one for the response channel.
@@ -240,7 +239,7 @@ struct filter {
 	unsigned int    pre_analyzers;     /* bit field indicating analyzers to pre-process */
 	unsigned int    post_analyzers;    /* bit field indicating analyzers to post-process */
 	struct list     list;              /* Filter list for the stream */
-	/* req_list and res_list are exactly equivalent, except the order may differ */
+	/* Independent channel links; either may be unused for a instance. */
 	struct list     req_list;          /* Filter list for request channel */
 	struct list     res_list;          /* Filter list for response channel */
 };
@@ -261,6 +260,111 @@ struct chn_flt {
 	struct filter *current;               /* From which filter resume processing, for a specific channel. */
 	unsigned char nb_data_filters;        /* Number of data filters registered on channel */
 	unsigned long long offset;
+};
+
+/**************************************************************/
+
+#define FLT_SIDE_REQ     0x01
+#define FLT_SIDE_RES     0x02
+#define FLT_SIDE_GLOBAL  0x04  /* Common order when no request/response side is selected */
+
+enum flt_pos {
+	FLT_POS_BEFORE,
+	FLT_POS_AFTER,
+};
+
+/* filter class flags */
+#define FLT_CLS_FL_MULTI  0x01   /* Set if several class instances are allowed per proxy */
+
+/* Anchor of a filter class in one of the three class orders. The classes moved
+ * before or after all the instances of this class are linked in the 'before'
+ * and 'after' constraint lists, while the class itself is linked in the order
+ * list once it was placed.
+ */
+struct filter_class_side {
+	struct list before;  /* classes moved before all instances of this class */
+	struct list after;   /* classes moved after all instances of this class */
+	struct list list;    /* link in the order list, once the class is placed */
+	unsigned int placed; /* != 0 once the class was explicitly placed */
+};
+
+struct filter_class {
+	const char *name;           /* The filter class name, must be unique */
+	unsigned int flags;         /* FLT_CLS_FL_* */
+
+	/* Callback to parse the arguments of a filter instance and produce
+	 * the filter configuration (inst->fconf).
+	 */
+	int (*parse)(char **args, struct proxy *px, struct filter_instance *inst, char **err);
+	struct filter_class_side global; /* placement in the global order */
+	struct filter_class_side req;    /* placement in the request order */
+	struct filter_class_side res;    /* placement in the response order */
+
+	struct list list; /* Link in the global registry of filter classes */
+};
+
+/* Per-proxy reference to a filter class, in the global, request or response
+ * order. It anchors the instances of this class in that order. References
+ * follow the corresponding class order, while instances of the same class
+ * keep their parsing order until filter-sequence directives are applied.
+ */
+struct filter_class_ref {
+	struct filter_class *class;   /* The referenced filter class */
+	struct list reordered_before; /* instances moved before all instances of this class, on this side */
+	struct list reordered_after;  /* instances moved after all instances of this class, on this side */
+	struct list instances;        /* instances of this class evaluated on this side (parsing order) */
+	struct list list;             /* Link in one of the proxy's class refs list */
+};
+
+/* filter instance flags */
+#define FLT_INST_F_IMPLICIT  0x01   /* The instance comes from an implicit declaration (e.g. use-fcgi-app) */
+#define FLT_INST_F_INHERITED 0x02   /* The instance was inherited from a defaults section */
+#define FLT_INST_F_SEXPLORE  0x04   /* The instance is on the current path of the sequence loop detection */
+
+/* Independent ordering links for one instance in one of the three orders. */
+struct filter_inst_side {
+	struct list reordered_before; /* instances moved before this instance */
+	struct list reordered_after;  /* instances moved after this instance */
+	struct list list;             /* link in the list holding this instance */
+};
+
+struct filter_instance {
+	const char *id;               /* The filter instance id, uniq for a class and a proxy */
+	unsigned int enabled;         /* != 0 if enabled */
+	unsigned int flags;           /* FLT_INST_F_* */
+	struct filter_class *class;   /* filter class for this instance */
+	struct proxy *px;             /* proxy owning this instance */
+	struct flt_conf *fconf;       /* filter configuration */
+	struct {
+		char *file;
+		int line;
+		int argc;
+		char **argv;
+	} conf;                       /* The raw configuration used during parsing */
+	struct filter_inst_side global; /* all instances, in global order */
+	struct filter_inst_side req;    /* instances on the request side */
+	struct filter_inst_side res;    /* instances on the response side */
+};
+
+struct filter_sequence {
+	const char *cls_name;     /* The class of the instance to move */
+	const char *id;           /* The id of the instance to move, NULL for the single instance of the class */
+	const char *cls_ref_name; /* The class of the reference entity (a class or a instance) */
+	const char *ref_id;       /* The id of the reference instance, NULL for the whole class */
+	unsigned int side;        /* FLT_SIDE_GLOBAL, FLT_SIDE_REQ or FLT_SIDE_RES */
+	enum flt_pos pos;         /* FLT_POS_BEFORE or FLT_POS_AFTER */
+	char *file;               /* The configuration file where the directive was found */
+	int line;                 /* The line in the configuration file */
+	struct list list;         /* Link in the list of filter sequences of a proxy, in configuration order */
+};
+
+struct filter_enabled {
+	const char *cls_name;   /* The class of the instances to enable/disable */
+	const char *id;         /* The id of the instance to enable/disable, NULL for all instances of the class */
+	unsigned int enable;    /* != 0 to enable the instances (filter-enable), 0 to disable them (filter-disable) */
+	char *file;             /* The configuration file where the directive was found */
+	int line;               /* The line in the configuration file */
+	struct list list;       /* Link in the list of filters to enable/disable for a proxy */
 };
 
 #endif /* _HAPROXY_FILTERS_T_H */

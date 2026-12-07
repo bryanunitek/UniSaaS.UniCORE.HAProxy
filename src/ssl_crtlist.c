@@ -30,7 +30,6 @@
 #include <haproxy/ssl_ocsp.h>
 #include <haproxy/ssl_sock.h>
 #include <haproxy/stconn.h>
-#include <haproxy/tools.h>
 
 /* CLI context for "show ssl crt-list" or "dump ssl crt-list" */
 struct show_crtlist_ctx {
@@ -80,6 +79,9 @@ void ssl_sock_free_ssl_conf(struct ssl_bind_conf *conf)
 #if defined(SSL_CTX_set1_client_sigalgs_list)
 		ha_free(&conf->client_sigalgs);
 #endif
+#ifdef USE_ECH
+	ha_free(&conf->ech_filedir);
+#endif
 	}
 }
 
@@ -99,18 +101,28 @@ struct ssl_bind_conf *crtlist_dup_ssl_conf(struct ssl_bind_conf *src)
 
 #if defined(OPENSSL_NPN_NEGOTIATED) && !defined(OPENSSL_NO_NEXTPROTONEG)
 	if (src->npn_str) {
-		dst->npn_str = strdup(src->npn_str);
+		dst->npn_str = calloc(1, src->npn_len + 1);
 		if (!dst->npn_str)
 			goto error;
+		memcpy(dst->npn_str, src->npn_str, src->npn_len);
+		dst->npn_len = src->npn_len;
 	}
 #endif
 #ifdef TLSEXT_TYPE_application_layer_protocol_negotiation
 	if (src->alpn_str) {
-		dst->alpn_str = strdup(src->alpn_str);
+		dst->alpn_str = calloc(1, src->alpn_len + 1);
 		if (!dst->alpn_str)
 			goto error;
+		memcpy(dst->alpn_str, src->alpn_str, src->alpn_len);
+		dst->alpn_len = src->alpn_len;
 	}
 #endif
+
+	dst->verify = src->verify;
+	dst->no_ca_names = src->no_ca_names;
+	dst->early_data = src->early_data;
+	dst->ktls = src->ktls;
+
 	if (src->ca_file) {
 		dst->ca_file = strdup(src->ca_file);
 		if (!dst->ca_file)
@@ -1186,7 +1198,7 @@ static void cli_release_add_crtlist(struct appctx *appctx)
 		LIST_DELETE(&entry->by_crtlist);
 		LIST_DELETE(&entry->by_ckch_store);
 
-		list_for_each_entry_safe(inst, inst_s, &entry->ckch_inst, by_ckchs) {
+		list_for_each_entry_safe(inst, inst_s, &entry->ckch_inst, by_crtlist_entry) {
 			ckch_inst_free(inst);
 		}
 		crtlist_free_filters(entry->filters);
@@ -1344,6 +1356,8 @@ static int cli_parse_add_crtlist(char **args, char *payload, struct appctx *appc
 	struct crtlist *crtlist;
 	struct crtlist_entry *entry = NULL;
 	struct ckch_conf cc = {};
+	struct ckch_conf old_cc = {};
+	int adopted = 0;
 	char *end;
 
 	if (!cli_has_level(appctx, ACCESS_LVL_ADMIN))
@@ -1418,12 +1432,16 @@ static int cli_parse_add_crtlist(char **args, char *payload, struct appctx *appc
 	}
 
 	/* We can use a crt-store keyword when:
-	 * - no ckch_inst are linked OR
+	 * - no ckch_inst are linked and the store is not from a crt-store OR
 	 * - ckch_inst are linked but exact same ckch_conf is used.
 	 */
-	if (LIST_ISEMPTY(&store->ckch_inst)) {
+	if (LIST_ISEMPTY(&store->ckch_inst) && store->conf.used != CKCH_CONF_SET_CRTSTORE) {
 
+		old_cc = store->conf;
 		store->conf = cc;
+		/* still in the JWT tree */
+		store->conf.jwt |= old_cc.jwt;
+		adopted = 1;
 		/* fresh new, run more init (for example init ocsp-update tasks) */
 		cfgerr |= ckch_store_load_files(&cc, store, 1, "CLI", 1, &err);
 		if (cfgerr & ERR_FATAL)
@@ -1457,10 +1475,16 @@ static int cli_parse_add_crtlist(char **args, char *payload, struct appctx *appc
 	ctx->crtlist = crtlist;
 	ctx->entry = entry;
 
+	/* the store uses only one of them */
+	ckch_conf_clean(adopted ? &old_cc : &cc);
+
 	/* unlock is done in the release handler */
 	return 0;
 
 error:
+	/* the store must not keep the conf freed below */
+	if (adopted)
+		store->conf = old_cc;
 	ckch_conf_clean(&cc);
 	crtlist_entry_free(entry);
 	HA_SPIN_UNLOCK(CKCH_LOCK, &ckch_lock);

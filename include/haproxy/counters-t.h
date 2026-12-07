@@ -91,6 +91,7 @@ struct fe_counters_shared_tg {
 			long long cum_req[4];   /* cumulated number of processed other/h1/h2/h3 requests */
 			long long cache_hits;   /* cache hits */
 			long long cache_lookups;/* cache lookups */
+			long long cache_hint_hits; /* cache hits serving early hints */
 			long long comp_rsp;     /* number of compressed responses */
 			long long rsp[6];       /* http response codes */
 		} http;
@@ -106,6 +107,11 @@ struct fe_counters_shared {
 
 /* counters used by listeners and frontends */
 struct fe_counters {
+	/* shared must stay the first member: counters_fe_reset() zeroes
+	 * everything after it in one memset, so any new field added below is
+	 * reset automatically. It holds the shared.tg pointer array which the
+	 * hot path dereferences without a NULL check and must never be zeroed.
+	 */
 	struct fe_counters_shared shared;       /* shared counters */
 	unsigned int conn_max;                  /* max # of active sessions */
 
@@ -144,6 +150,7 @@ struct be_counters_shared_tg {
 
 			long long cache_hits;   /* cache hits */
 			long long cache_lookups;/* cache lookups */
+			long long cache_hint_hits; /* cache hits serving early hints */
 			long long comp_rsp;     /* number of compressed responses */
 			long long rsp[6];       /* http response codes */
 
@@ -165,6 +172,11 @@ struct be_counters_shared {
 
 /* counters used by servers and backends */
 struct be_counters {
+	/* shared must stay the first member: counters_be_reset() zeroes
+	 * everything after it in one memset, so any new field added below is
+	 * reset automatically. It holds the shared.tg pointer array which the
+	 * hot path dereferences without a NULL check and must never be zeroed.
+	 */
 	struct be_counters_shared shared;       /* shared counters */
 	unsigned int conn_max;                  /* max # of active sessions */
 

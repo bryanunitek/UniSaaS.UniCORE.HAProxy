@@ -39,7 +39,6 @@
 #include <haproxy/event_hdl.h>
 #include <haproxy/stream-t.h>
 #include <haproxy/time.h>
-#include <haproxy/tools.h>
 #include <haproxy/mailers.h>
 
 /* Contains the class reference of the concat object. */
@@ -1890,7 +1889,7 @@ int hlua_listable_servers_pairs_iterator(lua_State *L)
 
 	if (ctx->px) {
 		/* First iteration, initialize list on the first server */
-		cur = ctx->px->srv;
+		cur = proxy_first_server(ctx->px);
 		watcher_attach(&ctx->srv_watch, cur);
 		ctx->px = NULL;
 	}
@@ -1906,7 +1905,7 @@ int hlua_listable_servers_pairs_iterator(lua_State *L)
 	}
 
 	/* compute next server */
-	ctx->next = watcher_next(&ctx->srv_watch, cur->next);
+	ctx->next = watcher_next(&ctx->srv_watch, proxy_next_server(cur));
 
 	lua_pushstring(L, cur->id);
 	hlua_fcn_new_server(L, cur);
@@ -2254,6 +2253,27 @@ int hlua_proxy_get_mailers(lua_State *L)
 	return 1;
 }
 
+/* hlua_event_sub wrapper for per-proxy subscription:
+ *
+ * hlua_event_sub() is called with proxy->e_subs subscription list and
+ * lua arguments are passed as-is (skipping the first argument which
+ * is the proxy ctx)
+ */
+int hlua_proxy_event_sub(lua_State *L)
+{
+	struct proxy *px;
+
+	px = hlua_check_proxy(L, 1);
+	if (px == NULL) {
+		return 0;
+	}
+	/* remove first argument from the stack (proxy) */
+	lua_remove(L, 1);
+
+	/* try to subscribe within proxy's subscription list */
+	return hlua_event_sub(L, &px->e_subs);
+}
+
 int hlua_fcn_new_proxy(lua_State *L, struct proxy *px)
 {
 	struct listener *lst;
@@ -2284,6 +2304,7 @@ int hlua_fcn_new_proxy(lua_State *L, struct proxy *px)
 	hlua_class_function(L, "get_srv_bck", hlua_proxy_get_srv_bck);
 	hlua_class_function(L, "get_stats", hlua_proxy_get_stats);
 	hlua_class_function(L, "get_mailers", hlua_proxy_get_mailers);
+	hlua_class_function(L, "event_sub", hlua_proxy_event_sub);
 
 	/* Browse and register servers. */
 	lua_pushstring(L, "servers");
@@ -2379,10 +2400,10 @@ int hlua_listable_proxies_pairs_iterator(lua_State *L)
 	lua_pushstring(L, ctx->next->id);
 	hlua_fcn_new_proxy(L, ctx->next);
 
-	ctx->next = watcher_next(&ctx->px_watch, ctx->next->next);
+	ctx->next = watcher_next(&ctx->px_watch, main_proxies_next(ctx->next));
 	for (;
 	     ctx->next && !hlua_listable_proxies_match(ctx->next, ctx->capabilities);
-	     ctx->next = watcher_next(&ctx->px_watch, ctx->next->next))
+	     ctx->next = watcher_next(&ctx->px_watch, main_proxies_next(ctx->next)))
 		;
 
 	return 2;
@@ -2426,9 +2447,9 @@ int hlua_listable_proxies_pairs(lua_State *L)
 	ctx->next = NULL;
 	watcher_init(&ctx->px_watch, &ctx->next, offsetof(struct proxy, watcher_list));
 
-	for (watcher_attach(&ctx->px_watch, proxies_list);
+	for (watcher_attach(&ctx->px_watch, main_proxies_first());
 	     ctx->next && !hlua_listable_proxies_match(ctx->next, ctx->capabilities);
-	     ctx->next = watcher_next(&ctx->px_watch, ctx->next->next))
+	     ctx->next = watcher_next(&ctx->px_watch, main_proxies_next(ctx->next)))
 		;
 
 	lua_pushcclosure(L, hlua_listable_proxies_pairs_iterator, 1);
@@ -2906,14 +2927,26 @@ static int _hlua_patref_add_bulk(lua_State *L, int status, lua_KContext ctx)
 
 		if (ref->ptr->flags & PAT_REF_SMP) {
 			/* key:val table */
-			luaL_checktype(L, -2, LUA_TSTRING);
+			if (lua_type(L, -2) != LUA_TSTRING) {
+				HA_RWLOCK_WRUNLOCK(PATREF_LOCK, &ref->ptr->lock);
+				luaL_checktype(L, -2, LUA_TSTRING);
+				return 0; // not reached
+			}
 			key = lua_tostring(L, -2);
-			luaL_checktype(L, -1, LUA_TSTRING);
+			if (lua_type(L, -1) != LUA_TSTRING) {
+				HA_RWLOCK_WRUNLOCK(PATREF_LOCK, &ref->ptr->lock);
+				luaL_checktype(L, -1, LUA_TSTRING);
+				return 0; // not reached
+			}
 			value = lua_tostring(L, -1);
 		}
 		else {
 			/* key-only table, use value as key */
-			luaL_checktype(L, -1, LUA_TSTRING);
+			if (lua_type(L, -1) != LUA_TSTRING) {
+				HA_RWLOCK_WRUNLOCK(PATREF_LOCK, &ref->ptr->lock);
+				luaL_checktype(L, -1, LUA_TSTRING);
+				return 0; // not reached
+			}
 			key = lua_tostring(L, -1);
 		}
 
@@ -3203,6 +3236,25 @@ int hlua_listable_patref_pairs_iterator(lua_State *L)
 	return _hlua_listable_patref_pairs_iterator(L, LUA_OK, 0);
 }
 
+/* ensure proper cleanup for listable_patref_pairs */
+int hlua_listable_patref_pairs_gc(lua_State *L)
+{
+	struct hlua_patref_iterator_context *ctx;
+
+	ctx = lua_touserdata(L, 1);
+
+	/* we need to make sure that bref is unlinked even if the
+	 * iterator was interrupted (ie: "break" from the loop), else the
+	 * patref iterator element may still be accessed while it is no
+	 * longer in memory scope (this can lead to invalid reads as well
+	 * as pat_ref_elt list corruption).
+	 */
+	HA_RWLOCK_WRLOCK(PATREF_LOCK, &ctx->ref->ptr->lock);
+	LIST_DEL_INIT(&ctx->bref.users);
+	HA_RWLOCK_WRUNLOCK(PATREF_LOCK, &ctx->ref->ptr->lock);
+	return 0;
+}
+
 /* init the iterator context, return iterator function
  * with context as closure. The only argument is a
  * patref list object.
@@ -3215,6 +3267,12 @@ int hlua_listable_patref_pairs(lua_State *L)
 	ref = hlua_checkudata(L, 1, class_patref_ref);
 
 	ctx = lua_newuserdata(L, sizeof(*ctx));
+
+	/* add gc metamethod to the newly created userdata */
+	lua_newtable(L);
+	hlua_class_function(L, "__gc", hlua_listable_patref_pairs_gc);
+	lua_setmetatable(L, -2);
+
 	ctx->ref = ref;
 	LIST_INIT(&ctx->bref.users);
 

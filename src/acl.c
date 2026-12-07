@@ -331,7 +331,7 @@ struct acl_expr *parse_acl_expr(const char **args, char **err, struct arg_list *
 			patflags |= PAT_MF_NO_DNS;
 		else if (strcmp(*args, "-u") == 0) {
 			unique_id = strtol(args[1], &error, 10);
-			if (*error != '\0') {
+			if (!*args[1] || *error != '\0') {
 				memprintf(err, "the argument of -u must be an integer");
 				goto out_free_expr;
 			}
@@ -1048,7 +1048,7 @@ enum acl_test_res acl_exec_cond(struct acl_cond *cond, struct proxy *px, struct 
 	struct acl_term *term;
 	struct acl_expr *expr;
 	struct acl *acl;
-	struct sample smp;
+	struct sample smp ALIGNED(64);
 	enum acl_test_res acl_res, suite_res, cond_res;
 
 	/* ACLs are iterated over all values, so let's always set the flag to
@@ -1178,6 +1178,45 @@ int acl_cond_kw_conflicts(const struct acl_cond *cond, unsigned int where, struc
 		list_for_each_entry(term, &suite->terms, list) {
 			list_for_each_entry(expr, &term->acl->expr, list) {
 				if (!(expr->smp->fetch->val & where)) {
+					if (acl)
+						*acl = term->acl;
+					if (kw)
+						*kw = expr->kw;
+					return 1;
+				}
+			}
+		}
+	}
+	return 0;
+}
+
+/* Looks for a term of condition <cond> which may make the condition true when
+ * it matches, i.e. a non-negated term after "if" or a negated one after
+ * "unless", and which involves a sample fetch having one of the SMP_USE_*
+ * bits from <use>. Returns true if such a term is found, with <acl> and <kw>
+ * set (if non null) to the first matching ACL and keyword, otherwise false.
+ * This is used to detect deny-lists built on certain types of contents.
+ */
+int acl_cond_find_positive_use(const struct acl_cond *cond, unsigned int use, struct acl const **acl, char const **kw)
+{
+	struct acl_term_suite *suite;
+	struct acl_term *term;
+	struct acl_expr *expr;
+
+	if (!(cond->use & use))
+		return 0;
+
+	list_for_each_entry(suite, &cond->suites, list) {
+		list_for_each_entry(term, &suite->terms, list) {
+			/* only keep terms whose match makes the condition true */
+			if (!!term->neg != (cond->pol == ACL_COND_UNLESS))
+				continue;
+
+			if (!(term->acl->use & use))
+				continue;
+
+			list_for_each_entry(expr, &term->acl->expr, list) {
+				if (expr->smp->fetch->use & use) {
 					if (acl)
 						*acl = term->acl;
 					if (kw)

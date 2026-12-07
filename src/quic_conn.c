@@ -30,7 +30,6 @@
 #include <haproxy/compat.h>
 #include <haproxy/api.h>
 #include <haproxy/debug.h>
-#include <haproxy/tools.h>
 #include <haproxy/ticks.h>
 
 #include <haproxy/connection.h>
@@ -41,6 +40,7 @@
 #include <haproxy/log.h>
 #include <haproxy/mux_quic.h>
 #include <haproxy/ncbuf.h>
+#include <haproxy/obj_type.h>
 #include <haproxy/pipe.h>
 #include <haproxy/proxy.h>
 #include <haproxy/quic_ack.h>
@@ -443,6 +443,7 @@ int quic_build_post_handshake_frames(struct quic_conn *qc,
 	struct quic_frame *frm, *frmbak;
 	struct list frm_list = LIST_HEAD_INIT(frm_list);
 	struct eb64_node *node;
+	uint64_t first_seq_num = qc->next_cid_seq_num;
 
 	TRACE_ENTER(QUIC_EV_CONN_IO_CB, qc);
 
@@ -464,6 +465,8 @@ int quic_build_post_handshake_frames(struct quic_conn *qc,
 			goto err;
 		}
 
+		LIST_APPEND(&frm_list, &frm->list);
+
 		new_token_frm_len =
 			quic_generate_token(frm->new_token.w_data,
 			                    sizeof(frm->new_token.w_data), &qc->peer_addr);
@@ -474,7 +477,6 @@ int quic_build_post_handshake_frames(struct quic_conn *qc,
 
 		BUG_ON(new_token_frm_len != sizeof(frm->new_token.w_data));
 		frm->new_token.len = new_token_frm_len;
-		LIST_APPEND(&frm_list, &frm->list);
 	}
 
 	/* Initialize <max> connection IDs minus one: there is
@@ -537,15 +539,16 @@ int quic_build_post_handshake_frames(struct quic_conn *qc,
 	list_for_each_entry_safe(frm, frmbak, &frm_list, list)
 		qc_frm_free(qc, &frm);
 
-	/* The first CID sequence number value used to allocated CIDs by this function is 1,
-	 * 0 being the sequence number of the CID for this connection.
+	/* Delete the CIDs registered by this very call. They have not been
+	 * advertised, so give their sequence numbers back to keep the ones
+	 * really issued consecutive (RFC 9000 5.1.1).
 	 */
-	node = eb64_lookup_ge(qc->cids, 1);
+	node = eb64_lookup_ge(qc->cids, first_seq_num);
 	while (node) {
 		struct quic_connection_id *conn_id;
 
 		conn_id = eb64_entry(node, struct quic_connection_id, seq_num);
-		if (conn_id->seq_num.key >= max)
+		if (conn_id->seq_num.key >= qc->next_cid_seq_num)
 			break;
 
 		node = eb64_next(node);
@@ -554,6 +557,8 @@ int quic_build_post_handshake_frames(struct quic_conn *qc,
 		eb64_delete(&conn_id->seq_num);
 		pool_free(pool_head_quic_connection_id, conn_id);
 	}
+
+	qc->next_cid_seq_num = first_seq_num;
 	goto leave;
 }
 
@@ -720,6 +725,11 @@ static struct quic_conn_closed *qc_new_cc_conn(struct quic_conn *qc)
 
 	quic_conn_mv_cids_to_cc_conn(cc_qc, qc);
 
+	/* The source port range is needed to release the port of a backend
+	 * socket with qc_release_fd(). It is always NULL on frontend side.
+	 */
+	cc_qc->sport_range = qc->sport_range;
+
 	if (qc_is_back(qc)) {
 		cc_qc->fd = qc->fd;
 		fdtab[cc_qc->fd].iocb = quic_conn_closed_sock_fd_iocb;
@@ -876,8 +886,14 @@ struct task *quic_conn_io_cb(struct task *t, void *context, unsigned int state)
 		 * packets are considered unneeded after handshake completion.
 		 * They will be freed later from Rx buf via quic_rx_pkts_del().
 		 */
+		/* Also release them when no 0-RTT RX secret exists: such
+		 * packets can never be decrypted and would stay referenced
+		 * forever, preventing the Rx buffer space from being reclaimed.
+		 * This happens when the early data were rejected by the TLS
+		 * stack, or when the TLS library does not support 0-RTT.
+		 */
 		if (qc->eel && !LIST_ISEMPTY(&qc->eel->rx.pqpkts) &&
-		    !(qc->flags & QUIC_FL_CONN_NO_TOKEN_RCVD)) {
+		    (!(qc->flags & QUIC_FL_CONN_NO_TOKEN_RCVD) || !quic_tls_has_rx_sec(qc->eel))) {
 			struct quic_rx_packet *pqpkt, *pkttmp;
 			list_for_each_entry_safe(pqpkt, pkttmp, &qc->eel->rx.pqpkts, list) {
 				LIST_DEL_INIT(&pqpkt->list);
@@ -1082,7 +1098,7 @@ struct task *qc_process_timer(struct task *task, void *ctx, unsigned int state)
  *
  * Returns the newly allocated quic_conn instance on success or NULL on error.
  */
-struct quic_conn *qc_new_conn(void *target,
+struct quic_conn *qc_new_conn(enum obj_type *target,
                               const struct quic_rx_packet *initial_pkt,
                               const struct quic_cid *token_odcid,
                               struct connection *conn,
@@ -1091,14 +1107,28 @@ struct quic_conn *qc_new_conn(void *target,
                               struct sockaddr_storage *peer_addr)
 {
 	struct quic_conn *qc = NULL;
-	struct listener *l = objt_listener(target);
-	struct server *srv = objt_server(target);
-	struct proxy *prx = l ? l->bind_conf->frontend : __objt_server(target)->proxy;
+	struct listener *l = NULL;
+	struct server *srv = NULL;
+	struct proxy *prx;
 	const struct quic_cc_algo *cc_algo = NULL;
 	size_t max_cwnd;
 	unsigned int next_actconn = 0, next_sslconn = 0, next_handshake = 0;
 
 	TRACE_ENTER(QUIC_EV_CONN_INIT);
+
+	switch (obj_type(target)) {
+	case OBJ_TYPE_LISTENER:
+		l = __objt_listener(target);
+		prx = l->bind_conf->frontend;
+		break;
+	case OBJ_TYPE_SERVER:
+		srv = __objt_server(target);
+		prx = srv->proxy;
+		break;
+	default:
+		ABORT_NOW();
+		return NULL;
+	}
 
 	next_sslconn = increment_sslconn();
 	if (!next_sslconn) {
@@ -1161,10 +1191,15 @@ struct quic_conn *qc_new_conn(void *target,
 	qc->idle_timer_task = NULL;
 
 	qc->xprt_ctx = NULL;
-	qc->conn = conn;
+	/* Set by the caller once the quic_conn is fully initialized:
+	 * quic_conn_release(), called from the error paths below, BUG_ONs on a
+	 * non-null ->conn while the upper connection is still allocated.
+	 */
+	qc->conn = NULL;
 	qc->qcc = NULL;
 	qc->strm_reject = NULL;
 	qc->path = NULL;
+	qc->sport_range = NULL;
 
 	/* Keyupdate: required to safely call quic_tls_ku_free() from
 	 * quic_conn_release().
@@ -1185,13 +1220,8 @@ struct quic_conn *qc_new_conn(void *target,
 	qc->ipktns = qc->hpktns = qc->apktns = NULL;
 	LIST_INIT(&qc->pktns_list);
 
-	qc->cids = pool_alloc(pool_head_quic_cids);
-	if (!qc->cids) {
-		TRACE_ERROR("Could not allocate a new CID tree", QUIC_EV_CONN_INIT, qc);
-		goto err;
-	}
-	*qc->cids = EB_ROOT;
 	qc->next_cid_seq_num = 0;
+	qc->max_sent_cid_seq_num = 0;
 	qc->scid = conn_id->cid;
 
 	/* QUIC Server (or listener). */
@@ -1226,6 +1256,8 @@ struct quic_conn *qc_new_conn(void *target,
 		if (HA_ATOMIC_LOAD(&srv->flags) & SRV_F_UDP_GSO_NOTSUPP)
 			qc->flags |= QUIC_FL_CONN_UDP_GSO_EIO;
 
+		qc->prx_counters = EXTRA_COUNTERS_GET(prx->extra_counters_be, &quic_stats_module);
+
 		qc->state = QUIC_HS_ST_CLIENT_INITIAL;
 
 		/* Randomly generate the first DCID used for the first INITIAL
@@ -1236,8 +1268,6 @@ struct quic_conn *qc_new_conn(void *target,
 			goto err;
 		qc->dcid.len = sizeof(qc->dcid.data);
 		qc->odcid = qc->dcid;
-
-		qc->prx_counters = EXTRA_COUNTERS_GET(prx->extra_counters_be, &quic_stats_module);
 	}
 
 	qc->err = quic_err_transport(QC_ERR_NO_ERROR);
@@ -1246,7 +1276,7 @@ struct quic_conn *qc_new_conn(void *target,
 	 * already checked token, consider the peer address as validated.
 	 */
 	if (l) {
-		if (token_odcid->len) {
+		if (initial_pkt->token_len) {
 			TRACE_STATE("validate peer address due to initial token",
 						QUIC_EV_CONN_INIT, qc);
 			qc->flags |= QUIC_FL_CONN_PEER_VALIDATED_ADDR;
@@ -1255,6 +1285,18 @@ struct quic_conn *qc_new_conn(void *target,
 			HA_ATOMIC_INC(&qc->prx_counters->half_open_conn);
 		}
 	}
+
+	/* Allocated only now: quic_conn_release() is called from the error
+	 * paths below and reads ->flags, ->state and ->prx_counters, which
+	 * are initialized above.
+	 */
+	qc->cids = pool_alloc(pool_head_quic_cids);
+	if (!qc->cids) {
+		TRACE_ERROR("Could not allocate a new CID tree", QUIC_EV_CONN_INIT, qc);
+		goto err;
+	}
+
+	*qc->cids = EB_ROOT;
 
 	/* Now proceeds to allocation of qc members. */
 	qc->rx.buf.area = pool_alloc(pool_head_quic_conn_rxbuf);
@@ -1301,6 +1343,8 @@ struct quic_conn *qc_new_conn(void *target,
 	memset(&qc->rx.params, 0, sizeof(qc->rx.params));
 	qc->rx.buf = b_make(qc->rx.buf.area, QUIC_CONN_RX_BUFSZ, 0, 0);
 	qc->rx.stream_max_uni = qc->rx.stream_max_bidi = 0;
+	qc->rx.stream_lim_uni = qc->rx.stream_lim_bidi = UINT64_MAX;
+	qc->rx.auth_fails = 0;
 
 	qc->max_udp_payload = l ?
 	  l->bind_conf->quic_params.max_udp_payload_size :
@@ -1356,7 +1400,7 @@ struct quic_conn *qc_new_conn(void *target,
 	qc->wait_event.events = 0;
 	qc->subs = NULL;
 
-	if (qc_alloc_ssl_sock_ctx(qc, target) ||
+	if (qc_alloc_ssl_sock_ctx(qc, target, conn) ||
 	    !quic_conn_init_timer(qc) ||
 	    !quic_conn_init_idle_timer_task(qc, prx))
 		goto err;

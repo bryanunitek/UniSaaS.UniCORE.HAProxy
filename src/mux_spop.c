@@ -14,6 +14,7 @@
 #include <haproxy/spoe.h>
 #include <haproxy/session.h>
 #include <haproxy/stconn.h>
+#include <haproxy/sym.h>
 #include <haproxy/task.h>
 #include <haproxy/trace.h>
 
@@ -91,12 +92,6 @@ struct spop_frame_header {
         uint8_t  type;      /* frame type */
 };
 
-/* trace source and events */
-static void spop_trace(enum trace_level level, uint64_t mask,
-                     const struct trace_source *src,
-                     const struct ist where, const struct ist func,
-                     const void *a1, const void *a2, const void *a3, const void *a4);
-
 /* The event representation is split like this :
  *   spop_conn - internal SPOP connection
  *   spop_strm - internal SPOP stream
@@ -104,7 +99,7 @@ static void spop_trace(enum trace_level level, uint64_t mask,
  *   rx    - data receipt
  *   tx    - data transmission
  */
-static const struct trace_event spop_trace_events[] = {
+static const struct trace_event spop_trace_events[] __maybe_unused = {
 #define           SPOP_EV_SPOP_CONN_NEW     (1ULL <<  0)
 	{ .mask = SPOP_EV_SPOP_CONN_NEW,    .name = "spop_conn_new",  .desc = "new SPOP connection" },
 #define           SPOP_EV_SPOP_CONN_RECV    (1ULL <<  1)
@@ -173,6 +168,14 @@ static const struct trace_event spop_trace_events[] = {
 	{ }
 };
 
+#if defined(USE_TRACE)
+
+/* trace source and events */
+static void spop_trace(enum trace_level level, uint64_t mask,
+                     const struct trace_source *src,
+                     const struct ist where, const struct ist func,
+                     const void *a1, const void *a2, const void *a3, const void *a4);
+
 static const struct name_desc spop_trace_lockon_args[4] = {
 	/* arg1 */ { /* already used by the connection */ },
 	/* arg2 */ { .name="spop_strm", .desc="SPOP stream" },
@@ -208,6 +211,8 @@ static struct trace_source trace_spop __read_mostly = {
 
 #define TRACE_SOURCE &trace_spop
 INITCALL1(STG_REGISTER, trace_register_source, TRACE_SOURCE);
+
+#endif /* USE_TRACE */
 
 /* SPOP connection and stream pools */
 DECLARE_STATIC_TYPED_POOL(pool_head_spop_conn, "spop_conn", struct spop_conn);
@@ -303,6 +308,8 @@ static inline struct sedesc *spop_strm_opposite_sd(struct spop_strm *spop_strm)
 {
 	return se_opposite(spop_strm->sd);
 }
+
+#if defined(USE_TRACE)
 
 static inline void spop_trace_buf(const struct buffer *buf, size_t ofs, size_t len)
 {
@@ -445,6 +452,7 @@ static void spop_trace(enum trace_level level, uint64_t mask, const struct trace
 	}
 }
 
+#endif /* USE_TRACE */
 
 /*****************************************************/
 /* functions below are for dynamic buffer management */
@@ -459,14 +467,15 @@ static int spop_buf_available(void *target)
 	struct spop_conn *spop_conn = target;
 	struct spop_strm *spop_strm;
 
-	if ((spop_conn->flags & SPOP_CF_DEM_DALLOC) && b_alloc(&spop_conn->dbuf, DB_MUX_RX)) {
+	/* we're still in the queue here, hence DB_F_NOQUEUE */
+	if ((spop_conn->flags & SPOP_CF_DEM_DALLOC) && b_alloc(&spop_conn->dbuf, DB_MUX_RX | DB_F_NOQUEUE)) {
 		TRACE_STATE("unblocking spop_conn, dbuf allocated", SPOP_EV_SPOP_CONN_RECV|SPOP_EV_SPOP_CONN_BLK|SPOP_EV_SPOP_CONN_WAKE, spop_conn->conn);
 		spop_conn->flags &= ~SPOP_CF_DEM_DALLOC;
 		spop_conn_restart_reading(spop_conn, 1);
 		return 1;
 	}
 
-	if ((spop_conn->flags & SPOP_CF_MUX_MALLOC) && b_alloc(br_tail(spop_conn->mbuf), DB_MUX_TX)) {
+	if ((spop_conn->flags & SPOP_CF_MUX_MALLOC) && b_alloc(br_tail(spop_conn->mbuf), DB_MUX_TX | DB_F_NOQUEUE)) {
 		TRACE_STATE("unblocking spop_conn, mbuf allocated", SPOP_EV_SPOP_CONN_SEND|SPOP_EV_SPOP_CONN_BLK|SPOP_EV_SPOP_CONN_WAKE, spop_conn->conn);
 		spop_conn->flags &= ~SPOP_CF_MUX_MALLOC;
 		if (spop_conn->flags & SPOP_CF_DEM_MROOM) {
@@ -478,7 +487,7 @@ static int spop_buf_available(void *target)
 
 	if ((spop_conn->flags & SPOP_CF_DEM_SALLOC) &&
 	    (spop_strm = spop_conn_st_by_id(spop_conn, spop_conn->dsi)) && spop_strm_sc(spop_strm) &&
-	    b_alloc(&spop_strm->rxbuf, DB_SE_RX)) {
+	    b_alloc(&spop_strm->rxbuf, DB_SE_RX | DB_F_NOQUEUE)) {
 		TRACE_STATE("unblocking spop_strm, rxbuf allocated", SPOP_EV_STRM_RECV|SPOP_EV_SPOP_STRM_BLK|SPOP_EV_STRM_WAKE, spop_conn->conn, spop_strm);
 		spop_conn->flags &= ~SPOP_CF_DEM_SALLOC;
 		spop_conn_restart_reading(spop_conn, 1);
@@ -839,7 +848,6 @@ static inline int spop_conn_is_dead(struct spop_conn *spop_conn)
 	    ((spop_conn->flags & SPOP_CF_ERROR) ||                      /* errors close immediately */
 	     (spop_conn->flags & SPOP_CF_ERR_PENDING && spop_conn->state < SPOP_CS_RUNNING) || /* early error during connect */
 	     (spop_conn->state == SPOP_CS_CLOSED && !spop_conn->task) ||/* a timeout stroke earlier */
-	     (!(spop_conn->conn->owner)) ||                             /* Nobody's left to take care of the connection, drop it now */
 	     (!br_data(spop_conn->mbuf) &&                              /* mux buffer empty, also process clean events below */
 	      (spop_conn->flags & SPOP_CF_RCVD_SHUT))))
 	      return 1;
@@ -1682,7 +1690,7 @@ static int spop_conn_handle_hello(struct spop_conn *spop_conn)
 		}
 
 		/* Check "version" K/V item */
-		if (sz >= strlen(SPOP_VERSION_KEY) && !memcmp(str, SPOP_VERSION_KEY, strlen(SPOP_VERSION_KEY))) {
+		if (sz == strlen(SPOP_VERSION_KEY) && !memcmp(str, SPOP_VERSION_KEY, sz)) {
 			int type = *p++;
 
 			/* The value must be a string */
@@ -1706,7 +1714,7 @@ static int spop_conn_handle_hello(struct spop_conn *spop_conn)
 			}
 		}
 		/* Check "max-frame-size" K/V item */
-		else if (sz >= strlen(SPOP_MAX_FRAME_SIZE_KEY) && !memcmp(str, SPOP_MAX_FRAME_SIZE_KEY, SPOP_SLEN(SPOP_MAX_FRAME_SIZE_KEY))) {
+		else if (sz == strlen(SPOP_MAX_FRAME_SIZE_KEY) && !memcmp(str, SPOP_MAX_FRAME_SIZE_KEY, sz)) {
 			int type = *p++;
 
 			/* The value must be integer */
@@ -1728,7 +1736,7 @@ static int spop_conn_handle_hello(struct spop_conn *spop_conn)
 			max_frame_size = sz;
 		}
 		/* Check "capabilities" K/V item */
-		else if (sz >= strlen(SPOP_CAPABILITIES_KEY) && !memcmp(str, SPOP_CAPABILITIES_KEY, SPOP_SLEN(SPOP_CAPABILITIES_KEY))) {
+		else if (sz == strlen(SPOP_CAPABILITIES_KEY) && !memcmp(str, SPOP_CAPABILITIES_KEY, sz)) {
 			int type = *p++;
 
 			/* The value must be a string */
@@ -1847,7 +1855,7 @@ static int spop_conn_handle_disconnect(struct spop_conn *spop_conn)
 		}
 
                 /* Check "status-code" K/V item */
-                if (sz >= strlen(SPOP_STATUS_CODE_KEY) && !memcmp(str, SPOP_STATUS_CODE_KEY, strlen(SPOP_STATUS_CODE_KEY))) {
+                if (sz == strlen(SPOP_STATUS_CODE_KEY) && !memcmp(str, SPOP_STATUS_CODE_KEY, sz)) {
                         int type = *p++;
 
                         /* The value must be an integer */
@@ -1866,7 +1874,7 @@ static int spop_conn_handle_disconnect(struct spop_conn *spop_conn)
                 }
 		// TODO: for now skip the reason
                 /* /\* Check "message" K/V item *\/ */
-                /* else if (sz >= strlen(SPOP_MSG_KEY) && !memcmp(str, SPOP_MSG_KEY, strlen(SPOP_MSG_KEY))) { */
+                /* else if (sz == strlen(SPOP_MSG_KEY) && !memcmp(str, SPOP_MSG_KEY, sz)) { */
                 /*         int type = *p++; */
 
                 /*         /\* The value must be a string *\/ */
@@ -2059,7 +2067,7 @@ static void spop_process_demux(struct spop_conn *spop_conn)
 			TRACE_STATE("waiting AGENT HELLO frame to be sent", SPOP_EV_RX_FRAME|SPOP_EV_RX_FHDR|SPOP_EV_RX_HELLO, spop_conn->conn);
 			goto out;
 		}
-		else { /* AGENT_HELLO OR CLOSING */
+		else if (spop_conn->dsi == -1) { /* AGENT_HELLO OR CLOSING */
                        /* ensure that what is pending is a valid AGENT HELLO/DISCONNECT frame. */
 			TRACE_STATE("receiving AGENT HELLO/DISCONNECT frame header", SPOP_EV_RX_FRAME|SPOP_EV_RX_FHDR, spop_conn->conn);
 			if (!spop_get_frame_hdr(&spop_conn->dbuf, &hdr)) {
@@ -2784,6 +2792,16 @@ static struct task *spop_timeout_task(struct task *t, void *context, unsigned in
 			return t;
 		}
 
+		if (!spop_conn_may_expire(spop_conn)) {
+			/* streams are still attached, they may be waiting for
+			 * the agent, so the timeout is not ours to enforce.
+			 */
+			HA_SPIN_UNLOCK(IDLE_CONNS_LOCK, &idle_conns[tid].idle_conns_lock);
+			t->expire = TICK_ETERNITY;
+			TRACE_DEVEL("leaving (streams attached)", SPOP_EV_SPOP_CONN_WAKE, spop_conn->conn);
+			return t;
+		}
+
 		/* We're about to destroy the connection, so make sure nobody attempts
 		 * to steal it from us.
 		 */
@@ -2994,7 +3012,21 @@ static void spop_detach(struct sedesc *sd)
 
 	spop_strm_destroy(spop_strm);
 
-	if (!(spop_conn->flags & (SPOP_CF_RCVD_SHUT|SPOP_CF_ERR_PENDING|SPOP_CF_ERROR))) {
+	/* Don't close unless the last stream is gone and either the
+	 * connection is in error, or it was closed (spop_conn_is_dead()
+	 * documents this).
+	 */
+	if (spop_conn_is_dead(spop_conn)) {
+		TRACE_DEVEL("leaving, killing dead connection", SPOP_EV_STRM_END, spop_conn->conn);
+		spop_release(spop_conn);
+		return;
+	}
+
+	/* A stream left, refresh the timeout if necessary. */
+	spop_conn_update_timeout(spop_conn);
+
+	if (!(spop_conn->flags & (SPOP_CF_RCVD_SHUT|SPOP_CF_ERR_PENDING|SPOP_CF_ERROR)) &&
+	    (spop_conn->state < SPOP_CS_ERROR)) {
 		if (spop_conn->conn->flags & CO_FL_PRIVATE) {
 			/* Add the connection in the session server list, if not already done */
 			session_add_conn(sess, spop_conn->conn);
@@ -3065,20 +3097,7 @@ static void spop_detach(struct sedesc *sd)
 		}
 	}
 
-	/* We don't want to close right now unless we're removing the last
-	 * stream and the connection is in error.
-	 */
-	if (spop_conn_is_dead(spop_conn)) {
-		/* no more stream will come, kill it now */
-		TRACE_DEVEL("leaving, killing dead connection", SPOP_EV_STRM_END, spop_conn->conn);
-		spop_release(spop_conn);
-	}
-	else if (spop_conn->task) {
-		spop_conn_update_timeout(spop_conn);
-		TRACE_DEVEL("leaving, refreshing connection's timeout", SPOP_EV_STRM_END, spop_conn->conn);
-	}
-	else
-		TRACE_DEVEL("leaving", SPOP_EV_STRM_END, spop_conn->conn);
+	TRACE_DEVEL("leaving", SPOP_EV_STRM_END, spop_conn->conn);
 }
 
 /* Performs a synchronous or asynchronous shutr(). */
@@ -3427,6 +3446,7 @@ static size_t spop_snd_buf(struct stconn *sc, struct buffer *buf, size_t count, 
 
 	if (spop_strm->state >= SPOP_SS_HLOC) {
 		/* trim any possibly pending data after we close */
+		b_del(buf, count);
 		total += count;
 		count = 0;
 	}

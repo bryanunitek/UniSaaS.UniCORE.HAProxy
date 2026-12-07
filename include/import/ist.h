@@ -766,46 +766,132 @@ static inline const char *ist_find_ctl(const struct ist ist)
 	return NULL;
 }
 
-/* Returns a pointer to the first character found <ist> that belongs to the
- * range [min:max] inclusive, or NULL if none is present. The function is
- * optimized for strings having no such chars by processing up to sizeof(long)
- * bytes at once on architectures supporting efficient unaligned accesses.
- * Despite this it is not very fast (~0.43 byte/cycle) and should mostly be
- * used on low match probability when it can save a call to a much slower
- * function. Will not work for characters 0x80 and above. It's optimized for
- * min and max to be known at build time.
+/* Returns a pointer to the first HTTP control character found in <ist>, or
+ * NULL if none is present. An HTTP control character is defined as a byte
+ * whose value is between 0x00 and 0x1F included, or equals 0x7F (DEL). Bytes
+ * 0x80 and above are not considered (obs-text). It works exactly like
+ * ist_find_ctl() and only costs two extra operations per word. A byte 0xFF
+ * immediately followed by a byte 0x7E causes a false positive in the fast
+ * path (carry), which is only resolved by the byte-per-byte loop, so the
+ * result remains exact, it's just slower in this case.
  */
-static inline const char *ist_find_range(const struct ist ist, unsigned char min, unsigned char max)
+static inline const char *ist_find_http_ctl(const struct ist ist)
 {
 	const union { unsigned long v; } __attribute__((packed)) *u;
 	const char *curr = (void *)ist.ptr - sizeof(long);
 	const char *last = curr + ist.len;
-	unsigned long l1, l2;
-
-	/* easier with an exclusive boundary */
-	max++;
+	unsigned long l1, l2, l3;
 
 	do {
 		curr += sizeof(long);
 		if (curr > last)
 			break;
 		u = (void *)curr;
-		/* add 0x<min><min><min><min>..<min> then subtract
-		 * 0x<max><max><max><max>..<max> to the value to generate a
-		 * carry in the lower byte if the byte contains a lower value.
-		 * If we generate a bit 7 that was not there, it means the byte
-		 * was min..max.
+		/* subtract 0x202020...20 to the value to generate a carry in
+		 * the lower byte if the byte contains a lower value. If we
+		 * generate a bit 7 that was not there, it means the byte was
+		 * within 0x00..0x1F. l3 is used to add 1 to 0x7F and trigger
+		 * a carry if it is met. 0x80..0xFE do not (masked by l1) but
+		 * 0xFF does due to that +1.
 		 */
-		l2  = u->v;
+		l3  = l2 = u->v;
 		l1  = ~l2 & ((~0UL / 255) * 0x80); /* 0x808080...80 */
-		l2 += (~0UL / 255) * min;          /* 0x<min><min>..<min> */
-		l2 -= (~0UL / 255) * max;          /* 0x<max><max>..<max> */
-	} while ((l1 & l2) == 0);
+		l2 -= (~0UL / 255) * 0x20;         /* 0x202020...20 */
+		l3 += (~0UL / 255) * 0x01;         /* 0x010101...01 */
+	} while ((l1 & (l2 | l3)) == 0);
 
 	last += sizeof(long);
 	if (__builtin_expect(curr < last, 0)) {
 		do {
-			if ((unsigned char)(*curr - min) < (unsigned char)(max - min))
+			if ((unsigned char)*curr < 0x20 || (unsigned char)*curr == 0x7f)
+				return curr;
+			curr++;
+		} while (curr < last);
+	}
+	return NULL;
+}
+
+/* Returns a pointer to the first character from <ist> that belongs to the
+ * range [min:max] inclusive, or NULL if none is present. The function is
+ * optimized for strings having no such chars by processing up to sizeof(long)
+ * bytes at once on architectures supporting efficient unaligned accesses.
+ * Despite this it is not very fast (~0.43 byte/cycle) and should mostly be
+ * used on low match probability when it can save a call to a much slower
+ * function. The range must satisfy min <= max <= 0x7f, but the string may
+ * contain any byte value. It's optimized for min and max to be known at build
+ * time.
+ */
+static inline const char *ist_find_range(const struct ist ist, unsigned char min, unsigned char max)
+{
+	const union { unsigned long v; } __attribute__((packed)) *u;
+	const char *curr = (void *)ist.ptr - sizeof(long);
+	const char *last = curr + ist.len;
+	const unsigned long m = (~0UL / 255) * 0x80; /* 0x808080...80 */
+	const unsigned long l1 = (~0UL / 255) * min; /* 0x<min><min>...<min> */
+	const unsigned long l2 = (~0UL / 255) * max; /* 0x<max><max>...<max> */
+	unsigned long x, r;
+
+	do {
+		curr += sizeof(long);
+		if (curr > last)
+			break;
+		u = (void *)curr;
+		/* Bit 7 of each byte of r is set if the byte may be in the
+		 * range, and the word is then rescanned one byte at a time.
+		 * The word test may only give false positives, never false
+		 * negatives:
+		 *  - (x | m) - <min>: all bytes are >= 0x80 >= min, so no carry
+		 *    propagates to upper bytes and bit 7 reports (b & 0x7f) >= min;
+		 *  - (<max> | m) - x: bytes < 0x80 so bit 7 reports b <= max.
+		 *    Bytes >= 0x80 + max may cause a carry to appear, which
+		 *    will end the loop for per-byte check.
+		 */
+		x = u->v;
+		r = ((x | m) - l1) & ((l2 | m) - x) & m;
+	} while (!r);
+
+	last += sizeof(long);
+	if (__builtin_expect(curr < last, 0)) {
+		do {
+			if ((unsigned char)(*curr - min) <= (unsigned char)(max - min))
+				return curr;
+			curr++;
+		} while (curr < last);
+	}
+	return NULL;
+}
+
+/* Returns a pointer to the first character from <ist> that is outside of the
+ * range [min:max] inclusive, or NULL if none is present. The function is
+ * optimized for strings having no such chars by processing up to sizeof(long)
+ * bytes at once on architectures supporting efficient unaligned accesses.
+ * It requires that (max - min) < 0x80, and does support them being >= 0x80
+ * just like input bytes. It's optimized for min and max to be known at build
+ * time.
+ */
+static inline const char *ist_find_outside(const struct ist ist, unsigned char min, unsigned char max)
+{
+	const union { unsigned long v; } __attribute__((packed)) *u;
+	const char *curr = (void *)ist.ptr - sizeof(long);
+	const char *last = curr + ist.len;
+	unsigned long m  = (~0UL / 255) * 0x80;   /* 0x8080...8080 */
+	unsigned long l1 = ((~0UL / 255) * min);  /* 0x<min><min>...<min>*/
+	unsigned long l2 = ((~0UL / 255) * max);  /* 0x<max><max>...<max>*/
+	unsigned long r;
+
+	do {
+		curr += sizeof(long);
+		if (curr > last)
+			break;
+		u = (void *)curr;
+		r = ((u->v - l1) | (l2 - u->v)) & m;
+		/* now r has 0x80 for each offending byte */
+	} while (!r);
+
+	last += sizeof(long); // we started with last off by this
+	if (__builtin_expect(curr < last, 0)) {
+		do {
+			if ((unsigned char)(*curr - min) > (unsigned char)(max - min))
 				return curr;
 			curr++;
 		} while (curr < last);

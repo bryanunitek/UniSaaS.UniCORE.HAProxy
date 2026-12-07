@@ -40,7 +40,6 @@ extern struct pool_head *resolv_requester_pool;
  */
 #define DNS_MAX_LABEL_SIZE   63
 #define DNS_MAX_NAME_SIZE    255
-#define DNS_MAX_UDP_MESSAGE  65535
 
 /* DNS minimum record size: 1 char + 1 NULL + type + class */
 #define DNS_MIN_RECORD_SIZE  (1 + 1 + 2 + 2)
@@ -53,13 +52,13 @@ extern struct pool_head *resolv_requester_pool;
 #define DNS_MAX_QUERY_RECORDS 1
 
 /* maximum number of answer record in a DNS response */
-#define DNS_MAX_ANSWER_RECORDS ((DNS_MAX_UDP_MESSAGE - DNS_HEADER_SIZE) / DNS_MIN_RECORD_SIZE)
+#define DNS_MAX_ANSWER_RECORDS ((DNS_MAX_MSG_SIZE - DNS_HEADER_SIZE) / DNS_MIN_RECORD_SIZE)
 
 /* size of dns_buffer used to store responses from the buffer
  * dns_buffer is used to store data collected from records found in a response.
  * Before using it, caller will always check that there is at least DNS_MAX_NAME_SIZE bytes
  * available */
-#define DNS_ANALYZE_BUFFER_SIZE DNS_MAX_UDP_MESSAGE + DNS_MAX_NAME_SIZE
+#define DNS_ANALYZE_BUFFER_SIZE (DNS_MAX_MSG_SIZE + DNS_MAX_NAME_SIZE)
 
 /* DNS error messages */
 #define DNS_TOO_LONG_FQDN       "hostname too long"
@@ -84,6 +83,7 @@ extern struct pool_head *resolv_requester_pool;
 #define DNS_RCODE_REFUSED       5       /* query refused */
 
 /* dns flags masks */
+#define DNS_FLAG_RESPONSE       0x8000  /* mask for response (QR) flag */
 #define DNS_FLAG_TRUNCATED      0x0200  /* mask for truncated flag */
 #define DNS_FLAG_REPLYCODE      0x000F  /* mask for reply code */
 
@@ -143,7 +143,7 @@ struct resolv_response {
  */
 struct resolvers {
 	__decl_thread(HA_SPINLOCK_T lock);
-	unsigned int accepted_payload_size; /* maximum payload size we accept for responses */
+	unsigned int accepted_payload_size; /* maximum UDP payload size we announce and accept */
 	int          nb_nameservers;        /* total number of nameservers in a resolvers section */
 	int          resolve_retries;       /* number of retries before giving up */
 	struct {                            /* time to: */
@@ -219,6 +219,7 @@ struct resolv_resolution {
 	int                   try;                 /* current resolution try */
 	int                   nb_queries;          /* count number of queries sent */
 	int                   nb_responses;        /* count number of responses received */
+	int                   nb_tcp_fallback;     /* count TCP fallback responses still outstanding */
 
 	struct resolv_response response;           /* structure hosting the DNS response */
 	struct resolv_query_item response_query_records[DNS_MAX_QUERY_RECORDS]; /* <response> query records */

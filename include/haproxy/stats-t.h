@@ -341,6 +341,9 @@ enum stat_idx_info {
 	ST_I_INF_PATTERNS_ADDED,
 	ST_I_INF_PATTERNS_FREED,
 	ST_I_INF_NBTGROUPS,
+	ST_I_INF_MASTER_ID,
+	ST_I_INF_WORKER_ID,
+	ST_I_INF_FIPS_MODE,
 
 	/* must always be the last one */
 	ST_I_INF_MAX
@@ -495,6 +498,7 @@ enum stat_idx_px {
 	ST_I_PX_REQ_OUT,
 	ST_I_PX_RES_IN,
 	ST_I_PX_RES_OUT,
+	ST_I_PX_CACHE_HINT_HITS,
 	/* must always be the last one */
 	ST_I_PX_MAX
 };

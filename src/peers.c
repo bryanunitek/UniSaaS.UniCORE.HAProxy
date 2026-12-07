@@ -45,7 +45,6 @@
 #include <haproxy/task.h>
 #include <haproxy/thread.h>
 #include <haproxy/time.h>
-#include <haproxy/tools.h>
 #include <haproxy/trace.h>
 
 /***********************************/
@@ -153,6 +152,7 @@ struct peer_prep_params {
 		int use_identifier;
 		int use_timed;
 		struct peer *peer;
+		struct ebpt_node *new_de; /* dict entry newly cached, if any */
 	} updt;
 	struct {
 		struct shared_table *shared_table;
@@ -184,9 +184,6 @@ struct peer_prep_params {
 #define PEER_MSG_STKT_BIT                 7
 #define PEER_MSG_STKT_BIT_MASK         (1 << PEER_MSG_STKT_BIT)
 
-/* The maximum length of an encoded data length. */
-#define PEER_MSG_ENC_LENGTH_MAXLEN    5
-
 /* Minimum 64-bits value encoded with 2 bytes */
 #define PEER_ENC_2BYTES_MIN                                  0xf0 /*               0xf0 (or 240) */
 /* 3 bytes */
@@ -212,8 +209,6 @@ struct peer_prep_params {
 #define PEER_ENC_STOP_BYTE        (1 << PEER_ENC_STOP_BIT)
 /* The left most number of bits set for PEER_ENC_2BYTES_MIN */
 #define PEER_ENC_2BYTES_MIN_BITS  4
-
-#define PEER_MSG_HEADER_LEN               2
 
 #define PEER_STKT_CACHE_MAX_ENTRIES       128
 
@@ -265,20 +260,15 @@ static void peer_session_forceshutdown(struct peer *peer);
 
 static struct ebpt_node *dcache_tx_insert(struct dcache *dc,
                                           struct dcache_tx_entry *i);
+static inline void dcache_tx_cancel(struct dcache *dc, struct ebpt_node *o);
 static inline void flush_dcache(struct peer *peer);
-
-/* trace source and events */
-static void peers_trace(enum trace_level level, uint64_t mask,
-                        const struct trace_source *src,
-                        const struct ist where, const struct ist func,
-                        const void *a1, const void *a2, const void *a3, const void *a4);
 
 static const char *statuscode_str(int statuscode);
 static const char *peer_app_state_str(enum peer_app_state appstate);
 static const char *peer_learn_state_str(enum peer_learn_state learnstate);
 static const char *peer_applet_state_str(int state);
 
-static const struct trace_event peers_trace_events[] = {
+static const struct trace_event peers_trace_events[] __maybe_unused = {
 #define PEERS_EV_SESS_NEW      (1ULL << 0)
 	{ .mask = PEERS_EV_SESS_NEW,     .name = "sess_new",       .desc = "create new peer session" },
 #define PEERS_EV_SESS_END      (1ULL << 1)
@@ -327,6 +317,14 @@ static const struct trace_event peers_trace_events[] = {
 	{ .mask = PEERS_EV_PROTO_CTRL,    .name = "proto_ctrl",    .desc = "protocol control message" },
 	{ }
 };
+
+#if defined(USE_TRACE)
+
+/* trace source and events */
+static void peers_trace(enum trace_level level, uint64_t mask,
+                        const struct trace_source *src,
+                        const struct ist where, const struct ist func,
+                        const void *a1, const void *a2, const void *a3, const void *a4);
 
 static const struct name_desc peers_trace_lockon_args[4] = {
 	/* arg1 */ { /* already used by the appctx */ },
@@ -455,6 +453,8 @@ static void peers_trace(enum trace_level level, uint64_t mask,
 		return;
 }
 
+#endif /* USE_TRACE */
+
 static const char *statuscode_str(int statuscode)
 {
 	switch (statuscode) {
@@ -511,7 +511,7 @@ static const char *peer_learn_state_str(enum peer_learn_state learnstate)
 	}
 }
 
-static const char *peer_applet_state_str(int state)
+static inline const char *peer_applet_state_str(int state)
 {
 	switch (state) {
 	case PEER_SESS_ST_ACCEPT:       return "ACCEPT";
@@ -529,35 +529,6 @@ static const char *peer_applet_state_str(int state)
 	default:                        return "UNKNOWN";
 	}
 }
-
-/* This function encode an uint64 to 'dynamic' length format.
-   The encoded value is written at address *str, and the
-   caller must assure that size after *str is large enough.
-   At return, the *str is set at the next Byte after then
-   encoded integer. The function returns then length of the
-   encoded integer in Bytes */
-int intencode(uint64_t i, char **str) {
-	int idx = 0;
-	unsigned char *msg;
-
-	msg = (unsigned char *)*str;
-	if (i < PEER_ENC_2BYTES_MIN) {
-		msg[0] = (unsigned char)i;
-		*str = (char *)&msg[idx+1];
-		return (idx+1);
-	}
-
-	msg[idx] =(unsigned char)i | PEER_ENC_2BYTES_MIN;
-	i = (i - PEER_ENC_2BYTES_MIN) >> PEER_ENC_2BYTES_MIN_BITS;
-	while (i >= PEER_ENC_STOP_BYTE) {
-		msg[++idx] = (unsigned char)i | PEER_ENC_STOP_BYTE;
-		i = (i - PEER_ENC_STOP_BYTE) >> PEER_ENC_STOP_BIT;
-	}
-	msg[++idx] = (unsigned char)i;
-	*str = (char *)&msg[idx+1];
-	return (idx+1);
-}
-
 
 /* This function returns a decoded 64bits unsigned integer
  * from a varint
@@ -595,7 +566,8 @@ uint64_t intdecode(char **str, char *end)
 	if (i >= PEER_ENC_2BYTES_MIN) {
 		shift = PEER_ENC_2BYTES_MIN_BITS;
 		do {
-			if (msg >= (unsigned char *)end)
+			/* more than 64 bits would be an invalid encoding */
+			if (msg >= (unsigned char *)end || shift >= 64)
 				goto fail;
 			i += (uint64_t)*msg << shift;
 			shift += PEER_ENC_STOP_BIT;
@@ -683,18 +655,34 @@ static inline void peer_set_update_msg_type(char *msg_type, int use_identifier, 
 			*msg_type = PEER_MSG_STKT_INCUPDATE;
 	}
 }
+
+/* Copy <n> bytes from <src> at <*buf>, <end> pointing one byte past the end
+ * of the destination buffer. On success, <*buf> is advanced past the copied
+ * bytes and 1 is returned. Otherwise <*buf> is left unchanged and 0 is
+ * returned.
+ */
+static inline int peer_bufcpy(char **buf, const char *end, const void *src, size_t n)
+{
+	if (end - *buf < n)
+		return 0;
+
+	memcpy(*buf, src, n);
+	*buf += n;
+
+	return 1;
+}
+
 /*
  * This prepare the data update message on the stick session <ts>, <st> is the considered
  * stick table.
  *  <msg> is a buffer of <size> to receive data message content
- * If function returns 0, the caller should consider we were unable to encode this message (TODO:
- * check size)
+ * If function returns 0, the caller should consider we were unable to encode this message.
  */
 int peer_prepare_updatemsg(char *msg, size_t size, struct peer_prep_params *p)
 {
 	uint32_t netinteger;
-	unsigned short datalen;
-	char *cursor, *datamsg;
+	size_t datalen;
+	char *cursor, *datamsg, *msg_end;
 	unsigned int data_type;
 	void *data_ptr;
 	struct stksess *ts;
@@ -711,6 +699,10 @@ int peer_prepare_updatemsg(char *msg, size_t size, struct peer_prep_params *p)
 	use_timed = p->updt.use_timed;
 	peer = p->updt.peer;
 
+	if (size < PEER_MSG_HEADER_LEN + PEER_MSG_ENC_LENGTH_MAXLEN)
+		return 0;
+
+	msg_end = msg + size;
 	cursor = datamsg = msg + PEER_MSG_HEADER_LEN + PEER_MSG_ENC_LENGTH_MAXLEN;
 
 	/* construct message */
@@ -723,32 +715,33 @@ int peer_prepare_updatemsg(char *msg, size_t size, struct peer_prep_params *p)
 	/* encode update identifier if needed */
 	if (use_identifier)  {
 		netinteger = htonl(updateid);
-		memcpy(cursor, &netinteger, sizeof(netinteger));
-		cursor += sizeof(netinteger);
+		if (peer_bufcpy(&cursor, msg_end, &netinteger, sizeof(netinteger)) == 0)
+			return 0;
 	}
 
 	if (use_timed) {
 		netinteger = htonl(tick_remain(now_ms, ts->expire));
-		memcpy(cursor, &netinteger, sizeof(netinteger));
-		cursor += sizeof(netinteger);
+		if (peer_bufcpy(&cursor, msg_end, &netinteger, sizeof(netinteger)) == 0)
+			return 0;
 	}
 
 	/* encode the key */
 	if (st->table->type == SMP_T_STR) {
 		int stlen = strlen((char *)ts->key.key);
 
-		intencode(stlen, &cursor);
-		memcpy(cursor, ts->key.key, stlen);
-		cursor += stlen;
+		if (encode_varint(stlen, &cursor, msg_end) == -1 ||
+		    peer_bufcpy(&cursor, msg_end, ts->key.key, stlen) == 0)
+			return 0;
 	}
 	else if (st->table->type == SMP_T_SINT) {
 		netinteger = htonl(read_u32(ts->key.key));
-		memcpy(cursor, &netinteger, sizeof(netinteger));
-		cursor += sizeof(netinteger);
+
+		if (peer_bufcpy(&cursor, msg_end, &netinteger, sizeof(netinteger)) == 0)
+			return 0;
 	}
 	else {
-		memcpy(cursor, ts->key.key, st->table->key_size);
-		cursor += st->table->key_size;
+		if (peer_bufcpy(&cursor, msg_end, ts->key.key, st->table->key_size) == 0)
+			return 0;
 	}
 
 	HA_RWLOCK_RDLOCK(STK_SESS_LOCK, &ts->lock);
@@ -770,7 +763,8 @@ int peer_prepare_updatemsg(char *msg, size_t size, struct peer_prep_params *p)
 
 					do {
 						data = stktable_data_cast(data_ptr, std_t_sint);
-						intencode(data, &cursor);
+						if (encode_varint(data, &cursor, msg_end) == -1)
+							goto too_long;
 
 						data_ptr = stktable_data_ptr_idx(st->table, ts, data_type, ++idx);
 					} while(data_ptr);
@@ -781,7 +775,8 @@ int peer_prepare_updatemsg(char *msg, size_t size, struct peer_prep_params *p)
 
 					do {
 						data = stktable_data_cast(data_ptr, std_t_uint);
-						intencode(data, &cursor);
+						if (encode_varint(data, &cursor, msg_end) == -1)
+							goto too_long;
 
 						data_ptr = stktable_data_ptr_idx(st->table, ts, data_type, ++idx);
 					} while(data_ptr);
@@ -792,7 +787,8 @@ int peer_prepare_updatemsg(char *msg, size_t size, struct peer_prep_params *p)
 
 					do {
 						data = stktable_data_cast(data_ptr, std_t_ull);
-						intencode(data, &cursor);
+						if (encode_varint(data, &cursor, msg_end) == -1)
+							goto too_long;
 
 						data_ptr = stktable_data_ptr_idx(st->table, ts, data_type, ++idx);
 					} while(data_ptr);
@@ -803,9 +799,10 @@ int peer_prepare_updatemsg(char *msg, size_t size, struct peer_prep_params *p)
 
 					do {
 						frqp = &stktable_data_cast(data_ptr, std_t_frqp);
-						intencode((unsigned int)(now_ms - frqp->curr_tick), &cursor);
-						intencode(frqp->curr_ctr, &cursor);
-						intencode(frqp->prev_ctr, &cursor);
+						if (encode_varint((unsigned int)(now_ms - frqp->curr_tick), &cursor, msg_end) == -1 ||
+							encode_varint(frqp->curr_ctr, &cursor, msg_end) == -1 ||
+							encode_varint(frqp->prev_ctr, &cursor, msg_end) == -1)
+							goto too_long;
 
 						data_ptr = stktable_data_ptr_idx(st->table, ts, data_type, ++idx);
 					} while(data_ptr);
@@ -823,30 +820,38 @@ int peer_prepare_updatemsg(char *msg, size_t size, struct peer_prep_params *p)
 					int data;
 
 					data = stktable_data_cast(data_ptr, std_t_sint);
-					intencode(data, &cursor);
+					if (encode_varint(data, &cursor, msg_end) == -1)
+						goto too_long;
+
 					break;
 				}
 				case STD_T_UINT: {
 					unsigned int data;
 
 					data = stktable_data_cast(data_ptr, std_t_uint);
-					intencode(data, &cursor);
+					if (encode_varint(data, &cursor, msg_end) == -1)
+						goto too_long;
+
 					break;
 				}
 				case STD_T_ULL: {
 					unsigned long long data;
 
 					data = stktable_data_cast(data_ptr, std_t_ull);
-					intencode(data, &cursor);
+					if (encode_varint(data, &cursor, msg_end) == -1)
+						goto too_long;
+
 					break;
 				}
 				case STD_T_FRQP: {
 					struct freq_ctr *frqp;
 
 					frqp = &stktable_data_cast(data_ptr, std_t_frqp);
-					intencode((unsigned int)(now_ms - frqp->curr_tick), &cursor);
-					intencode(frqp->curr_ctr, &cursor);
-					intencode(frqp->prev_ctr, &cursor);
+					if (encode_varint((unsigned int)(now_ms - frqp->curr_tick), &cursor, msg_end) == -1 ||
+					    encode_varint(frqp->curr_ctr, &cursor, msg_end) == -1 ||
+					    encode_varint(frqp->prev_ctr, &cursor, msg_end) == -1)
+						goto too_long;
+
 					break;
 				}
 				case STD_T_DICT: {
@@ -860,7 +865,8 @@ int peer_prepare_updatemsg(char *msg, size_t size, struct peer_prep_params *p)
 					de = stktable_data_cast(data_ptr, std_t_dict);
 					if (!de) {
 						/* No entry */
-						intencode(0, &cursor);
+						if (encode_varint(0, &cursor, msg_end) == -1)
+							goto too_long;
 						break;
 					}
 
@@ -871,24 +877,39 @@ int peer_prepare_updatemsg(char *msg, size_t size, struct peer_prep_params *p)
 						if (cde.id + 1 >= PEER_ENC_2BYTES_MIN)
 							break;
 						/* Encode the length of the remaining data -> 1 */
-						intencode(1, &cursor);
+						if (encode_varint(1, &cursor, msg_end) == -1)
+							goto too_long;
+
 						/* Encode the cache entry ID */
-						intencode(cde.id + 1, &cursor);
+						if (encode_varint(cde.id + 1, &cursor, msg_end) == -1)
+							goto too_long;
 					}
 					else {
+						/* new entry in the cache, to be removed if the message is not sent */
+						p->updt.new_de = cached_de;
 						/* Leave enough room to encode the remaining data length. */
+						if (msg_end - cursor < PEER_MSG_ENC_LENGTH_MAXLEN)
+							goto too_long;
+
 						end = beg = cursor + PEER_MSG_ENC_LENGTH_MAXLEN;
 						/* Encode the dictionary entry key */
-						intencode(cde.id + 1, &end);
+						if (encode_varint(cde.id + 1, &end, msg_end) == -1)
+							goto too_long;
+
 						/* Encode the length of the dictionary entry data */
 						value_len = de->len;
-						intencode(value_len, &end);
+						if (encode_varint(value_len, &end, msg_end) == -1)
+							goto too_long;
+
 						/* Copy the data */
-						memcpy(end, de->value.key, value_len);
-						end += value_len;
+						if (peer_bufcpy(&end, msg_end, de->value.key, value_len) == 0)
+							goto too_long;
+
 						/* Encode the length of the data */
 						data_len = end - beg;
-						intencode(data_len, &cursor);
+						if (encode_varint(data_len, &cursor, msg_end) == -1)
+							goto too_long;
+
 						memmove(cursor, beg, data_len);
 						cursor += data_len;
 					}
@@ -906,54 +927,68 @@ int peer_prepare_updatemsg(char *msg, size_t size, struct peer_prep_params *p)
 	msg[0] = PEER_MSG_CLASS_STICKTABLE;
 	peer_set_update_msg_type(&msg[1], use_identifier, use_timed);
 	cursor = &msg[2];
-	intencode(datalen, &cursor);
+	if (encode_varint(datalen, &cursor, msg_end) == -1)
+		return 0;
 
 	/* move data after header */
 	memmove(cursor, datamsg, datalen);
 
 	/* return header size + data_len */
 	return (cursor - msg) + datalen;
+
+ too_long:
+	HA_RWLOCK_RDUNLOCK(STK_SESS_LOCK, &ts->lock);
+	return 0;
 }
 
 /*
  * This prepare the switch table message to targeted share table <st>.
  *  <msg> is a buffer of <size> to receive data message content
- * If function returns 0, the caller should consider we were unable to encode this message (TODO:
- * check size)
+ * If function returns 0, the caller should consider we were unable to encode this message.
  */
 static int peer_prepare_switchmsg(char *msg, size_t size, struct peer_prep_params *params)
 {
 	int len;
-	unsigned short datalen;
+	size_t datalen;
 	struct buffer *chunk;
-	char *cursor, *datamsg, *chunkp, *chunkq;
+	char *cursor, *end, *datamsg, *chunkp, *chunkq, *chunk_end;
 	uint64_t data = 0;
 	unsigned int data_type;
 	struct shared_table *st;
 
 	st = params->swtch.shared_table;
-	cursor = datamsg = msg + PEER_MSG_HEADER_LEN + PEER_MSG_ENC_LENGTH_MAXLEN;
 
+	if (size < PEER_MSG_HEADER_LEN + PEER_MSG_ENC_LENGTH_MAXLEN)
+		return 0;
+
+	cursor = datamsg = msg + PEER_MSG_HEADER_LEN + PEER_MSG_ENC_LENGTH_MAXLEN;
+	end = msg + size;
 	/* Encode data */
 
 	/* encode local id */
-	intencode(st->local_id, &cursor);
+	if (encode_varint(st->local_id, &cursor, end) == -1)
+		return 0;
 
 	/* encode table name */
 	len = strlen(st->table->nid);
-	intencode(len, &cursor);
-	memcpy(cursor, st->table->nid, len);
-	cursor += len;
+	if (encode_varint(len, &cursor, end) == -1)
+		return 0;
+
+	if (peer_bufcpy(&cursor, end, st->table->nid, len) == 0)
+		return 0;
 
 	/* encode table type */
 
-	intencode(peer_net_key_type[st->table->type], &cursor);
+	if (encode_varint(peer_net_key_type[st->table->type], &cursor, end) == -1)
+		return 0;
 
 	/* encode table key size */
-	intencode(st->table->key_size, &cursor);
+	if (encode_varint(st->table->key_size, &cursor, end) == -1)
+		return 0;
 
 	chunk = get_trash_chunk();
 	chunkp = chunkq = chunk->area;
+	chunk_end = chunk->area + chunk->size;
 	/* encode available known data types in table */
 	for (data_type = 0 ; data_type < STKTABLE_DATA_TYPES ; data_type++) {
 		if (st->table->data_ofs[data_type]) {
@@ -986,40 +1021,47 @@ static int peer_prepare_switchmsg(char *msg, size_t size, struct peer_prep_param
 				/* This is an array type so we first encode
 				 * the data_type itself to prefix parameters
 				 */
-				intencode(data_type, &chunkq);
+				if (encode_varint(data_type, &chunkq, chunk_end) == -1)
+					return 0;
 
 				/* We encode the first parameter which is
 				 * the number of elements of this array
 				 */
-				intencode(st->table->data_nbelem[data_type], &chunkq);
+				if (encode_varint(st->table->data_nbelem[data_type], &chunkq, chunk_end) == -1)
+					return 0;
 
 				/* for array of freq counters, there is an additional
 				 * period parameter to encode
 				 */
-				if (stktable_data_types[data_type].std_type == STD_T_FRQP)
-					intencode(st->table->data_arg[data_type].u, &chunkq);
+				if (stktable_data_types[data_type].std_type == STD_T_FRQP &&
+				    encode_varint(st->table->data_arg[data_type].u, &chunkq, chunk_end) == -1)
+					return 0;
 			}
 			else if (stktable_data_types[data_type].std_type == STD_T_FRQP) {
 				/* this datatype is a simple freq counter not part
 				 * of an array. We encode the data_type itself
 				 * to prefix the 'period' parameter
 				 */
-				intencode(data_type, &chunkq);
-				intencode(st->table->data_arg[data_type].u, &chunkq);
+				if (encode_varint(data_type, &chunkq, chunk_end) == -1 ||
+				    encode_varint(st->table->data_arg[data_type].u, &chunkq, chunk_end) == -1)
+					return 0;
 			}
 			/* set the bit corresponding to stored data type */
 			data |= 1ULL << data_type;
 		}
 	}
-	intencode(data, &cursor);
+
+	if (encode_varint(data, &cursor, end) == -1)
+		return 0;
 
 	/* Encode stick-table entries duration. */
-	intencode(st->table->expire, &cursor);
+	if (encode_varint(st->table->expire, &cursor, end) == -1)
+		return 0;
 
 	if (chunkq > chunkp) {
 		chunk->data = chunkq - chunkp;
-		memcpy(cursor, chunk->area, chunk->data);
-		cursor += chunk->data;
+		if (peer_bufcpy(&cursor, end, chunk->area, chunk->data) == 0)
+			return 0;
 	}
 
 	/* Compute datalen */
@@ -1029,7 +1071,8 @@ static int peer_prepare_switchmsg(char *msg, size_t size, struct peer_prep_param
 	msg[0] = PEER_MSG_CLASS_STICKTABLE;
 	msg[1] = PEER_MSG_STKT_DEFINE;
 	cursor = &msg[2];
-	intencode(datalen, &cursor);
+	if (encode_varint(datalen, &cursor, end) == -1)
+		return 0;
 
 	/* move data after header */
 	memmove(cursor, datamsg, datalen);
@@ -1042,23 +1085,28 @@ static int peer_prepare_switchmsg(char *msg, size_t size, struct peer_prep_param
  * This prepare the acknowledge message on the stick session <ts>, <st> is the considered
  * stick table.
  *  <msg> is a buffer of <size> to receive data message content
- * If function returns 0, the caller should consider we were unable to encode this message (TODO:
- * check size)
+ * If function returns 0, the caller should consider we were unable to encode this message.
  */
 static int peer_prepare_ackmsg(char *msg, size_t size, struct peer_prep_params *p)
 {
 	unsigned short datalen;
-	char *cursor, *datamsg;
+	char *cursor, *datamsg, *end;
 	uint32_t netinteger;
 	struct shared_table *st;
 
+	if (size < PEER_MSG_HEADER_LEN + PEER_MSG_ENC_LENGTH_MAXLEN)
+		return 0;
+
 	cursor = datamsg = msg + PEER_MSG_HEADER_LEN + PEER_MSG_ENC_LENGTH_MAXLEN;
+	end = msg + size;
 
 	st = p->ack.shared_table;
-	intencode(st->remote_id, &cursor);
+	if (encode_varint(st->remote_id, &cursor, end) == -1)
+		return 0;
+
 	netinteger = htonl(st->last_get);
-	memcpy(cursor, &netinteger, sizeof(netinteger));
-	cursor += sizeof(netinteger);
+	if (peer_bufcpy(&cursor, end, &netinteger, sizeof(netinteger)) == 0)
+		return 0;
 
 	/* Compute datalen */
 	datalen = (cursor - datamsg);
@@ -1067,7 +1115,8 @@ static int peer_prepare_ackmsg(char *msg, size_t size, struct peer_prep_params *
 	msg[0] = PEER_MSG_CLASS_STICKTABLE;
 	msg[1] = PEER_MSG_STKT_ACK;
 	cursor = &msg[2];
-	intencode(datalen, &cursor);
+	if (encode_varint(datalen, &cursor, end) == -1)
+		return 0;
 
 	/* move data after header */
 	memmove(cursor, datamsg, datalen);
@@ -1082,6 +1131,7 @@ static int peer_prepare_ackmsg(char *msg, size_t size, struct peer_prep_params *
 void __peer_session_deinit(struct peer *peer)
 {
 	struct peers *peers = peer->peers;
+	struct shared_table *st;
 	int thr;
 
 	if (!peers || !peer->appctx)
@@ -1101,8 +1151,16 @@ void __peer_session_deinit(struct peer *peer)
 	peer->remote_table = peer->last_local_table = peer->stop_local_table = NULL;
 	peer->appctx = NULL;
 
-        /* reset teaching flags to 0 */
-        peer->flags &= ~PEER_TEACH_FLAGS;
+	/* table definitions received from the peer are only valid for the
+	 * session's duration.
+	 */
+	for (st = peer->tables; st; st = st->next) {
+		st->remote_id = 0;
+		st->remote_data = 0;
+	}
+
+	/* reset teaching and alive flags */
+        peer->flags &= ~(PEER_TEACH_FLAGS|PEER_F_ALIVE);
 
 	/* Mark the peer as stopping and wait for the sync task */
 	peer->flags |= PEER_F_WAIT_SYNCTASK_ACK;
@@ -1145,6 +1203,17 @@ static int peer_session_init(struct appctx *appctx)
  out_free_addr:
 	sockaddr_free(&addr);
  out_error:
+	/* the appctx will be freed without calling the release callback, so
+	 * the peer must forget it, otherwise it would keep a dangling pointer
+	 * and would never try to reconnect.
+	 */
+	HA_SPIN_LOCK(PEER_LOCK, &peer->lock);
+	if (peer->appctx == appctx) {
+		peer->appctx = NULL;
+		HA_ATOMIC_DEC(&peer->peers->applet_count[tid]);
+	}
+	HA_SPIN_UNLOCK(PEER_LOCK, &peer->lock);
+	task_wakeup(peer->peers->sync_task, TASK_WOKEN_MSG);
 	TRACE_ERROR("peer session init failed", PEERS_EV_SESS_NEW|PEERS_EV_SESS_END|PEERS_EV_SESS_ERR, NULL, peer);
 	return -1;
 }
@@ -1165,7 +1234,6 @@ static void peer_session_release(struct appctx *appctx)
 		HA_SPIN_LOCK(PEER_LOCK, &peer->lock);
 		if (peer->appctx == appctx)
 			__peer_session_deinit(peer);
-		peer->flags &= ~PEER_F_ALIVE;
 		HA_SPIN_UNLOCK(PEER_LOCK, &peer->lock);
 		TRACE_STATE("peer session released", PEERS_EV_SESS_END, appctx, peer);
 	}
@@ -1375,9 +1443,19 @@ static inline int peer_send_updatemsg(struct shared_table *st, struct appctx *ap
 			.peer = appctx->svcctx,
 		},
 	};
+	int ret;
 
 	TRACE_PROTO("send update message", PEERS_EV_SESS_IO|PEERS_EV_TX_MSG|PEERS_EV_PROTO_UPDATE, appctx, NULL, st);
-	return peer_send_msg(appctx, peer_prepare_updatemsg, &p);
+	ret = peer_send_msg(appctx, peer_prepare_updatemsg, &p);
+
+	/* If the message was not emitted, a dictionary entry which was newly
+	 * inserted in the TX cache while building it must be removed from
+	 * there, otherwise the next attempt would only send its ID and the
+	 * peer would never learn its value.
+	 */
+	if (ret <= 0 && p.updt.new_de)
+		dcache_tx_cancel(p.updt.peer->dcache, p.updt.new_de);
+	return ret;
 }
 
 /*
@@ -1817,12 +1895,13 @@ int peer_treat_updatemsg(struct appctx *appctx, struct peer *p, int updt, int ex
 
 		memcpy(&update, *msg_cur, sizeof(update));
 		*msg_cur += sizeof(update);
+		update = ntohl(update);
 	}
 	else
 		update = st->last_get + 1;
 
 	if (p->learnstate != PEER_LR_ST_PROCESSING)
-		st->last_get = htonl(update);
+		st->last_get = update;
 
 	if (exp) {
 		size_t expire_sz = sizeof expire;
@@ -1835,8 +1914,10 @@ int peer_treat_updatemsg(struct appctx *appctx, struct peer *p, int updt, int ex
 		memcpy(&expire, *msg_cur, expire_sz);
 		*msg_cur += expire_sz;
 		expire = ntohl(expire);
-		/* Protocol contains expire in MS, check if value is less than table config */
-		if (expire > table->expire)
+		/* Protocol contains expire in MS, check if value is less than
+		 * table config. It's unsigned on the wire.
+		 */
+		if ((uint)expire > (uint)table->expire)
 			expire = table->expire;
 		/* the rest of the code considers expire as ticks and not MS */
 		expire = MS_TO_TICKS(expire);
@@ -1858,6 +1939,8 @@ int peer_treat_updatemsg(struct appctx *appctx, struct peer *p, int updt, int ex
 		}
 
 		to_store = MIN(to_read, table->key_size - 1);
+		if (to_store + table->proto_size > global.tune.bufsize)
+			to_store = global.tune.bufsize - table->proto_size;
 		if (*msg_cur + to_store > msg_end) {
 			TRACE_ERROR("malformed update message: invalid string (too big)", PEERS_EV_SESS_IO|PEERS_EV_RX_MSG|PEERS_EV_PROTO_ERR, appctx, p, st);
 			goto malformed_free_newts;
@@ -2286,7 +2369,8 @@ static inline int peer_treat_switchmsg(struct appctx *appctx, struct peer *p,
 
 	p->remote_table = NULL;
 	for (st = p->tables; st; st = st->next) {
-		if (st->remote_id == table_id) {
+		/* 0 is the ID of tables not defined by the peer */
+		if (table_id && st->remote_id == table_id) {
 			p->remote_table = st;
 			TRACE_PRINTF(TRACE_LEVEL_DEVELOPER, PEERS_EV_PROTO_SWITCH, appctx, p, NULL, NULL,
 				     "table switch message successfully process (table=%s)", st->table->id);
@@ -2364,6 +2448,7 @@ static inline int peer_treat_definemsg(struct appctx *appctx, struct peer *p,
 	}
 
 	if (table_type < 0 || table_type >= PEER_KT_TYPES) {
+		p->remote_table = NULL;
 		TRACE_PROTO("ignore table definition message: unknown table type", PEERS_EV_SESS_IO|PEERS_EV_RX_MSG|PEERS_EV_PROTO_DEF, appctx, p);
 		goto ignore_msg;
 	}
@@ -2751,6 +2836,7 @@ int peer_send_msgs(struct appctx *appctx,
 		struct shared_table *st;
 		struct shared_table *last_local_table;
 		int updates = 0;
+		int resync_state;
 
 		last_local_table = peer->last_local_table;
 		if (!last_local_table)
@@ -2759,6 +2845,7 @@ int peer_send_msgs(struct appctx *appctx,
 			peer->stop_local_table = last_local_table;
 		st = peer->stop_local_table->next;
 
+		resync_state = HA_ATOMIC_LOAD(&peers->flags) & PEERS_RESYNC_STATEMASK;
 		while (1) {
 			if (!st)
 				st = peer->tables;
@@ -2781,7 +2868,17 @@ int peer_send_msgs(struct appctx *appctx,
 					repl = -1;
 					goto end;
 				}
-				must_send = (peer->learnstate == PEER_LR_ST_NOTASSIGNED) && (st->last_pushed != st->table->localupdate);
+				/* A reloaded process must not push anything before
+				 * it has learnt its tables, or the values it
+				 * counted meanwhile overwrite the counters of the
+				 * other peers, which then continue from them and
+				 * lose their history. An instance started on its
+				 * own (cold start, no old process to learn from)
+				 * keeps pushing immediately.
+				 */
+				must_send = (peer->learnstate == PEER_LR_ST_NOTASSIGNED) &&
+				            (!nb_oldpids || resync_state == PEERS_RESYNC_FINISHED) &&
+				            (st->last_pushed != st->table->localupdate);
 				HA_RWLOCK_RDUNLOCK(STK_TABLE_UPDT_LOCK, &st->table->updt_lock);
 
 				if (must_send) {
@@ -3056,7 +3153,6 @@ void peer_io_handler(struct appctx *appctx)
 	while (1) {
 		prev_state = appctx->st0;
 switchstate:
-		maj_ver = min_ver = (unsigned int)-1;
 		switch(appctx->st0) {
 			case PEER_SESS_ST_ACCEPT:
 				prev_state = appctx->st0;
@@ -3073,6 +3169,10 @@ switchstate:
 					goto switchstate;
 				}
 
+				/* st1 holds the minor version in GETHOST/GETPEER,
+				 * or the status code in EXIT.
+				 */
+				appctx->st1 = min_ver;
 				appctx->st0 = PEER_SESS_ST_GETHOST;
 				__fallthrough;
 			case PEER_SESS_ST_GETHOST:
@@ -3118,18 +3218,20 @@ switchstate:
 					curpeer->heartbeat = TICK_ETERNITY;
 					curpeer->coll++;
 				}
-				if (maj_ver != (unsigned int)-1 && min_ver != (unsigned int)-1) {
-					if (min_ver == PEER_DWNGRD_MINOR_VER) {
-						curpeer->flags |= PEER_F_DWNGRD;
-					}
-					else {
-						curpeer->flags &= ~PEER_F_DWNGRD;
-					}
-				}
+				if (appctx->st1 == PEER_DWNGRD_MINOR_VER)
+					curpeer->flags |= PEER_F_DWNGRD;
+				else
+					curpeer->flags &= ~PEER_F_DWNGRD;
+				appctx->st1 = 0;
 				curpeer->appctx = appctx;
 				curpeer->flags |= PEER_F_ALIVE;
 				appctx->svcctx = curpeer;
 				appctx->st0 = PEER_SESS_ST_SENDSUCCESS;
+				/* peer_session_create() accounts outgoing sessions,
+				 * while __peer_session_deinit() releases the counter
+				 * for every session, so account this incoming one too.
+				 */
+				HA_ATOMIC_INC(&curpeer->peers->applet_count[tid]);
 				_HA_ATOMIC_INC(&active_peers);
 			}
 			__fallthrough;
@@ -3423,12 +3525,7 @@ void peers_setup_frontend(struct proxy *fe)
 {
 	fe->mode = PR_MODE_PEERS;
 	fe->maxconn = 0;
-	fe->conn_retries = CONN_RETRIES; /* FIXME ignored since 91e785ed
-	                                  * ("MINOR: stream: Rely on a per-stream max connection retries value")
-	                                  * If this is really expected this should be set on the stream directly
-	                                  * because the proxy is not part of the main proxy list and thus
-	                                  * lacks the required post init for this setting to be considered
-	                                  */
+	fe->conn_retries = CONN_RETRIES;
 	fe->timeout.connect = MS_TO_TICKS(1000);
 	fe->timeout.client = MS_TO_TICKS(5000);
 	fe->timeout.server = MS_TO_TICKS(5000);
@@ -3720,7 +3817,7 @@ static void __process_running_peer_sync(struct task *task, struct peers *peers, 
 							 * come back to send heartbeat messages or to reconnect.
 							 */
 							TRACE_DEVEL("wakeup peer session to send update", PEERS_EV_SESS_WAKE, NULL, peer);
-							task->expire = tick_first(peer->reconnect, peer->heartbeat);
+							task->expire = tick_first(task->expire, tick_first(peer->reconnect, peer->heartbeat));
 							appctx_wakeup(peer->appctx);
 							break;
 						}
@@ -3753,7 +3850,7 @@ static void __process_running_peer_sync(struct task *task, struct peers *peers, 
 							TRACE_DEVEL("wakeup peer session to send heartbeat message", PEERS_EV_SESS_WAKE, NULL, peer);
 							appctx_wakeup(peer->appctx);
 						}
-						task->expire = tick_first(peer->reconnect, peer->heartbeat);
+						task->expire = tick_first(task->expire, tick_first(peer->reconnect, peer->heartbeat));
 					}
 				}
 				/* else do nothing */
@@ -3789,7 +3886,6 @@ static void __process_stopping_peer_sync(struct task *task, struct peers *peers,
 {
 	struct peer *peer;
 	struct shared_table *st;
-	static int dont_stop = 0;
 
 	/* For each peer */
 	for (peer = peers->remote; peer; peer = peer->next) {
@@ -3804,7 +3900,7 @@ static void __process_stopping_peer_sync(struct task *task, struct peers *peers,
 		 */
 		peer->flags &= ~PEER_F_WAIT_SYNCTASK_ACK;
 
-		if ((state & TASK_WOKEN_SIGNAL) && !dont_stop) {
+		if ((state & TASK_WOKEN_SIGNAL) && !peers->dont_stop) {
 			/* we're killing a connection, we must apply a random delay before
 			 * retrying otherwise the other end will do the same and we can loop
 			 * for a while.
@@ -3821,10 +3917,10 @@ static void __process_stopping_peer_sync(struct task *task, struct peers *peers,
 
 	/* We've just received the signal */
 	if (state & TASK_WOKEN_SIGNAL) {
-		if (!dont_stop) {
+		if (!peers->dont_stop) {
 			/* add DO NOT STOP flag if not present */
 			_HA_ATOMIC_INC(&jobs);
-			dont_stop = 1;
+			peers->dont_stop = 1;
 
 			/* Set resync timeout for the local peer and request a immediate reconnect */
 			peers->resync_timeout = tick_add(now_ms, MS_TO_TICKS(PEER_RESYNC_TIMEOUT));
@@ -3835,10 +3931,10 @@ static void __process_stopping_peer_sync(struct task *task, struct peers *peers,
 	peer = peers->local;
 	HA_SPIN_LOCK(PEER_LOCK, &peer->lock);
 	if (peer->flags & PEER_F_LOCAL_TEACH_COMPLETE) {
-		if (dont_stop) {
+		if (peers->dont_stop) {
 			/* resync of new process was complete, current process can die now */
 			_HA_ATOMIC_DEC(&jobs);
-			dont_stop = 0;
+			peers->dont_stop = 0;
 			for (st = peer->tables; st ; st = st->next)
 				HA_ATOMIC_DEC(&st->table->refcnt);
 		}
@@ -3868,17 +3964,17 @@ static void __process_stopping_peer_sync(struct task *task, struct peers *peers,
 			}
 			else  {
 				/* connect to the local peer if we must push a local sync */
-				if (dont_stop) {
+				if (peers->dont_stop) {
 					peer_session_create(peers, peer);
 				}
 			}
 		}
 		else {
 			/* Other error cases */
-			if (dont_stop) {
+			if (peers->dont_stop) {
 				/* unable to resync new process, current process can die now */
 				_HA_ATOMIC_DEC(&jobs);
-				dont_stop = 0;
+				peers->dont_stop = 0;
 				for (st = peer->tables; st ; st = st->next)
 					HA_ATOMIC_DEC(&st->table->refcnt);
 			}
@@ -4084,6 +4180,19 @@ static struct ebpt_node *dcache_tx_insert(struct dcache *dc, struct dcache_tx_en
 	dc_tx->lru_key = (dc_tx->lru_key + 1) & (dc->max_entries - 1);
 
 	return o;
+}
+
+/*
+ * Remove from <dc> cache part used upon transmission the <o> entry which was
+ * just returned by dcache_tx_insert() as a new entry, because the message
+ * carrying its value could not be sent. The slot is simply left empty.
+ */
+static inline void dcache_tx_cancel(struct dcache *dc, struct ebpt_node *o)
+{
+	ebpt_delete(o);
+	o->key = NULL;
+	if (dc->tx->prev_lookup == o)
+		dc->tx->prev_lookup = NULL;
 }
 
 /*

@@ -48,7 +48,6 @@
 #include <haproxy/sock_inet.h>
 #include <haproxy/task.h>
 #include <haproxy/thread.h>
-#include <haproxy/tools.h>
 
 /* per-thread quic datagram handlers */
 struct quic_dghdlr *quic_dghdlrs;
@@ -63,6 +62,7 @@ static int quic_bind_listener(struct listener *listener, char *errmsg, int errle
 static int quic_connect_server(struct connection *conn, int flags);
 static void quic_enable_listener(struct listener *listener);
 static void quic_disable_listener(struct listener *listener);
+static void quic_unbind_listener(struct listener *listener);
 static int quic_bind_tid_prep(struct connection *conn, int new_tid);
 static void quic_bind_tid_commit(struct connection *conn);
 static void quic_bind_tid_reset(struct connection *conn);
@@ -78,7 +78,7 @@ struct protocol proto_quic4 = {
 	.enable         = quic_enable_listener,
 	.disable        = quic_disable_listener,
 	.add            = default_add_listener,
-	.unbind         = default_unbind_listener,
+	.unbind         = quic_unbind_listener,
 	.suspend        = default_suspend_listener,
 	.resume         = default_resume_listener,
 	.accept_conn    = quic_sock_accept_conn,
@@ -123,7 +123,7 @@ struct protocol proto_quic6 = {
 	.enable         = quic_enable_listener,
 	.disable        = quic_disable_listener,
 	.add            = default_add_listener,
-	.unbind         = default_unbind_listener,
+	.unbind         = quic_unbind_listener,
 	.suspend        = default_suspend_listener,
 	.resume         = default_resume_listener,
 	.accept_conn    = quic_sock_accept_conn,
@@ -286,15 +286,12 @@ int quic_connect_server(struct connection *conn, int flags)
 	struct sockaddr_storage *addr, saddr;
 	struct quic_conn *qc = conn->handle.qc;
 	socklen_t saddr_len;
+	int local_port = 0;
 
 	BUG_ON(qc->fd != -1);
 	BUG_ON(!conn->dst);
 
 	switch (obj_type(conn->target)) {
-	case OBJ_TYPE_PROXY:
-		be = __objt_proxy(conn->target);
-		srv = NULL;
-		break;
 	case OBJ_TYPE_SERVER:
 		srv = __objt_server(conn->target);
 		be = srv->proxy;
@@ -314,7 +311,7 @@ int quic_connect_server(struct connection *conn, int flags)
 	 * - server-specific at first
 	 * - proxy-specific next
 	 */
-	if (srv && srv->conn_src.opts & CO_SRC_BIND)
+	if (srv->conn_src.opts & CO_SRC_BIND)
 		src = &srv->conn_src;
 	else if (be->conn_src.opts & CO_SRC_BIND)
 		src = &be->conn_src;
@@ -357,21 +354,22 @@ int quic_connect_server(struct connection *conn, int flags)
 				/* note: in case of retry, we may have to release a previously
 				 * allocated port, hence this loop's construct.
 				 */
-				port_range_release_port(fdinfo[fd].port_range, fdinfo[fd].local_port);
-				fdinfo[fd].port_range = NULL;
+				port_range_release_port(src->sport_range, local_port);
+				local_port = 0;
+				qc->sport_range = NULL;
 
 				if (!attempts)
 					break;
 				attempts--;
 
-				fdinfo[fd].local_port = port_range_alloc_port(src->sport_range);
-				if (!fdinfo[fd].local_port) {
+				local_port = port_range_alloc_port(src->sport_range);
+				if (!local_port) {
 					conn->err_code = CO_ER_PORT_RANGE;
 					break;
 				}
 
-				fdinfo[fd].port_range = src->sport_range;
-				set_host_port(&sa, fdinfo[fd].local_port);
+				set_host_port(&sa, local_port);
+				qc->sport_range = src->sport_range;
 
 				ret = quic_bind_socket(fd, flags, &sa, conn->src);
 				if (ret != 0)
@@ -389,8 +387,7 @@ int quic_connect_server(struct connection *conn, int flags)
 		}
 
 		if (unlikely(ret != 0)) {
-			port_range_release_port(fdinfo[fd].port_range, fdinfo[fd].local_port);
-			fdinfo[fd].port_range = NULL;
+			port_range_release_port(src->sport_range, local_port);
 			close(fd);
 
 			if (ret == 1) {
@@ -419,8 +416,7 @@ int quic_connect_server(struct connection *conn, int flags)
 
 	addr = (conn->flags & CO_FL_SOCKS4) ? &srv->socks4_addr : conn->dst;
 	if (connect(fd, (const struct sockaddr *)addr, get_addr_len(addr)) == -1) {
-		port_range_release_port(fdinfo[fd].port_range, fdinfo[fd].local_port);
-		fdinfo[fd].port_range = NULL;
+		port_range_release_port(src ? src->sport_range : NULL, local_port);
 		close(fd);
 		conn->flags |= CO_FL_ERROR;
 		return SF_ERR_SRVCL;
@@ -437,6 +433,8 @@ int quic_connect_server(struct connection *conn, int flags)
 	fd_want_recv(fd);
 
 	conn_ctrl_init(conn);
+	if (local_port != 0)
+		_HA_ATOMIC_OR(&fdtab[fd].state, FD_HAS_PORT);
 	return SF_ERR_NONE;  /* connection is OK */
 }
 
@@ -524,6 +522,18 @@ static void quic_enable_listener(struct listener *l)
 	 */
 	if (fd_updt)
 		fd_want_recv(l->rx.fd);
+
+	/* connections may wait in the accept queues */
+	quic_accept_wakeup(l);
+}
+
+/* Unbinds listener <l>. Connections queued for accept are then refused. */
+static void quic_unbind_listener(struct listener *l)
+{
+	default_unbind_listener(l);
+
+	/* parked accept tasklets must run to refuse their queued connections */
+	quic_accept_wakeup(l);
 }
 
 /* Disable receipt of incoming connections for listener <l>. The receiver must

@@ -54,14 +54,14 @@ static int h1_process_req_vsn(struct h1m *h1m, union h1_sl *sl)
 	 * exactly one digit "." one digit. This check may be disabled using
 	 * option accept-unsafe-violations-in-http-request.
 	 */
-	if (h1m->err_pos == -2) { /* PR_O2_REQBUG_OK not set */
+	if (h1m->err_pos < -1 || !(global.acc_hreq_vio & (1U << HTTP_VIO_VERSION_STRING))) { /* PR_O2_REQBUG_OK not set */
 		if (sl->rq.v.len != 8)
 			return 0;
 
 		if (!istnmatch(sl->rq.v, ist("HTTP/"), 5) ||
-		    !isdigit((unsigned char)*(sl->rq.v.ptr + 5)) ||
+		    *(sl->rq.v.ptr + 5) != '1' ||
 		    *(sl->rq.v.ptr + 6) != '.' ||
-		    !isdigit((unsigned char)*(sl->rq.v.ptr + 7)))
+		    (*(sl->rq.v.ptr + 7) & ~1) != '0') // 1.0 or 1.1 exclusively
 			return 0;
 	}
 	else if (!sl->rq.v.len) {
@@ -106,7 +106,7 @@ static int h1_process_res_vsn(struct h1m *h1m, union h1_sl *sl)
 	 * exactly one digit "." one digit. This check may be disabled using
 	 * option accept-unsafe-violations-in-http-response.
 	 */
-	if (h1m->err_pos == -2) { /* PR_O2_RSPBUG_OK not set */
+	if (h1m->err_pos < -1 || !(global.acc_hreq_vio & (1U << HTTP_VIO_VERSION_STRING))) { /* PR_O2_RSPBUG_OK not set */
 		if (sl->st.v.len != 8)
 			return 0;
 
@@ -178,6 +178,7 @@ static int h1_postparse_req_hdrs(struct h1m *h1m, union h1_sl *h1sl, struct htx 
 	struct htx_sl *sl;
 	struct ist meth, uri, vsn;
 	unsigned int flags = 0;
+	int lenient;
 
 	/* <h1sl> is always defined for a request */
 	meth = h1sl->rq.m;
@@ -202,7 +203,6 @@ static int h1_postparse_req_hdrs(struct h1m *h1m, union h1_sl *h1sl, struct htx 
 		h1m->flags &= ~(H1_MF_CLEN|H1_MF_CHNK);
 		h1m->curr_len = h1m->body_len = 0;
 		h1m->state = H1_MSG_DONE;
-		htx->flags |= HTX_FL_EOM;
 	}
 	else {
 		if (h1sl->rq.meth == HTTP_METH_HEAD)
@@ -211,8 +211,32 @@ static int h1_postparse_req_hdrs(struct h1m *h1m, union h1_sl *h1sl, struct htx 
 		if (((h1m->flags & H1_MF_CLEN) && h1m->body_len == 0) ||
 		    (h1m->flags & (H1_MF_XFER_LEN|H1_MF_CLEN|H1_MF_CHNK)) == H1_MF_XFER_LEN) {
 			h1m->state = H1_MSG_DONE;
-			htx->flags |= HTX_FL_EOM;
 		}
+	}
+
+	/* reject-advanced-methods allows to reject methods that are not among:
+	 * HEAD/GET/POST/PUT/OPTIONS/DELETE/PATCH/QUERY.
+	 */
+	if (unlikely(h1sl->rq.meth == HTTP_METH_CONNECT ||
+	             h1sl->rq.meth == HTTP_METH_TRACE ||
+	             (h1sl->rq.meth == HTTP_METH_OTHER &&
+	              (h1sl->rq.m.len != 5 || (memcmp(h1sl->rq.m.ptr, "PATCH", 5) != 0 && memcmp(h1sl->rq.m.ptr, "QUERY", 5) != 0)))) &&
+	    http_harden(HTTP_HRD_REJ_ADV_METH)) {
+		h1m->err_code = 405; // method not allowed
+		goto error;
+	}
+
+	/* reject-unexpected-request-payload: reject payload on methods which
+	 * don't have defined semantics for this, as well as chunked encoding
+	 * in requests for any method.
+	 */
+	if (((h1m->flags & H1_MF_CHNK) ||
+	     ((h1sl->rq.meth == HTTP_METH_GET || h1sl->rq.meth == HTTP_METH_HEAD || h1sl->rq.meth == HTTP_METH_DELETE ||
+	       h1sl->rq.meth == HTTP_METH_OPTIONS || h1sl->rq.meth == HTTP_METH_CONNECT || h1sl->rq.meth == HTTP_METH_TRACE) &&
+	      (h1m->flags & H1_MF_CLEN) && h1m->body_len != 0)) &&
+	    http_harden(HTTP_HRD_REJ_UNEXP_REQ_PLD)) {
+		h1m->err_code = 400;
+		goto error;
 	}
 
 	/* Remove Upgrade header if no 'connection: upgrade' found */
@@ -261,11 +285,20 @@ static int h1_postparse_req_hdrs(struct h1m *h1m, union h1_sl *h1sl, struct htx 
 		http_scheme_based_normalize(htx);
 	}
 
-  end:
+	if (h1m->state == H1_MSG_DONE)
+		htx_set_eom(htx);
 	return 1;
+
   output_full:
+	/* The connection header values may have been cleaned up, so the
+	 * corresponding flags must be preserved for the next parsing.
+	 */
+	flags = h1m->flags & (H1_MF_CONN_CLO|H1_MF_CONN_KAL);
+	lenient = (h1m->err_pos >= -1);
 	h1m_init_req(h1m);
-	h1m->flags |= (H1_MF_NO_PHDR|H1_MF_CLEAN_CONN_HDR);
+	h1m->flags |= (H1_MF_NO_PHDR|H1_MF_CLEAN_CONN_HDR|flags);
+	if (lenient)
+		h1m->err_pos = -1; /* keep accepting unsafe violations */
 	return -2;
   error:
 	h1m->err_pos = h1m->next;
@@ -286,6 +319,7 @@ static int h1_postparse_res_hdrs(struct h1m *h1m, union h1_sl *h1sl, struct htx 
 	struct ist vsn, status, reason;
 	unsigned int flags = 0;
 	uint16_t code = 0;
+	int lenient;
 
 	if (h1sl) {
 		/* For HTTP responses, the start-line was parsed */
@@ -319,6 +353,11 @@ static int h1_postparse_res_hdrs(struct h1m *h1m, union h1_sl *h1sl, struct htx 
 		/* FIXME: Check the codes 1xx ? */
 	}
 
+	/* reject-status-out-of-range allows to reject out-of-range statuses */
+	if (unlikely(code < 100 || code > 599) && http_harden(HTTP_HRD_REJ_OOR_STATUS)) {
+		goto error;
+	}
+
 	/* Be sure the message, once converted into HTX, will not exceed the max
 	 * size allowed.
 	 */
@@ -341,12 +380,20 @@ static int h1_postparse_res_hdrs(struct h1m *h1m, union h1_sl *h1sl, struct htx 
 		h1m->flags |= H1_MF_XFER_LEN;
 		h1m->curr_len = h1m->body_len = 0;
 		h1m->state = H1_MSG_DONE;
-		htx->flags |= HTX_FL_EOM;
 	}
 	else if ((h1m->flags & H1_MF_METH_HEAD) || (code >= 100 && code < 200) ||
 		 (code == 204) || (code == 304)) {
 		/* Responses known to have no body. */
 		if ((code >= 100 && code < 200) || (code == 204)) {
+			if (((h1m->flags & H1_MF_XFER_ENC) ||
+			     ((h1m->flags & H1_MF_CLEN) && h1m->body_len)) &&
+			    http_harden(HTTP_HRD_REJ_FORB_PAYLOAD)) {
+				/* a non-null content-length or a transfer-encoding
+				 * with a bodyless status code.
+				 */
+				goto error;
+			}
+
 			if (h1m->flags & H1_MF_XFER_ENC)
 				http_del_hdr(hdrs, ist("transfer-encoding"));
 			if (h1m->flags & H1_MF_CLEN)
@@ -357,10 +404,8 @@ static int h1_postparse_res_hdrs(struct h1m *h1m, union h1_sl *h1sl, struct htx 
 
 		h1m->flags |= H1_MF_XFER_LEN;
 		h1m->curr_len = h1m->body_len = 0;
-		if (code >= 200) {
+		if (code >= 200)
 			flags |= HTX_SL_F_BODYLESS_RESP;
-			htx->flags |= HTX_FL_EOM;
-		}
 		h1m->state = H1_MSG_DONE;
 	}
 	else {
@@ -370,10 +415,8 @@ static int h1_postparse_res_hdrs(struct h1m *h1m, union h1_sl *h1sl, struct htx 
 		}
 
 		if (((h1m->flags & H1_MF_CLEN) && h1m->body_len == 0) ||
-		    (h1m->flags & (H1_MF_XFER_LEN|H1_MF_CLEN|H1_MF_CHNK)) == H1_MF_XFER_LEN) {
+		    (h1m->flags & (H1_MF_XFER_LEN|H1_MF_CLEN|H1_MF_CHNK)) == H1_MF_XFER_LEN)
 			h1m->state = H1_MSG_DONE;
-			htx->flags |= HTX_FL_EOM;
-		}
 	}
 
 	flags |= h1m_htx_sl_flags(h1m);
@@ -382,11 +425,23 @@ static int h1_postparse_res_hdrs(struct h1m *h1m, union h1_sl *h1sl, struct htx 
 		goto error;
 	sl->info.res.status = code;
 
-  end:
+	/* The EOM must not be reported for 1xx interim responses. The final
+	 * response is expected next.
+	 */
+	if (h1m->state == H1_MSG_DONE && (code >= 200 || code == 101))
+		htx_set_eom(htx);
 	return 1;
+
   output_full:
+	/* The connection header values may have been cleaned up, so the
+	 * corresponding flags must be preserved for the next parsing.
+	 */
+	flags = h1m->flags & (H1_MF_CONN_CLO|H1_MF_CONN_KAL);
+	lenient = (h1m->err_pos >= -1);
 	h1m_init_res(h1m);
-	h1m->flags |= (H1_MF_NO_PHDR|H1_MF_CLEAN_CONN_HDR);
+	h1m->flags |= (H1_MF_NO_PHDR|H1_MF_CLEAN_CONN_HDR|flags);
+	if (lenient)
+		h1m->err_pos = -1; /* keep accepting unsafe violations */
 	return -2;
   error:
 	h1m->err_pos = h1m->next;
@@ -421,7 +476,12 @@ int h1_parse_msg_hdrs(struct h1m *h1m, union h1_sl *h1sl, struct htx *dsthtx,
 		/* If there no start-line, be sure to only parse the headers */
 		h1m->flags |= H1_MF_HDRS_ONLY;
 	}
-	ret = h1_headers_to_hdr_list(b_peek(srcbuf, ofs), b_tail(srcbuf),
+	/* The buffer was realigned above, so <b_stop()> safely points to the
+	 * byte following the end of the data. Note that b_tail() must not be
+	 * used instead: it wraps to the buffer's origin when the data end
+	 * exactly at the end of the buffer.
+	 */
+	ret = h1_headers_to_hdr_list(b_peek(srcbuf, ofs), b_stop(srcbuf),
 				     hdrs, sizeof(hdrs)/sizeof(hdrs[0]), h1m, h1sl);
 	if (ret <= 0) {
 		/* Incomplete or invalid message. If the input buffer only
@@ -479,7 +539,8 @@ int h1_parse_msg_hdrs(struct h1m *h1m, union h1_sl *h1sl, struct htx *dsthtx,
  * zero-copy is performed. It returns the number of bytes copied.
  */
 static size_t h1_copy_msg_data(struct htx **dsthtx, struct buffer *srcbuf, size_t ofs,
-			       size_t count, size_t max, struct buffer *htxbuf)
+			       size_t count, size_t max, struct buffer *htxbuf,
+			       enum htx_blk_type type)
 {
 	struct htx *tmp_htx = *dsthtx;
 	size_t block1, block2, ret = 0;
@@ -515,7 +576,7 @@ static size_t h1_copy_msg_data(struct htx **dsthtx, struct buffer *srcbuf, size_
 		htx_reset(tmp_htx);
 		b_set_data(htxbuf, b_size(htxbuf));
 
-		blk = htx_add_blk(tmp_htx, HTX_BLK_DATA, count);
+		blk = htx_add_blk(tmp_htx, type, count);
 		blk->info += count;
 
 		*dsthtx = tmp_htx;
@@ -544,9 +605,9 @@ static size_t h1_copy_msg_data(struct htx **dsthtx, struct buffer *srcbuf, size_
 			block2 = max;
 	}
 
-	ret = htx_add_data(tmp_htx, ist2(b_peek(srcbuf, ofs), block1));
+	ret = htx_add_data_type(tmp_htx, ist2(b_peek(srcbuf, ofs), block1), type);
 	if (ret == block1 && block2)
-		ret += htx_add_data(tmp_htx, ist2(b_orig(srcbuf), block2));
+		ret += htx_add_data_type(tmp_htx, ist2(b_orig(srcbuf), block2), type);
   end:
 	return ret;
 }
@@ -586,7 +647,7 @@ static size_t h1_parse_chunk(struct h1m *h1m, struct htx **dsthtx,
 		sz =  b_data(srcbuf) - ofs;
 		if (unlikely(sz > h1m->curr_len))
 			sz = h1m->curr_len;
-		sz = h1_copy_msg_data(dsthtx, srcbuf, ofs, sz, lmax, htxbuf);
+		sz = h1_copy_msg_data(dsthtx, srcbuf, ofs, sz, lmax, htxbuf, HTX_BLK_DATA);
 		lmax -= htx_used_space(*dsthtx) - used;
 		ofs += sz;
 		total += sz;
@@ -657,6 +718,7 @@ static size_t h1_parse_full_contig_chunks(struct h1m *h1m, struct htx **dsthtx,
 	size_t lmax, total = 0;
 	uint64_t chksz;
 	struct htx_ret htxret;
+	ssize_t ext;
 
 	lmax = *max;
 	if (lmax <= sizeof(struct htx_blk))
@@ -736,73 +798,21 @@ static size_t h1_parse_full_contig_chunks(struct h1m *h1m, struct htx **dsthtx,
 			goto parsing_error;
 		}
 
-		/* Skip spaces */
-		while (HTTP_IS_SPHT(end[ridx])) {
-			if (!++ridx)
-				goto end_parsing;
-		}
-
 		/* Up to there, we know that at least one byte is present. Check
-		 * for the end of chunk size.
+		 * for the end of chunk size. Anything but a CR must be chunk
+		 * extensions, whose syntax must be strictly followed.
 		 */
-		while (1) {
-			if (likely(end[ridx] == '\r')) {
-				/* Parse CRLF */
-				if (!++ridx)
-					goto end_parsing;
-				if (unlikely(end[ridx] != '\n')) {
-					/* CR must be followed by LF */
-					goto parsing_error;
-				}
-
-				/* done */
-				++ridx;
-				break;
-			}
-			else if (likely(end[ridx] == ';')) {
-				int backslash = 0;
-				int quote = 0;
-
-				/* chunk extension, ends at next CRLF */
-				if (!++ridx)
-					goto end_parsing;
-
-				/* The loop seeks the first CRLF or non-tab CTL char
-				 * and stops there. If a backslash/quote is active,
-				 * it's an error. If none, we assume it's the CRLF
-				 * and go back to the top of the loop checking for
-				 * CR then LF. This way CTLs, lone LF etc are handled
-				 * in the fallback path. This allows to protect
-				 * remotes against their own possibly non-compliant
-				 * chunk-ext parser which could mistakenly skip a
-				 * quoted CRLF. Chunk-ext are not used anyway, except
-				 * by attacks.
-				 */
-				while (!HTTP_IS_CTL(end[ridx]) || HTTP_IS_SPHT(end[ridx])) {
-					if (backslash)
-						backslash = 0; // escaped char
-					else if (end[ridx] == '\\' && quote)
-						backslash = 1;
-					else if (end[ridx] == '\\') // backslash not permitted outside quotes
-						goto parsing_error;
-					else if (end[ridx] == '"')  // begin/end of quoted-pair
-						quote = !quote;
-					if (!++ridx)
-						goto end_parsing;
-				}
-
-				/* mismatched quotes / backslashes end here */
-				if (quote || backslash)
-					goto parsing_error;
-
-				/* CTLs (CRLF) fall to the common check */
-				continue;
-			}
-			else {
-				/* all other characters are unexpected, especially LF alone */
-				goto parsing_error;
-			}
+		if (unlikely(end[ridx] != '\r'))
+			goto chunk_ext;
+	chunk_ext_done:
+		/* Parse CRLF */
+		if (!++ridx)
+			goto end_parsing;
+		if (unlikely(end[ridx] != '\n')) {
+			/* CR must be followed by LF */
+			goto parsing_error;
 		}
+		++ridx;
 
 		/* Exit if it is the last chunk */
 		if (unlikely(!chksz)) {
@@ -822,7 +832,7 @@ static size_t h1_parse_full_contig_chunks(struct h1m *h1m, struct htx **dsthtx,
 			goto end_parsing;
 		}
 
-		memcpy(dptr + dpos, end + ridx, chksz);
+		memcpy_opt_small(dptr + dpos, end + ridx, chksz);
 		h1m->body_len += chksz;
 		lmax  -= chksz;
 		dpos += chksz;
@@ -863,7 +873,19 @@ static size_t h1_parse_full_contig_chunks(struct h1m *h1m, struct htx **dsthtx,
 	h1m->err_state = h1m->state;
 	h1m->err_pos = ofs + end + ridx - start;
 	return 0;
+
+  chunk_ext:
+	ext = h1_parse_chunk_ext(end, ridx);
+	if (likely(ext < 0)) {
+		ridx = ext;
+		goto chunk_ext_done;
+	}
+	if (!ext)
+		goto end_parsing;
+	ridx = -ext;
+	goto parsing_error;
 }
+
 
 /* Parse HTTP chunks. This function relies on an optimized function to parse
  * contiguous chunks if possible. Otherwise, when a chunk is incomplete or when
@@ -936,29 +958,48 @@ size_t h1_parse_msg_data(struct h1m *h1m, struct htx **dsthtx,
 		sz = b_data(srcbuf) - ofs;
 		if (unlikely(sz > h1m->curr_len))
 			sz = h1m->curr_len;
-		sz = h1_copy_msg_data(dsthtx, srcbuf, ofs, sz, max, htxbuf);
+		sz = h1_copy_msg_data(dsthtx, srcbuf, ofs, sz, max, htxbuf, HTX_BLK_DATA);
 		h1m->curr_len -= sz;
 		total += sz;
 		if (!h1m->curr_len) {
 			h1m->state = H1_MSG_DONE;
-			(*dsthtx)->flags |= HTX_FL_EOM;
+			htx_set_eom(*dsthtx);
 		}
 	}
 	else if (h1m->flags & H1_MF_CHNK) {
 		/* te:chunked : parse chunks */
-		total += h1_parse_msg_chunks(h1m, dsthtx, srcbuf, ofs, max, htxbuf);
+		sz = h1_parse_msg_chunks(h1m, dsthtx, srcbuf, ofs, max, htxbuf);
+
+		/* Incomplete chunk-size line. If the input buffer only
+		 * contains it and is full, which is detected by it being full
+		 * and the offset to be zero, it's an error because the line is
+		 * too large to be handled by the parser. Report a parsing
+		 * error rather than retrying forever on the same data.
+		 */
+		if (!sz && !ofs && h1m->state == H1_MSG_CHUNK_SIZE &&
+		    !buf_room_for_htx_data(srcbuf)) {
+			(*dsthtx)->flags |= HTX_FL_PARSING_ERROR;
+			h1m->err_state = h1m->state;
+			h1m->err_pos = ofs;
+			return 0;
+		}
+		total += sz;
 	}
 	else if (h1m->flags & H1_MF_XFER_LEN) {
 		/* XFER_LEN is set but not CLEN nor CHNK, it means there is no
 		 * body. Switch the message in DONE state
 		 */
 		h1m->state = H1_MSG_DONE;
-		(*dsthtx)->flags |= HTX_FL_EOM;
+		htx_set_eom(*dsthtx);
 	}
 	else {
-		/* no content length, read till SHUTW */
+		/* no content length, read till SHUTW. In TUNNEL state, these
+		 * data are tunneled data. They must not be mixed with HTTP
+		 * data, so a dedicated block type is used for them.
+		 */
 		sz = b_data(srcbuf) - ofs;
-		sz = h1_copy_msg_data(dsthtx, srcbuf, ofs, sz, max, htxbuf);
+		sz = h1_copy_msg_data(dsthtx, srcbuf, ofs, sz, max, htxbuf,
+				      (h1m->state == H1_MSG_TUNNEL ? HTX_BLK_RAW_DATA : HTX_BLK_DATA));
 		total += sz;
 		h1m->body_len += sz;
 	}
@@ -978,6 +1019,7 @@ int h1_parse_msg_tlrs(struct h1m *h1m, struct htx *dsthtx,
 {
 	struct http_hdr hdrs[global.tune.max_http_hdr];
 	struct h1m tlr_h1m;
+	uint parser_flags;
 	int ret = 0;
 
 	if (b_data(srcbuf) == ofs) {
@@ -989,13 +1031,19 @@ int h1_parse_msg_tlrs(struct h1m *h1m, struct htx *dsthtx,
 		goto output_full;
 	}
 
-	/* Realing input buffer if necessary */
-	if (b_peek(srcbuf, ofs) > b_tail(srcbuf))
+	/* Realign input buffer if necessary */
+	if (b_head(srcbuf) + b_data(srcbuf) > b_wrap(srcbuf))
 		b_slow_realign_ofs(srcbuf, trash.area, 0);
 
+	tlr_h1m.state = H1_MSG_TRAILERS;
 	tlr_h1m.flags = (H1_MF_NO_PHDR|H1_MF_HDRS_ONLY);
-	tlr_h1m.err_pos = h1m->err_pos;
-	ret = h1_headers_to_hdr_list(b_peek(srcbuf, ofs), b_tail(srcbuf),
+	tlr_h1m.err_pos = (h1m->err_pos >= -1) ? -1 : -2; /* keep caller's leniency; see h1_headers_to_hdr_list() */
+	/* The buffer was realigned above, so <b_stop()> safely points to the
+	 * byte following the end of the data. Note that b_tail() must not be
+	 * used instead: it wraps to the buffer's origin when the data end
+	 * exactly at the end of the buffer.
+	 */
+	ret = h1_headers_to_hdr_list(b_peek(srcbuf, ofs), b_stop(srcbuf),
 				     hdrs, sizeof(hdrs)/sizeof(hdrs[0]), &tlr_h1m, NULL);
 	if (ret <= 0) {
 		/* Incomplete or invalid trailers. If the input buffer only
@@ -1014,11 +1062,14 @@ int h1_parse_msg_tlrs(struct h1m *h1m, struct htx *dsthtx,
 		goto output_full;
 	}
 
-	if (!htx_add_all_trailers(dsthtx, hdrs))
+	parser_flags = HTTP_PF_UPCASE_OK;
+	parser_flags |= (h1m->flags & H1_MF_RESP) ? HTTP_PF_DIR_RES : 0;
+
+	if (http_trailers_to_htx(hdrs, dsthtx, parser_flags) != HTTP_PRS_SUCCESS)
 		goto error;
 
 	h1m->state = H1_MSG_DONE;
-	dsthtx->flags |= HTX_FL_EOM;
+	htx_set_eom(dsthtx);
 
   end:
 	return ret;
@@ -1026,7 +1077,7 @@ int h1_parse_msg_tlrs(struct h1m *h1m, struct htx *dsthtx,
 	return -2;
   error:
 	h1m->err_state = h1m->state;
-	h1m->err_pos = h1m->next;
+	h1m->err_pos = (tlr_h1m.err_pos >= 0) ? ofs + tlr_h1m.err_pos : h1m->next;
 	dsthtx->flags |= HTX_FL_PARSING_ERROR;
 	return -1;
 }
@@ -1110,14 +1161,26 @@ int h1_format_htx_stline(const struct htx_sl *sl, struct buffer *chk)
  * returns 0.
  * <chk> buffer must not wrap.
  */
-int h1_format_htx_hdr(const struct ist n, const struct ist v, struct buffer *chk)
+int h1_format_htx_hdr(const struct ist n, const struct ist v, struct buffer *chk,
+		      struct h1_hdrs_map *hdrs_map)
 {
+	struct ebpt_node *node;
+	struct h1_hdr_entry *entry;
+	struct ist name = n;
 	size_t sz = chk->data;
 
 	if (n.len + v.len + 4 > b_room(chk))
 		return 0;
 
-	if (!chunk_memcat(chk, n.ptr, n.len) ||
+	if (hdrs_map && !eb_is_empty(&hdrs_map->map)) {
+		node = ebis_lookup_len(&hdrs_map->map, istptr(n), istlen(n));
+		if (node) {
+			entry = container_of(node, struct h1_hdr_entry, node);
+			name = entry->name;
+		}
+	}
+
+	if (!chunk_memcat(chk, name.ptr, name.len) ||
 	    !chunk_memcat(chk, ": ", 2) ||
 	    !chunk_memcat(chk, v.ptr, v.len) ||
 	    !chunk_memcat(chk, "\r\n", 2))
@@ -1174,7 +1237,7 @@ int h1_format_htx_data(const struct ist data, struct buffer *chk, int chunked)
  * 0 if <outbuf> is full or not empty. No check is performed on the message, it must be
  * valid. Trailers are silently ignored if the message is not chunked.
  */
-int h1_format_htx_msg(const struct htx *htx, struct buffer *outbuf)
+int h1_format_htx_msg(const struct htx *htx, struct buffer *outbuf, struct h1_hdrs_map *hdrs_map)
 {
 	const struct htx_sl *sl;
         const struct htx_blk *blk;
@@ -1204,7 +1267,7 @@ int h1_format_htx_msg(const struct htx *htx, struct buffer *outbuf)
 			n = htx_get_blk_name(htx, blk);
 			v = htx_get_blk_value(htx, blk);
 
-			if (!h1_format_htx_hdr(n, v, outbuf))
+			if (!h1_format_htx_hdr(n, v, outbuf, hdrs_map))
 				goto full;
 		}
 		else if (type == HTX_BLK_EOH) {
@@ -1223,7 +1286,7 @@ int h1_format_htx_msg(const struct htx *htx, struct buffer *outbuf)
 			n = htx_get_blk_name(htx, blk);
 			v = htx_get_blk_value(htx, blk);
 
-			if (!h1_format_htx_hdr(n, v, outbuf))
+			if (!h1_format_htx_hdr(n, v, outbuf, hdrs_map))
 				goto full;
 		}
 		else if (type == HTX_BLK_EOT)

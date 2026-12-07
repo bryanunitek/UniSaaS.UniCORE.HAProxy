@@ -35,10 +35,18 @@ extern const struct ist http_known_methods[HTTP_METH_OTHER];
 extern const uint8_t http_char_classes[256];
 extern long http_err_status_codes[512 / sizeof(long)];
 extern long http_fail_status_codes[512 / sizeof(long)];
+extern const struct http_hardening_kw http_hardening_kws[];
+extern struct http_hdng_prf http_hardening_untrusted;
+extern struct http_hdng_prf http_hardening_trusted;
+
+extern THREAD_LOCAL struct http_hdng_chk http_hdng_chk;
 
 enum http_meth_t find_http_meth(const char *str, const int len);
 int http_get_status_idx(unsigned int status);
 const char *http_get_reason(unsigned int status);
+void dump_http_hardening_kws();
+struct http_hdng_prf *http_hardening_lookup(const char *name);
+struct http_hdng_prf *http_hardening_resolve(const char *name, char **err);
 void http_status_add_range(long *array, uint low, uint high);
 void http_status_del_range(long *array, uint low, uint high);
 struct ist http_get_host_port(const struct ist host);
@@ -52,6 +60,8 @@ int http_parse_cont_len_header(struct ist *value, unsigned long long *body_len,
 int http_header_match2(const char *hdr, const char *end,
                        const char *name, int len);
 char *http_find_hdr_value_end(char *s, const char *e);
+int http_get_hdr_param(struct ist *params, struct ist *name, struct ist *value, int flags);
+int http_next_hdr_value(struct ist *iter, struct ist *value);
 char *http_find_cookie_value_end(char *s, const char *e);
 char *http_extract_cookie_value(char *hdr, const char *hdr_end,
                                 char *cookie_name, size_t cookie_name_l,
@@ -74,6 +84,7 @@ int http_compare_etags(struct ist etag1, struct ist etag2);
 
 struct ist http_trim_leading_spht(struct ist value);
 struct ist http_trim_trailing_spht(struct ist value);
+void http_dump_settings(const char *what);
 
 /*
  * Given a path string and its length, find the position of beginning of the
@@ -95,6 +106,44 @@ static inline int http_is_param_delimiter(char c, char delim)
 {
 	return c == '&' || c == ';' || c == delim;
 }
+
+/* reset an http hardening check after a call */
+static inline void http_reset_hardening_check(struct http_hdng_chk *chk)
+{
+	chk->rules = 0;
+	chk->found = 0;
+	chk->fixed = 0;
+}
+
+/* marks the global http_hdng_chk.found with the provided check, then checks if this
+ * test is enabled or not. If so, it will put it in the hardening fixed value
+ * and return true, otherwise it will return false. This allows to construct
+ * simple checks like this and have all fields properly filled:
+ *
+ *     if (unlikely(smiley_in_header_name))
+ *         if (http_harden(HTTP_HRD_SMILEY_HNAME))
+ *             goto fail;
+ *
+ * Make sure to pass it single-bit options to keep found/fixed easy to grasp.
+ * Note: this is now written as a macro so that we can count the number of
+ * matches per call place. We try hard not to report multiple matches (e.g.
+ * CTL chars in header values), so we report only once per found type if no
+ * remediation is enabled.
+ */
+#define http_harden(flag) ({                                                  \
+	uint32_t _flag = (flag);                                              \
+	int _ret = 0;                                                         \
+	if (unlikely((http_hdng_chk.rules | ~http_hdng_chk.found) & _flag)) { \
+		http_hdng_chk.found |= _flag;                                 \
+		COUNT("hardening " #flag " condition met");                   \
+		if (http_hdng_chk.rules & _flag) {                            \
+			COUNT("hardening " #flag " enforced");                \
+			http_hdng_chk.fixed |= _flag;                         \
+			_ret = 1;                                             \
+	        }                                                             \
+	}                                                                     \
+	_ret;                                                                 \
+})
 
 /* Match language range with language tag. RFC2616 14.4:
  *
@@ -182,23 +231,54 @@ static inline struct http_uri_parser http_uri_parser_init(const struct ist uri)
 
 /* Looks into <ist> for forbidden characters for header values (0x00, 0x0A,
  * 0x0D), starting at pointer <start> which must be within <ist>. Returns
- * non-zero if such a character is found, 0 otherwise. When run on unlikely
- * header match, it's recommended to first check for the presence of control
- * chars using ist_find_ctl().
+ * non-zero if such a character is found, 0 otherwise.
  */
 static inline int http_header_has_forbidden_char(const struct ist ist, const char *start)
 {
-	do {
-		if ((uint8_t)*start <= 0x0d &&
+	/* speed-up: skip 4 or 8 non-offending chars at once when possible.
+	 * We only skip 0x20-0x7e here. The rest is handled one byte at a time.
+	 */
+#ifdef HA_UNALIGNED_LE64
+	while (start <= istend(ist) - sizeof(long)) {
+		if (is_char8_outside(*(ulong *)start, 0x20, 0x7e))
+			break;
+		start += sizeof(long);
+	}
+#elif defined(HA_UNALIGNED_LE)
+	while (start <= istend(ist) - sizeof(int)) {
+		if (is_char4_outside(*(uint *)start, 0x20, 0x7e))
+			break;
+		start += sizeof(int);
+	}
+#endif
+	/* here we might have skipped most SP+VCHAR (0x20-0x7e). What commonly
+	 * remains is HT (rare), CTL, CR/LF (forbidden), or obs-text.
+	 */
+	for (; start < istend(ist); start++) {
+		/* speed-up: SP, VCHAR, obs-text are always OK,
+		 * i.e. anything not CTL nor DEL.
+		 */
+		if ((uint8_t)*start >= 0x20 && *start != 0x7f)
+			continue;
+
+		/* CR/LF/NUL are always forbidden */
+		if ((uint8_t)*start < 0x20 &&
 		    (1U << (uint8_t)*start) & ((1<<13) | (1<<10) | (1<<0)))
 			return 1;
-		start++;
-	} while (start < istend(ist));
+
+		/* the rest (CTL, DEL) is OK in default mode */
+		if (!(http_hdng_chk.rules & HTTP_HRD_REJ_CTL_IN_HDR))
+			continue;
+
+		/* strict mode: DEL and all CTL but HT are forbidden */
+		if (*start != 0x9 && http_harden(HTTP_HRD_REJ_CTL_IN_HDR))
+			return 1;
+	}
 	return 0;
 }
 
-/* Check that method only contains token as required.
- * See RFC 9110 9. Methods
+/* Check that method only contains token as required. See RFC 9110 9. Methods.
+ * Can also enforce non-lower case if hardening requires it.
  */
 static inline int http_method_has_forbidden_char(const struct ist ist)
 {
@@ -207,6 +287,11 @@ static inline int http_method_has_forbidden_char(const struct ist ist)
 	do {
 		if (!HTTP_IS_TOKEN(*start))
 			return 1;
+
+		if (unlikely(islower((unsigned char)*start))) {
+			if (http_harden(HTTP_HRD_REJ_LCASE_METHOD))
+				return 1;
+		}
 		start++;
 	} while (start < istend(ist));
 	return 0;
@@ -216,7 +301,7 @@ static inline int http_method_has_forbidden_char(const struct ist ist)
  * 0x20, 0x23), starting at pointer <start> which must be within <ist>.
  * Returns non-zero if such a character is found, 0 otherwise. When run on
  * unlikely header match, it's recommended to first check for the presence
- * of control chars using ist_find_ctl().
+ * of control chars using ist_find_http_ctl().
  */
 static inline int http_path_has_forbidden_char(const struct ist ist, const char *start)
 {
@@ -238,6 +323,10 @@ static inline int http_path_has_forbidden_char(const struct ist ist, const char 
  * fall back to the slow path and decide. Brackets are used for IP-literal and
  * deserve special case, that is better handled in the slow path. The function
  * returns 0 if no forbidden char is presnet, non-zero otherwise.
+ *
+ * The percent ('%') is also rejected. While it is permitted in reg-names by
+ * RFC3986, it is safer to reject it in HTTP because it could be used to abuse
+ * ACLs based on the host header value.
  *
  * There is a special case for the comma (','). While it is allowed, we reject
  * it because the authority is higly linked with the host header. The comma is
@@ -263,7 +352,7 @@ static inline int http_authority_has_forbidden_char(const struct ist ist)
 
 		if (unlikely(c < 0x21 || c > 0x7e ||
 			     c == ',' ||  /* Special case: forbidden because it is ambiguous for the host header value */
-			     c == '#' || c == '/' || c == '?' || c == '@' ||
+			     c == '#' || c == '/' || c == '%' || c == '?' || c == '@' ||
 			     c == '[' || c == '\\' || c == ']')) {
 			/* all of them must be rejected, except '[' which may
 			 * only appear at the beginning, and ']' which may

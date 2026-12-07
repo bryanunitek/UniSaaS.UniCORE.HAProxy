@@ -21,6 +21,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -51,10 +52,10 @@
 #include <haproxy/sc_strm.h>
 #include <haproxy/proxy.h>
 #include <haproxy/stconn.h>
+#include <haproxy/sym.h>
 #include <haproxy/task.h>
 #include <haproxy/thread.h>
 #include <haproxy/time.h>
-#include <haproxy/tools.h>
 #include <haproxy/trace.h>
 #include <haproxy/version.h>
 #include <import/ist.h>
@@ -153,7 +154,7 @@ struct post_mortem {
 	struct tgroup_ctx  *tgroup_ctx;  // pointer to ha_tgroup_ctx
 	struct thread_ctx  *thread_ctx;  // pointer to ha_thread_ctx
 	struct list *pools;              // pointer to the head of the pools list
-	struct proxy **proxies;          // pointer to the head of the proxies list
+	struct list *proxies;            // pointer to the head of the proxies list
 	struct global *global;           // pointer to the struct global
 	struct fdtab **fdtab;            // pointer to the fdtab array
 	struct activity *activity;       // pointer to the activity[] per-thread array
@@ -289,15 +290,25 @@ void ha_dump_backtrace(struct buffer *buf, const char *prefix, int dump)
 	ha_sigmask(SIG_SETMASK, &old_mask, NULL);
 }
 
-/* dump a backtrace of current thread's stack to stderr. */
-void ha_backtrace_to_stderr(void)
+/* dump a backtrace of current thread's stack to stderr. Displays the hint about
+ * the core if hint & 1.
+ */
+__attribute__((noinline)) void ha_backtrace_to_stderr(int hint)
 {
 	char area[8192];
 	struct buffer b = b_make(area, sizeof(area), 0, 0);
+	const char *msg;
 
 	ha_dump_backtrace(&b, "  ", 4);
 	if (b.data)
 		DISGUISE(write(2, b.area, b.data));
+	if (hint & 1) {
+		msg = "\n"
+		      "Hint: when reporting this bug to developers, please check if a core file was\n"
+		      "      produced, open it with 'gdb', issue 'bt' to produce a backtrace for the\n"
+		      "      current thread only, then join it with the bug report.\n";
+		DISGUISE(write(2, msg, strlen(msg)));
+	}
 }
 
 /* Dumps some known information about the current thread into its dump buffer,
@@ -380,9 +391,10 @@ void ha_thread_dump_one(struct buffer *buf, int is_caller)
 	if (th_ctx->lock_history) {
 		int lkh, lkl, lbl;
 		int done;
+		int slots = sizeof(th_ctx->lock_history); /* number of 8-bit entries */
 
 		chunk_appendf(buf, "             lock_hist:");
-		for (lkl = 7; lkl >= 0; lkl--) {
+		for (lkl = slots - 1; lkl >= 0; lkl--) {
 			lkh = (th_ctx->lock_history >> (lkl * 8)) & 0xff;
 			if (!lkh)
 				continue;
@@ -394,14 +406,14 @@ void ha_thread_dump_one(struct buffer *buf, int is_caller)
 		done = 0;
 		for (lbl = 0; lbl < LOCK_LABELS; lbl++) {
 			/* find the latest occurrence of each label */
-			for (lkl = 0; lkl < 8; lkl++) {
+			for (lkl = 0; lkl < slots; lkl++) {
 				lkh = (th_ctx->lock_history >> (lkl * 8)) & 0xff;
 				if (!lkh)
 					continue;
 				if ((lkh >> 2) == lbl)
 					break;
 			}
-			if (lkl == 8) // not found
+			if (lkl == slots) // not found
 				continue;
 			if ((lkh & 3) == _LK_UN)
 				continue;
@@ -954,20 +966,158 @@ void ha_stuck_warning(void)
 	DISGUISE(write(2, buf.area, buf.data));
 }
 
-/* Complain with message <msg> on stderr. If <counter> is not NULL, it is
- * atomically incremented, and the message is only printed when the counter
- * was zero, so that the message is only printed once. <taint> is only checked
- * on bit 1, and will taint the process either for a bug (2) or warn (0).
+/* Complain with message <msg> on stderr with a '\n' at the begin and at the
+ * end. Depending on the fatality, and type of the event in <details>, a
+ * different prefix and suffix will be appended. Then the event type may result
+ * in some taining of the process to happen. If the string contains an RS char
+ * (\x1e) then it's used as a delimiter: the main message stops there, and what
+ * follows is a new line that will be appended after another LF (normally it's
+ * used to give extra info to the user about the issue's location). When <dbg>
+ * is non-null, it is used as a source for the message, file, line number, type
+ * etc.
  */
-void complain(int *counter, const char *msg, int taint)
+static void _complain(uint details, const char *msg, struct debug_count *dbg)
 {
-	if (counter && _HA_ATOMIC_FETCH_ADD(counter, 1))
-		return;
-	DISGUISE(write(2, msg, strlen(msg)));
-	if (taint & 2)
+	struct iovec iovec[20];
+	const char *pfx;
+	const char *rs;
+	int vec = 0;
+
+	iovec[vec].iov_base = "\n";
+	iovec[vec].iov_len  = 1;
+	vec++;
+
+	pfx = NULL;
+	if (details & DBG_DET_TYP_ABT)
+		pfx = "ABORT at ";
+	else if (details & DBG_DET_FAT_FATL)
+		pfx = "FATAL: ";
+	else if (details & DBG_DET_FAT_WARN)
+		pfx = "WARNING: ";
+
+	if (pfx) {
+		iovec[vec].iov_base = (char *)pfx;
+		iovec[vec].iov_len  = strlen(pfx);
+		vec++;
+	}
+
+	pfx = NULL;
+	if (details & DBG_DET_TYP_BUG)
+		pfx = "bug condition ";
+	else if (details & DBG_DET_TYP_WRN)
+		pfx = "warn condition ";
+	else if (details & DBG_DET_TYP_CHK)
+		pfx = "check condition ";
+
+	if (pfx) {
+		iovec[vec].iov_base = (char *)pfx;
+		iovec[vec].iov_len  = strlen(pfx);
+		vec++;
+	}
+
+	if (dbg) {
+		/* Using only <dbg>. <msg> is ignored and may be NULL.
+		 * Make rs point either to the RS or to \0.
+		 * Output format: \" <desc> \" " matched at " <file> ":" <line>
+		 * (7 fields).
+		 */
+		rs = strchr(dbg->desc, '\x1e');
+		if (!rs)
+			rs = dbg->desc + strlen(dbg->desc);
+
+		iovec[vec].iov_base = "\"";
+		iovec[vec].iov_len  = 1;
+		vec++;
+
+		iovec[vec].iov_base = (char *)dbg->desc;
+		iovec[vec].iov_len  = rs - dbg->desc;
+		vec++;
+
+		iovec[vec].iov_base = "\" matched at ";
+		iovec[vec].iov_len  = strlen(iovec[vec].iov_base);
+		vec++;
+
+		iovec[vec].iov_base = (char *)dbg->file;
+		iovec[vec].iov_len  = strlen(iovec[vec].iov_base);
+		vec++;
+
+		iovec[vec].iov_base = ":";
+		iovec[vec].iov_len  = 1;
+		vec++;
+
+		iovec[vec].iov_base = (char *)ultoa(dbg->line);
+		iovec[vec].iov_len  = strlen(iovec[vec].iov_base);
+		vec++;
+	} else {
+		/* Using the <msg> field. Make rs point either to the RS or to \0 */
+		rs = strchr(msg, '\x1e');
+		if (!rs)
+			rs = msg + strlen(msg);
+
+		iovec[vec].iov_base = (char *)msg;
+		iovec[vec].iov_len  = rs - msg;
+		vec++;
+	}
+
+	/* suffixes may be printed for warning-level */
+	if (details & DBG_DET_FAT_WARN) {
+		pfx = NULL;
+		if (details & DBG_DET_TYP_BUG)
+			pfx = " (not crashing but process is untrusted now, please report to developers)";
+		else
+			pfx = " (please report to developers)";
+		iovec[vec].iov_base = (char *)pfx;
+		iovec[vec].iov_len  = strlen(pfx);
+		vec++;
+	}
+
+	if (*rs) {
+		/* there's an extra string */
+		iovec[vec].iov_base = "\n";
+		iovec[vec].iov_len  = 1;
+		vec++;
+
+		iovec[vec].iov_base = (char *)rs + 1;
+		iovec[vec].iov_len  = strlen(rs + 1);
+		vec++;
+	}
+
+	iovec[vec].iov_base = "\n";
+	iovec[vec].iov_len  = 1;
+	vec++;
+
+	DISGUISE(writev(2, iovec, vec));
+
+	if (details & (DBG_DET_TYP_BUG|DBG_DET_TYP_ABT))
 		mark_tainted(TAINTED_BUG);
-	else
+	else if (details & DBG_DET_TYP_WRN)
 		mark_tainted(TAINTED_WARN);
+}
+
+/* the exported function */
+eliminate_tail_calls void complain(uint details, const char *msg)
+{
+	_complain(details, msg, NULL);
+
+	/* we may have to emit a backtrace on FATL/WARN.
+	 * This must be the last statement for a tail jump.
+	 */
+	if (details & (DBG_DET_FAT_FATL|DBG_DET_FAT_WARN))
+		ha_backtrace_to_stderr(!!(details & DBG_DET_FAT_FATL));
+}
+
+/* the same, for use with a debug_count struct */
+eliminate_tail_calls void complain_with_dbg(struct debug_count *dbg)
+{
+	if (_HA_ATOMIC_FETCH_ADD(&dbg->count, 1) && dbg->type == DBG_BUG_ONCE)
+		return;
+	_complain(dbg->details, NULL, dbg);
+
+	/* we may have to emit a backtrace on FATL/WARN.
+	 * This must be the last statement for a tail jump.
+	 */
+	if (dbg->details & (DBG_DET_FAT_FATL|DBG_DET_FAT_WARN))
+		ha_backtrace_to_stderr(!!(dbg->details & DBG_DET_FAT_FATL));
 }
 
 /* parse a "debug dev exit" command. It always returns 1, though it should never return. */
@@ -1019,6 +1169,19 @@ int debug_parse_cli_check(char **args, char *payload, struct appctx *appctx, voi
 
 	_HA_ATOMIC_INC(&debug_commands_issued);
 	CHECK_IF(one > zero, "This was triggered on purpose from the CLI 'debug dev check' command.");
+	return 1;
+}
+
+/* parse a "debug dev abort" command. It always returns 1.
+ * Note: we make sure not to make the function static so that it appears in the trace.
+ */
+int debug_parse_cli_abort(char **args, char *payload, struct appctx *appctx, void *private)
+{
+	if (!cli_has_level(appctx, ACCESS_LVL_ADMIN))
+		return 1;
+
+	_HA_ATOMIC_INC(&debug_commands_issued);
+	ABORT_NOW("This was triggered on purpose from the CLI 'debug dev abort' command.");
 	return 1;
 }
 
@@ -1523,7 +1686,7 @@ static int debug_parse_cli_task(char **args, char *payload, struct appctx *appct
 	 * the TASK_COMMON part.
 	 */
 	if (!may_access(ptr) || !may_access(ptr + sizeof(struct tasklet) - 1) ||
-	    ((const struct tasklet *)ptr)->tid  < -1 ||
+	    ((const struct tasklet *)ptr)->tid  < -1 - MAX_THREADS||
 	    ((const struct tasklet *)ptr)->tid  >= (int)MAX_THREADS) {
 		ret = cli_err(appctx, "The designated memory area doesn't look like a valid task/tasklet\n");
 		goto leave;
@@ -1671,6 +1834,13 @@ static struct task *debug_task_handler(struct task *t, void *ctx, unsigned int s
 
 	t->expire = tick_add(now_ms, inter);
 
+	if (t->state & TASK_F_USR1) {
+		/* This is a time-printing task, we print the precise current time to stdout */
+		ullong time_ns = now_mono_time();
+		printf("task %p: time_ms=%llu.%llu\n", t, time_ns / 1000000ULL, time_ns % 1000000ULL);
+		return t;
+	}
+
 	/* half of the calls will wake up another entry */
 	rnd = statistical_prng();
 	if (rnd & 1) {
@@ -1709,7 +1879,7 @@ static struct task *debug_tasklet_handler(struct task *t, void *ctx, unsigned in
 }
 
 /* parse a "debug dev sched" command
- * debug dev sched {task|tasklet} [count=<count>] [mask=<mask>] [single=<single>] [inter=<inter>]
+ * debug dev sched {task|tasklet} [count=<count>] [mask=<mask>] [single=<single>] [inter=<inter>] [print=<print>] [rt=<rt>]
  */
 static int debug_parse_cli_sched(char **args, char *payload, struct appctx *appctx, void *private)
 {
@@ -1724,6 +1894,8 @@ static int debug_parse_cli_sched(char **args, char *payload, struct appctx *appc
 	unsigned long count = 0;
 	unsigned long thrid = tid;
 	unsigned int inter = 0;
+	unsigned int print = 0;
+	unsigned int rt = 0;
 	unsigned long i;
 	int mode = 0; // 0 = tasklet; 1 = task
 	unsigned long *tctx; // [0] = #tasks, [1] = inter, [2+] = { tl | (tsk+1) }
@@ -1736,7 +1908,7 @@ static int debug_parse_cli_sched(char **args, char *payload, struct appctx *appc
 	if (strcmp(args[3], "task") != 0 && strcmp(args[3], "tasklet") != 0) {
 		return cli_err(appctx,
 			       "Usage: debug dev sched {task|tasklet} { <obj> = <value> }*\n"
-			       "     <obj>   = {count | tid | inter }\n"
+			       "     <obj>   = {count | tid | inter | print | rt }\n"
 			       "     <value> = 64-bit dec/hex integer (0x prefix supported)\n"
 			       );
 	}
@@ -1755,6 +1927,10 @@ static int debug_parse_cli_sched(char **args, char *payload, struct appctx *appc
 			ptr = &thrid; size = sizeof(thrid);
 		} else if (isteq(name, ist("inter"))) {
 			ptr = &inter; size = sizeof(inter);
+		} else if (isteq(name, ist("print"))) {
+			ptr = &print; size = sizeof(print);
+		} else if (isteq(name, ist("rt"))) {
+			ptr = &rt; size = sizeof(rt);
 		} else
 			return cli_dynerr(appctx, memprintf(&msg, "Unsupported setting: '%s'.\n", word));
 
@@ -1777,6 +1953,9 @@ static int debug_parse_cli_sched(char **args, char *payload, struct appctx *appc
 		else
 			*(uint8_t *)ptr = new;
 	}
+
+	if (count == 0)
+		return cli_err(appctx, "count must be at least 1.\n");
 
 	tctx = calloc(count + 2, sizeof(*tctx));
 	if (!tctx)
@@ -1820,7 +1999,8 @@ static int debug_parse_cli_sched(char **args, char *payload, struct appctx *appc
 		unsigned long ctx = tctx[i + 2];
 
 		if (ctx & 1)
-			task_wakeup((struct task *)(ctx - 1), TASK_WOKEN_INIT);
+			task_wakeup((struct task *)(ctx - 1),
+			            TASK_WOKEN_INIT | (print ? TASK_F_USR1 : 0) | (rt ? TASK_RT : 0));
 		else
 			tasklet_wakeup((struct tasklet *)ctx);
 	}
@@ -1847,7 +2027,7 @@ static int debug_parse_cli_sched(char **args, char *payload, struct appctx *appc
 	return cli_err(appctx, "Not enough memory");
 }
 
-#if defined(DEBUG_DEV)
+#if defined(DEBUG_DEV) && defined(USE_TRACE)
 /* All of this is for "trace dbg" */
 
 static struct trace_source trace_dbg __read_mostly = {
@@ -1956,6 +2136,7 @@ static int debug_parse_cli_trace(char **args, char *payload, struct appctx *appc
 /* CLI state for "debug dev fd" */
 struct dev_fd_ctx {
 	int start_fd;
+	int hdr_done;
 };
 
 /* CLI parser for the "debug dev fd" command. The current FD to restart from is
@@ -1991,6 +2172,19 @@ static int debug_iohandler_fd(struct appctx *appctx)
 	chunk_reset(&trash);
 
 	thread_isolate();
+
+	/* thread groups may have their own FD tables, and even their own view
+	 * of the process's FDs, so let's always indicate which group the dump
+	 * is seen from.
+	 */
+	if (!ctx->hdr_done) {
+		chunk_printf(&trash, "# current tgid: %u\n", tgid);
+		if (applet_putchk(appctx, &trash) == -1) {
+			ret = 0;
+			goto leave;
+		}
+		ctx->hdr_done = 1;
+	}
 
 	/* we have two inner loops here, one for the proxy, the other one for
 	 * the buffer.
@@ -2113,13 +2307,18 @@ static int debug_iohandler_fd(struct appctx *appctx)
 				port = 0;
 			addrstr = sa2str(&sa, port, 0);
 			/* cleanup the output */
-			for  (i = 0; i < strlen(addrstr); i++) {
-				if (iscntrl((unsigned char)addrstr[i]) || !isprint((unsigned char)addrstr[i]))
-					addrstr[i] = '.';
-			}
+			if (addrstr) {
+				for  (i = 0; i < strlen(addrstr); i++) {
+					if (iscntrl((unsigned char)addrstr[i]) || !isprint((unsigned char)addrstr[i]))
+						addrstr[i] = '.';
+				}
 
-			chunk_appendf(&trash, " laddr=%s", addrstr);
-			free(addrstr);
+				chunk_appendf(&trash, " laddr=%s", addrstr);
+				free(addrstr);
+			}
+			else {
+				chunk_appendf(&trash, " laddr=?");
+			}
 		}
 
 		salen = sizeof(sa);
@@ -2132,12 +2331,17 @@ static int debug_iohandler_fd(struct appctx *appctx)
 				port = 0;
 			addrstr = sa2str(&sa, port, 0);
 			/* cleanup the output */
-			for  (i = 0; i < strlen(addrstr); i++) {
-				if ((iscntrl((unsigned char)addrstr[i])) || !isprint((unsigned char)addrstr[i]))
-					addrstr[i] = '.';
+			if (addrstr) {
+				for  (i = 0; i < strlen(addrstr); i++) {
+					if ((iscntrl((unsigned char)addrstr[i])) || !isprint((unsigned char)addrstr[i]))
+						addrstr[i] = '.';
+				}
+				chunk_appendf(&trash, " raddr=%s", addrstr);
+				free(addrstr);
 			}
-			chunk_appendf(&trash, " raddr=%s", addrstr);
-			free(addrstr);
+			else {
+				chunk_appendf(&trash, " raddr=?");
+			}
 		}
 
 		chunk_appendf(&trash, "\n");
@@ -2149,6 +2353,7 @@ static int debug_iohandler_fd(struct appctx *appctx)
 		}
 	}
 
+ leave:
 	thread_release();
 	return ret;
 }
@@ -2471,6 +2676,7 @@ static int debug_iohandler_counters(struct appctx *appctx)
 	chunk_printf(&trash, "Count     Type Location function(): \"condition\" [comment]\n");
 	for (ptr = ctx->start; ptr != ctx->stop; ptr++) {
 		const char *p, *name;
+		const char *rs; /* record separator */
 
 		if (ctx->types && !(ctx->types & (1 << ptr->type)))
 			continue;
@@ -2483,11 +2689,21 @@ static int debug_iohandler_counters(struct appctx *appctx)
 				name = p + 1;
 		}
 
+		/* make rs point either to the RS or to \0 */
+		rs = strchr(ptr->desc, '\x1e');
+		if (!rs)
+			rs = ptr->desc + strlen(ptr->desc);
+
 		if (ptr->type < DBG_COUNTER_TYPES)
-			chunk_appendf(&trash, "%-10u %3s %s:%d %s()%s%s%s\n",
+			chunk_appendf(&trash,
+				      "%-10u %3s %s:%d %s()" // cnt, type, name, line, func
+				      "%s%.*s%s%s%s%s%s\n", // \" <desc> \", ...
 				      ptr->count, bug_type[ptr->type],
 				      name, ptr->line, ptr->func,
-				      *ptr->desc ? ": " : "", ptr->desc,
+				      *ptr->desc ? ": \"" : "",
+				      (uint)(rs - ptr->desc), ptr->desc, /* .*s: first part */
+				      *ptr->desc ? "\"" : "",
+				      *rs ? " [" : "", *rs ? rs + 1 : "", *rs ? "]" : "", /* opt comment */
 				      (ptr->type == DBG_COUNT_IF && !debug_enable_counters) ? " (stopped)" : "");
 
 		if (applet_putchk(appctx, &trash) == -1) {
@@ -2612,6 +2828,12 @@ static int init_debug()
 		for (ptr = &__start_dbg_cnt; ptr < &__stop_dbg_cnt; ptr++) {
 			for (p = ptr->desc; *p; p++) {
 				if (*p < 0x20 || *p >= 0x7f) {
+					/* \x1E (record separator) is used as the delimiter between
+					 * description and comments. It may only appear once and may
+					 * not appear at the end of the string.
+					 */
+					if (*p == '\x1e' && *(p + 1) && !strchr(p + 1, '\x1e'))
+						continue;
 					ha_warning("Invalid character 0x%02x at position %d in description string at %s:%d %s()\n",
 						   (uchar)*p, (int)(p - ptr->desc), ptr->file, ptr->line, ptr->func);
 					ret = ERR_WARN;
@@ -2906,7 +3128,7 @@ process_info:
 	post_mortem.tgroup_ctx  = ha_tgroup_ctx;
 	post_mortem.thread_ctx  = ha_thread_ctx;
 	post_mortem.pools = &pools;
-	post_mortem.proxies = &proxies_list;
+	post_mortem.proxies = &main_proxies;
 	post_mortem.global = &global;
 	post_mortem.fdtab = &fdtab;
 	post_mortem.activity = activity;
@@ -3052,6 +3274,7 @@ static struct cli_kw_list cli_kws = {{ },{
 #if !defined(USE_OBSOLETE_LINKER)
 	{{ "debug", "counters", NULL },        "debug counters [?|all|bug|cnt|chk|glt]* : dump/reset rare event counters",          debug_parse_cli_counters, debug_iohandler_counters, NULL, NULL, 0 },
 #endif
+	{{ "debug", "dev", "abort", NULL },    "debug dev abort                         : call ABORT_NOW() and possibly crash",     debug_parse_cli_abort, NULL, NULL, NULL, ACCESS_EXPERT },
 	{{ "debug", "dev", "bug", NULL },      "debug dev bug                           : call BUG_ON() and crash",                 debug_parse_cli_bug,   NULL, NULL, NULL, ACCESS_EXPERT },
 	{{ "debug", "dev", "check", NULL },    "debug dev check                         : call CHECK_IF() and possibly crash",      debug_parse_cli_check, NULL, NULL, NULL, ACCESS_EXPERT },
 	{{ "debug", "dev", "close", NULL },    "debug dev close  <fd> [hard]            : close this file descriptor",              debug_parse_cli_close, NULL, NULL, NULL, ACCESS_EXPERT },
@@ -3076,7 +3299,7 @@ static struct cli_kw_list cli_kws = {{ },{
 	{{ "debug", "dev", "sym",   NULL },    "debug dev sym    <addr>                 : resolve symbol address",                  debug_parse_cli_sym,   NULL, NULL, NULL, ACCESS_EXPERT },
 	{{ "debug", "dev", "task",  NULL },    "debug dev task <ptr> [wake|expire|kill] : show/wake/expire/kill task/tasklet",      debug_parse_cli_task,  NULL, NULL, NULL, ACCESS_EXPERT },
 	{{ "debug", "dev", "tkill", NULL },    "debug dev tkill  [thr] [sig]            : send signal to thread",                   debug_parse_cli_tkill, NULL, NULL, NULL, ACCESS_EXPERT },
-#if defined(DEBUG_DEV)
+#if defined(DEBUG_DEV) && defined(USE_TRACE)
 	{{ "debug", "dev", "trace", NULL },    "debug dev trace [nbthr]                 : flood traces from that many threads",     debug_parse_cli_trace,  NULL, NULL, NULL, ACCESS_EXPERT },
 #endif
 	{{ "debug", "dev", "warn",  NULL },    "debug dev warn                          : call WARN_ON() and possibly crash",       debug_parse_cli_warn,  NULL, NULL, NULL, ACCESS_EXPERT },

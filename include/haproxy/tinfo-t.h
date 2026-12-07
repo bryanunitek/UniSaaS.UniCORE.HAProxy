@@ -47,10 +47,11 @@ struct thread_set {
 
 /* tasklet classes */
 enum {
-	TL_URGENT = 0,   /* urgent tasklets (I/O callbacks) */
-	TL_NORMAL = 1,   /* normal tasks */
-	TL_BULK   = 2,   /* bulk task/tasklets, streaming I/Os */
-	TL_HEAVY  = 3,   /* heavy computational tasklets (e.g. TLS handshakes) */
+	TL_RT     = 0,   /* rare but time-sensitive wakeups (e.g. stats collection) */
+	TL_URGENT = 1,   /* urgent tasklets (I/O callbacks) */
+	TL_NORMAL = 2,   /* normal tasks */
+	TL_BULK   = 3,   /* bulk task/tasklets, streaming I/Os */
+	TL_HEAVY  = 4,   /* heavy computational tasklets (e.g. TLS handshakes) */
 	TL_CLASSES       /* must be last */
 };
 
@@ -135,10 +136,10 @@ struct tgroup_ctx {
 	ulong threads_idle;               /* mask of threads idling in the poller */
 	ulong stopping_threads;           /* mask of threads currently stopping */
 
-	struct eb_root timers;            /* wait queue (sorted timers tree, global, accessed under wq_lock) */
-
 	uint niced_tasks;                 /* number of niced tasks in this group's run queues */
 	uint committed_extra_streams;     /* sum of extra front streams committed by muxes in this group */
+	struct fdtab *fdtab;              /* fdtab to be used by that thread group */
+	struct polled_mask *polled_mask;  /* polled_mask to be used by that thread group */
 
 	/* pad to cache line (64B) */
 	char __pad[0];                    /* unused except to check remaining room */

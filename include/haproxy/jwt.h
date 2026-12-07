@@ -24,14 +24,20 @@
 
 #include <haproxy/jwt-t.h>
 #include <haproxy/buf-t.h>
+#include <haproxy/ssl_ckch-t.h>
 
 #ifdef USE_OPENSSL
 enum jwt_alg jwt_parse_alg(const char *alg_str, unsigned int alg_len);
 int jwt_tokenize(const struct buffer *jwt, struct jwt_item *items, unsigned int item_num);
-int jwt_tree_load_cert(char *path, int pathlen, int tryload_cert, const char *file, int line, char **err);
+int jwt_tree_load_cert(char *path, int pathlen, const char *file, int line, char **err);
 
 enum jwt_vrfy_status jwt_verify(const struct buffer *token, const struct buffer *alg,
-				const struct buffer *key, int is_x509);
+				const struct buffer *key, jwt_verify_mode mode);
+
+int jwt_tree_create_entry_from_store(struct ckch_store *store, char **err);
+void jwt_tree_update_entry_from_store(struct ckch_store *store, int take_ref);
+int jwt_tree_delete_entry(char *path);
+int jwt_tree_get_pkey(char *path, EVP_PKEY **pkey, int get_pubkey);
 
 #endif /* USE_OPENSSL */
 

@@ -37,6 +37,7 @@ extern int ocsp_ex_index;
 #define SSL_OCSP_UPDATE_DELAY_MIN 5*60  /* 5 minutes */
 #define SSL_OCSP_UPDATE_MARGIN 60   /* 1 minute */
 #define SSL_OCSP_HTTP_ERR_REPLAY 60 /* 1 minute */
+#define SSL_OCSP_UPDATE_HTTP_TIMEOUT 10000 /* 10 seconds */
 
 #if defined(HAVE_SSL_OCSP)
 /*
@@ -81,6 +82,17 @@ struct ocsp_cbk_arg {
 		 */
 		struct certificate_ocsp *m_ocsp[SSL_SOCK_NUM_KEYTYPES];
 	};
+};
+
+struct ocsp_clt_check_ctx {
+	struct task *task;
+	struct httpclient *hc;
+	SSL *ssl;
+	OCSP_CERTID *cid;
+	X509 *issuer;
+	int state;
+	unsigned int ocsp_error;
+	int ocsp_status;
 };
 
 extern struct eb_root cert_ocsp_tree;

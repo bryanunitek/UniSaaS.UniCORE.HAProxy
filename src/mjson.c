@@ -27,7 +27,7 @@
 static double mystrtod(const char *str, int len, char **end);
 
 static int mjson_esc(int c, int esc) {
-  const char *p, *esc1 = "\b\f\n\r\t\\\"", *esc2 = "bfnrt\\\"";
+  const char *p, *esc1 = "\b\f\n\r\t\\\"/", *esc2 = "bfnrt\\\"/";
   for (p = esc ? esc1 : esc2; *p != '\0'; p++) {
     if (*p == c) return esc ? esc2[p - esc1] : esc1[p - esc2];
   }
@@ -176,7 +176,7 @@ struct msjon_get_data {
 static int plen1(const char *s) {
   int i = 0, n = 0;
   while (s[i] != '\0' && s[i] != '.' && s[i] != '[')
-    n++, i += s[i] == '\\' ? 2 : 1;
+    n++, i += (s[i] == '\\' && s[i + 1] != '\0') ? 2 : 1;
   // printf("PLEN: s: [%s], [%.*s] => %d\n", s, i, s, n);
   return n;
 }
@@ -184,9 +184,23 @@ static int plen1(const char *s) {
 static int plen2(const char *s) {
   int i = 0, __attribute__((unused)) n = 0;
   while (s[i] != '\0' && s[i] != '.' && s[i] != '[')
-    n++, i += s[i] == '\\' ? 2 : 1;
+    n++, i += (s[i] == '\\' && s[i + 1] != '\0') ? 2 : 1;
   // printf("PLEN: s: [%s], [%.*s] => %d\n", s, i, s, n);
   return i;
+}
+
+// Moves <*pos> past the array index it points to, i.e. from the opening '['
+// to the character following the closing ']'. Returns 0 if the index is not
+// a decimal number properly terminated by a ']', and leaves <*pos> untouched.
+// The scan never goes past the end of the string so that a truncated index
+// such as "$.a[" or "$.a[0" cannot cause an overread.
+static int skip_idx(const char *path, int *pos) {
+  int i = *pos + 1;
+  if (path[i] < '0' || path[i] > '9') return 0;
+  while (path[i] >= '0' && path[i] <= '9') i++;
+  if (path[i] != ']') return 0;
+  *pos = i + 1;
+  return 1;
 }
 
 static int kcmp(const char *a, const char *b, int n) {
@@ -213,21 +227,18 @@ static int mjson_get_cb(int tok, const char *s, int off, int len, void *ud) {
     if (data->d1 == data->d2 && data->path[data->pos] == '[') {
       data->i1 = 0;
       data->i2 = (int) mystrtod(&data->path[data->pos + 1], strlen(&data->path[data->pos + 1]),  NULL);
-      if (data->i1 == data->i2) {
+      if (data->i1 == data->i2 && skip_idx(data->path, &data->pos))
         data->d2++;
-        data->pos += 3;
-      }
     }
     if (!data->path[data->pos] && data->d1 == data->d2) data->obj = off;
     data->d1++;
   } else if (tok == ',') {
-    if (data->d1 == data->d2 + 1) {
+    // the matched element ended without the rest of the path
+    if (data->d1 == data->d2 && data->d2 > 0) return 1;
+    if (data->d1 == data->d2 + 1 && data->path[data->pos] == '[') {
       data->i1++;
-      if (data->i1 == data->i2) {
-        while (data->path[data->pos] != ']') data->pos++;
-        data->pos++;
+      if (data->i1 == data->i2 && skip_idx(data->path, &data->pos))
         data->d2++;
-      }
     }
   } else if (tok == MJSON_TOK_KEY && data->d1 == data->d2 + 1 &&
              data->path[data->pos] == '.' && s[off] == '"' &&
@@ -247,9 +258,13 @@ static int mjson_get_cb(int tok, const char *s, int off, int len, void *ud) {
       if (data->toklen) *data->toklen = off - data->obj + 1;
       return 1;
     }
+    // leaving the container holding the matched element
+    if (data->d1 < data->d2) return 1;
   } else if (MJSON_TOK_IS_VALUE(tok)) {
     // printf("TOK --> %d\n", tok);
-    if (data->d1 == data->d2 && !data->path[data->pos]) {
+    if (data->d1 == data->d2) {
+      // a scalar cannot hold the rest of the path
+      if (data->path[data->pos]) return 1;
       data->tok = tok;
       if (data->tokptr) *data->tokptr = s + off;
       if (data->toklen) *data->toklen = len;
@@ -461,7 +476,11 @@ static double mystrtod(const char *str, int len, char **end) {
     p++;
     if (p < end_p && *p == '-') p++, neg++;
     if (p < end_p && *p == '+') p++;
-    while (p < end_p && is_digit(*p)) e = e * 10 + *p++ - '0';
+    while (p < end_p && is_digit(*p)) {
+      /* beyond this, 10^e is already infinite or zero for a double */
+      if (e < 100000) e = e * 10 + *p - '0';
+      p++;
+    }
     i = e;
     if (neg) e = -e;
 #if 0

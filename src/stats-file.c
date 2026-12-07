@@ -766,8 +766,8 @@ static void shm_stats_file_preload(void)
 
 		obj_tgid = HA_ATOMIC_LOAD(&curr_obj->tgid);
 
-		/* ignore object if greater than our max tgid */
-		if (obj_tgid <= global.nbtgroups &&
+		/* ignore object if tgid greater than our max tgid (or null) */
+		if (obj_tgid && obj_tgid <= global.nbtgroups &&
 		    (node = guid_lookup(curr_obj->guid))) {
 			switch (*node->obj_type) {
 				case OBJ_TYPE_LISTENER:
@@ -813,7 +813,7 @@ static void shm_stats_file_preload(void)
 					} else if (curr_obj->type == SHM_STATS_FILE_OBJECT_TYPE_BE) {
 						if (!px->be_counters.shared.tg)
 							px->be_counters.shared.tg = calloc(global.nbtgroups, sizeof(*px->be_counters.shared.tg));
-						if (px->fe_counters.shared.tg == NULL)
+						if (px->be_counters.shared.tg == NULL)
 							goto release;
 						px->be_counters.shared.tg[obj_tgid - 1] = &curr_obj->data.be;
 					} else
@@ -849,7 +849,7 @@ int shm_stats_file_prepare(void)
 	BUG_ON(sizeof(struct shm_stats_file_hdr) != 672, "shm_stats_file_hdr struct size changed, "
 	       "it is part of the exported API: ensure all precautions were taken (ie: shm_stats_file "
 	       "version change) before adjusting this");
-	BUG_ON(sizeof(struct shm_stats_file_object) != 552, "shm_stats_file_object struct size changed, "
+	BUG_ON(sizeof(struct shm_stats_file_object) != 560, "shm_stats_file_object struct size changed, "
 	       "it is part of the exported API: ensure all precautions were taken (ie: shm_stats_file "
 	       "version change) before adjusting this");
 

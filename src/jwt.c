@@ -17,6 +17,7 @@
 
 #include <haproxy/api.h>
 #include <haproxy/tools.h>
+#include <haproxy/thread.h>
 #include <haproxy/openssl-compat.h>
 #include <haproxy/base64.h>
 #include <haproxy/jwt.h>
@@ -29,7 +30,11 @@
 
 /* Tree into which the public certificates used to validate JWTs will be stored. */
 static struct eb_root jwt_cert_tree = EB_ROOT_UNIQUE;
+/* Lock protecting the jwt_cert_tree. */
+__decl_thread(HA_RWLOCK_T jwt_tree_lock);
 
+/* Set whether "none" algorithm should be allowed or not */
+static int jwt_verify_allow_none_alg = 0;
 
 /*
  * The possible algorithm strings that can be found in a JWS's JOSE header are
@@ -134,24 +139,233 @@ int jwt_tokenize(const struct buffer *jwt, struct jwt_item *items, unsigned int 
 	return (ptr != jwt_end);
 }
 
+#define UPDATE_PKEY(dst, pkey) ({		\
+	EVP_PKEY_free(dst);			\
+	dst = pkey;				\
+	if (pkey) 				\
+		EVP_PKEY_up_ref(pkey);		\
+})
+
+/*
+ * Allocate a new entry for <path> and insert it into the JWT certificate tree.
+ * Both <pubkey> and <privkey> are optional and may be NULL, which is used to
+ * mark a certificate as known to the JWT tree while making it unusable by the
+ * jwt_verify/jwt_decrypt converters. The keys are not stolen: a reference is
+ * taken on each of them, so that the caller keeps the ownership of its own
+ * reference. If an entry already exists for this path, its keys are replaced in
+ * place instead of creating a duplicate entry.
+ * Returns 0 on success, -1 on allocation failure (and fills <err> if provided).
+ */
+static int jwt_tree_create_entry(char *path, int pathlen, EVP_PKEY *pubkey, EVP_PKEY *privkey, char **err)
+{
+	struct jwt_cert_tree_entry *entry = NULL;
+	struct ebmb_node *eb = NULL;
+
+	entry = calloc(1, sizeof(*entry) + pathlen + 1);
+	if (!entry) {
+		if (err)
+			memprintf(err, "%sunable to allocate memory (jwt_cert_tree_entry).\n", *err ? *err : "");
+		return -1;
+	}
+	memcpy(entry->path, path, pathlen + 1);
+
+	HA_RWLOCK_WRLOCK(JWT_LOCK, &jwt_tree_lock);
+	eb = ebst_insert(&jwt_cert_tree, &entry->node);
+
+	if (eb != &entry->node) {
+		/* An entry already exists for this path. This happens when
+		 * the "jwt" option was disabled then re-enabled on a
+		 * certificate. Update the key of the existing entry in place. */
+		ha_free(&entry);
+		entry = ebmb_entry(eb, struct jwt_cert_tree_entry, node);
+	}
+
+	++entry->refcount;
+
+	UPDATE_PKEY(entry->pubkey, pubkey);
+	UPDATE_PKEY(entry->privkey, privkey);
+
+	HA_RWLOCK_WRUNLOCK(JWT_LOCK, &jwt_tree_lock);
+
+	return 0;
+}
+
+/*
+ * Create (or update) the JWT tree entry matching the ckch_store <store>.
+ * When the store's "jwt" option is enabled, the public key is extracted from
+ * the certificate stored in <store> and the private key is taken from the store
+ * as well. An entry is created even when the option is disabled, but without
+ * any key: this way the certificate is known to the JWT tree and jwt_verify can
+ * return JWT_VRFY_UNAVAIL_CERT instead of JWT_VRFY_UNKNOWN_CERT.
+ * Returns 0 on success (or if nothing had to be done), non-zero on failure.
+ */
+int jwt_tree_create_entry_from_store(struct ckch_store *store, char **err)
+{
+	EVP_PKEY *pubkey = NULL;
+	EVP_PKEY *privkey = NULL;
+	int retval = 1;
+
+	if (!store)
+		return 0;
+
+	if (store->conf.jwt) {
+		/* X509_get_pubkey() returns an owned reference which is released
+		 * below. Note that the entry creation takes its own reference on
+		 * the key. */
+		pubkey = X509_get_pubkey(store->data->cert);
+		privkey = store->data->key;
+	}
+
+	retval = jwt_tree_create_entry(store->path, strlen(store->path), pubkey, privkey, err);
+	EVP_PKEY_free(pubkey);
+
+	return retval;
+}
+
+/*
+ * Update the JWT tree entry matching <store>'s path and take a new owner
+ * reference on it if <take_ref> is set, so that it can survive the release of
+ * the previous store. The entry is expected to already exist.
+ * This function is only meant to be called either with the "add/del ssl jwt"
+ * cli command or during the ckch_store_replace process where we update the
+ * corresponding JWT tree entry before deleting the previous ckch_store and
+ * inserting the new one in the ckch_store tree.
+ */
+void jwt_tree_update_entry_from_store(struct ckch_store *store, int take_ref)
+{
+	EVP_PKEY *pubkey = NULL;
+	EVP_PKEY *privkey = NULL;
+	struct jwt_cert_tree_entry *entry = NULL;
+	struct ebmb_node *eb = NULL;
+
+	if (!store)
+		return;
+
+	if (store->conf.jwt) {
+		/* X509_get_pubkey() returns an owned reference which is released
+		 * below. Note that the entry creation takes its own reference on
+		 * the key. */
+		pubkey = X509_get_pubkey(store->data->cert);
+		privkey = store->data->key;
+	}
+
+	HA_RWLOCK_WRLOCK(JWT_LOCK, &jwt_tree_lock);
+	eb = ebst_lookup(&jwt_cert_tree, store->path);
+	if (unlikely(!eb))
+		/* Should never happen */
+		goto end;
+
+	entry = ebmb_entry(eb, struct jwt_cert_tree_entry, node);
+
+	if (take_ref)
+		++entry->refcount;
+
+	UPDATE_PKEY(entry->pubkey, pubkey);
+	UPDATE_PKEY(entry->privkey, privkey);
+
+end:
+	EVP_PKEY_free(pubkey);
+	HA_RWLOCK_WRUNLOCK(JWT_LOCK, &jwt_tree_lock);
+}
+
+/*
+ * Remove the JWT tree entry matching <path> and release the references it held
+ * on its public and private keys. This must be used when the matching
+ * ckch_store is really being unloaded (certificate replaced or deleted) and
+ * not for temporary stores which are duplicates of an active one.
+ * Returns 0 (the entry may legitimately not exist).
+ */
+int jwt_tree_delete_entry(char *path)
+{
+	struct jwt_cert_tree_entry *entry = NULL;
+	struct ebmb_node *eb = NULL;
+
+	HA_RWLOCK_WRLOCK(JWT_LOCK, &jwt_tree_lock);
+	eb = ebst_lookup(&jwt_cert_tree, path);
+	if (eb != NULL) {
+		entry = ebmb_entry(eb, struct jwt_cert_tree_entry, node);
+
+		--entry->refcount;
+
+		if (entry->refcount <= 0) {
+			EVP_PKEY_free(entry->pubkey);
+			EVP_PKEY_free(entry->privkey);
+			ebmb_delete(eb);
+			free(entry);
+		}
+	}
+	HA_RWLOCK_WRUNLOCK(JWT_LOCK, &jwt_tree_lock);
+
+	return 0;
+}
+
+/*
+ * Look for the JWT tree entry matching <path> and return one of its keys.
+ * If <get_pubkey> is set, the public key used by jwt_verify is returned,
+ * otherwise the private key used by jwt_decrypt is returned.
+ * When <pkey> is NULL, no key is returned and the function only checks that the
+ * requested key is available for this entry (this is used to validate a
+ * certificate path at configuration parsing time).
+ * When a key is returned, a reference is taken on it and the caller is
+ * responsible for calling EVP_PKEY_free() on it.
+ * Returns 0 on success, JWT_VRFY_UNKNOWN_CERT if no entry exists for <path> or
+ * JWT_VRFY_UNAVAIL_CERT if the entry exists but the requested key is not
+ * available (e.g. "jwt" option disabled on the certificate).
+ */
+int jwt_tree_get_pkey(char *path, EVP_PKEY **pkey, int get_pubkey)
+{
+	struct jwt_cert_tree_entry *entry = NULL;
+	struct ebmb_node *eb = NULL;
+	int retval = JWT_VRFY_UNKNOWN_CERT;
+
+	HA_RWLOCK_RDLOCK(JWT_LOCK, &jwt_tree_lock);
+	eb = ebst_lookup(&jwt_cert_tree, path);
+
+	if (!eb)
+		goto end;
+
+	entry = ebmb_entry(eb, struct jwt_cert_tree_entry, node);
+
+	if (!pkey) {
+		/* We don't want to extract the key, just to check whether the
+		 * requested one is available. */
+		retval = (get_pubkey ? entry->pubkey : entry->privkey) ? 0 : JWT_VRFY_UNAVAIL_CERT;
+		goto end;
+	}
+
+	*pkey = get_pubkey ? entry->pubkey : entry->privkey;
+	if (*pkey)
+		EVP_PKEY_up_ref(*pkey);
+
+	retval = (*pkey ? 0 : JWT_VRFY_UNAVAIL_CERT);
+
+end:
+	HA_RWLOCK_RDUNLOCK(JWT_LOCK, &jwt_tree_lock);
+	return retval;
+}
+
 /*
  * Parse a public certificate and insert it into the jwt_cert_tree.
  * Returns 0 in case of success.
  */
-int jwt_tree_load_cert(char *path, int pathlen, int tryload_cert, const char *file, int line, char **err)
+int jwt_tree_load_cert(char *path, int pathlen, const char *file, int line, char **err)
 {
 	int retval = -1;
-	struct jwt_cert_tree_entry *entry = NULL;
 	EVP_PKEY *pubkey = NULL;
 	BIO *bio = NULL;
 	struct stat buf;
-	struct ebmb_node *eb = NULL;
 	struct ckch_store *store = NULL;
 
-	eb = ebst_lookup(&jwt_cert_tree, path);
-
-	if (eb)
-		return 0; /* Entry already in the tree, nothing to do. */
+	/* If an entry already exists for this path, the certificate was already
+	 * declared (for instance in a crt-store or a crt-list). Respect its
+	 * "jwt" option instead of enabling it implicitly: an entry without a
+	 * public key makes jwt_verify return JWT_VRFY_UNAVAIL_CERT. */
+	HA_RWLOCK_RDLOCK(JWT_LOCK, &jwt_tree_lock);
+	if (ebst_lookup(&jwt_cert_tree, path) != NULL) {
+		HA_RWLOCK_RDUNLOCK(JWT_LOCK, &jwt_tree_lock);
+		return 0;
+	}
+	HA_RWLOCK_RDUNLOCK(JWT_LOCK, &jwt_tree_lock);
 
 	if (stat(path, &buf) == 0) {
 		bio = BIO_new(BIO_s_file());
@@ -168,27 +382,20 @@ int jwt_tree_load_cert(char *path, int pathlen, int tryload_cert, const char *fi
 			 * named crt-store).
 			 */
 			if (pubkey) {
-				entry = calloc(1, sizeof(*entry) + pathlen + 1);
-				if (!entry) {
-					memprintf(err, "%sunable to allocate memory (jwt_cert_tree_entry).\n", err && *err ? *err : "");
+				retval = jwt_tree_create_entry(path, pathlen, pubkey, NULL, err);
+				if (retval < 0)
 					goto end;
-				}
-				memcpy(entry->path, path, pathlen + 1);
 
-				entry->pubkey = pubkey;
-
-				/* The entry insertion can't fail, we already
-				 * checked if the entry existed. */
-				ebst_insert(&jwt_cert_tree, &entry->node);
+				/* If entry creation went well, the pubkey
+				 * reference counter will have been incremented
+				 * already. */
+				EVP_PKEY_free(pubkey);
 
 				retval = 0;
 				goto end;
 			}
 		}
 	}
-
-	if (!tryload_cert)
-		goto end;
 
 	/* Look for an actual certificate or crt-store with the given name.
 	 * If the path corresponds to an actual certificate that was not loaded
@@ -225,27 +432,36 @@ int jwt_tree_load_cert(char *path, int pathlen, int tryload_cert, const char *fi
 			goto end;
 		}
 
-		if (ebst_insert(&ckchs_tree, &store->node) != &store->node) {
+		store->conf.jwt = 1;
+		retval = jwt_tree_create_entry_from_store(store, err);
+		if (retval) {
+			/* Something went wrong during the JWT tree entry
+			 * creation, likely an OOM, no point in inserting the
+			 * ckch_store in the tree if we cannot use it for JWT
+			 * validation. */
 			ckch_store_free(store);
 			HA_SPIN_UNLOCK(CKCH_LOCK, &ckch_lock);
 			goto end;
 		}
+
+		if (ebst_insert(&ckchs_tree, &store->node) != &store->node) {
+			/* The ckch_store was not inserted in the tree so the
+			 * corresponding jwt tree entry would not be removed in
+			 * ckch_store_free. */
+			jwt_tree_delete_entry(store->path);
+			ckch_store_free(store);
+			HA_SPIN_UNLOCK(CKCH_LOCK, &ckch_lock);
+			goto end;
+		}
+	} else {
+		store->conf.jwt = 1;
+		retval = jwt_tree_create_entry_from_store(store, err);
 	}
 
-	store->conf.jwt = 1;
-
-	retval = 0;
 
 	HA_SPIN_UNLOCK(CKCH_LOCK, &ckch_lock);
 
 end:
-	if (retval) {
-		/* Some error happened during pubkey parsing, remove the already
-		 * inserted node from the tree and free it.
-		 */
-		EVP_PKEY_free(pubkey);
-		free(entry);
-	}
 	BIO_free(bio);
 
 	return retval;
@@ -265,10 +481,6 @@ jwt_jwsverify_hmac(const struct jwt_ctx *ctx, const struct buffer *decoded_signa
 	unsigned int signature_length = 0;
 	unsigned char *hmac_res = NULL;
 	enum jwt_vrfy_status retval = JWT_VRFY_KO;
-
-	if (ctx->is_x509) {
-		return JWT_VRFY_UNMANAGED_ALG;
-	}
 
 	switch(ctx->alg) {
 	case JWS_ALG_HS256:
@@ -313,12 +525,20 @@ static int convert_ecdsa_sig(const struct jwt_ctx *ctx, struct buffer *signature
 		goto end;
 	}
 
-	if (b_data(signature) % 2) {
+	/* The signature must be made of R and S, each of them being exactly
+	 * the size of the curve's order (see section 3.4 of RFC7518).
+	 */
+	switch (ctx->alg) {
+	case JWS_ALG_ES256: bignum_len = 32; break;
+	case JWS_ALG_ES384: bignum_len = 48; break;
+	case JWS_ALG_ES512: bignum_len = 66; break;
+	default:            bignum_len = 0;  break;
+	}
+
+	if (!bignum_len || b_data(signature) != 2 * bignum_len) {
 		retval = JWT_VRFY_INVALID_TOKEN;
 		goto end;
 	}
-
-	bignum_len = b_data(signature) / 2;
 
 	ec_R = BN_bin2bn((unsigned char*)b_orig(signature), bignum_len, NULL);
 	ec_S = BN_bin2bn((unsigned char *)(b_orig(signature) + bignum_len), bignum_len, NULL);
@@ -365,8 +585,6 @@ jwt_jwsverify_rsa_ecdsa(const struct jwt_ctx *ctx, struct buffer *decoded_signat
 	EVP_MD_CTX *evp_md_ctx;
 	EVP_PKEY_CTX *pkey_ctx = NULL;
 	enum jwt_vrfy_status retval = JWT_VRFY_KO;
-	struct ebmb_node *eb = NULL;
-	struct jwt_cert_tree_entry *entry = NULL;
 	int is_ecdsa = 0;
 	int padding = RSA_PKCS1_PADDING;
 	EVP_PKEY *pubkey = NULL;
@@ -414,39 +632,10 @@ jwt_jwsverify_rsa_ecdsa(const struct jwt_ctx *ctx, struct buffer *decoded_signat
 	if (!evp_md_ctx)
 		return JWT_VRFY_OUT_OF_MEMORY;
 
-	if (ctx->is_x509) {
-		struct ckch_store *store = NULL;
-		if (!HA_SPIN_TRYLOCK(CKCH_LOCK, &ckch_lock)) {
-
-			store = ckchs_lookup(ctx->key);
-			if (store) {
-				if (store->conf.jwt) {
-					pubkey = X509_get_pubkey(store->data->cert);
-					if (pubkey)
-						EVP_PKEY_up_ref(pubkey);
-				} else
-					retval = JWT_VRFY_UNAVAIL_CERT;
-			}
-			HA_SPIN_UNLOCK(CKCH_LOCK, &ckch_lock);
-		}
-	} else {
-		/* Look for a public key in the JWT tree */
-		eb = ebst_lookup(&jwt_cert_tree, ctx->key);
-
-		if (eb) {
-			entry = ebmb_entry(eb, struct jwt_cert_tree_entry, node);
-
-			pubkey = entry->pubkey;
-			if (pubkey)
-				EVP_PKEY_up_ref(pubkey);
-		}
-	}
-
-	if (!pubkey) {
-		if (!retval)
-			retval = JWT_VRFY_UNKNOWN_CERT;
+	/* Look for a public key in the JWT tree. */
+	retval = jwt_tree_get_pkey(ctx->key, &pubkey, 1);
+	if (retval)
 		goto end;
-	}
 
 	/*
 	 * ECXXX signatures are a direct concatenation of the (R, S) pair and
@@ -493,7 +682,7 @@ end:
  * Returns 1 in case of success.
  */
 enum jwt_vrfy_status jwt_verify(const struct buffer *token, const struct buffer *alg,
-				const struct buffer *key, int is_x509_path)
+				const struct buffer *key, jwt_verify_mode mode)
 {
 	struct jwt_item items[JWT_ELT_MAX] = { { 0 } };
 	unsigned int item_num = JWT_ELT_MAX;
@@ -506,6 +695,9 @@ enum jwt_vrfy_status jwt_verify(const struct buffer *token, const struct buffer 
 
 	if (ctx.alg == JWT_ALG_DEFAULT)
 		return JWT_VRFY_UNKNOWN_ALG;
+
+	if (ctx.alg == JWS_ALG_NONE && !jwt_verify_allow_none_alg)
+		return JWT_VRFY_UNMANAGED_ALG;
 
 	if (jwt_tokenize(token, items, item_num))
 		return JWT_VRFY_INVALID_TOKEN;
@@ -536,7 +728,7 @@ enum jwt_vrfy_status jwt_verify(const struct buffer *token, const struct buffer 
 	decoded_sig->data = ret;
 	ctx.key = key->area;
 	ctx.key_length = key->data;
-	ctx.is_x509 = is_x509_path;
+	ctx.mode = mode;
 
 	/* We have all three sections, signature calculation can begin. */
 
@@ -546,6 +738,10 @@ enum jwt_vrfy_status jwt_verify(const struct buffer *token, const struct buffer 
 	case JWS_ALG_HS384:
 	case JWS_ALG_HS512:
 		/* HMAC + SHA-XXX */
+		if (mode == JWT_VRFY_MODE_CERT) {
+			retval = JWT_VRFY_UNMANAGED_ALG;
+			goto end;
+		}
 		retval = jwt_jwsverify_hmac(&ctx, decoded_sig);
 		break;
 	case JWS_ALG_RS256:
@@ -557,6 +753,12 @@ enum jwt_vrfy_status jwt_verify(const struct buffer *token, const struct buffer 
 	case JWS_ALG_PS256:
 	case JWS_ALG_PS384:
 	case JWS_ALG_PS512:
+
+		if (mode == JWT_VRFY_MODE_SECRET) {
+			retval = JWT_VRFY_UNMANAGED_ALG;
+			goto end;
+		}
+
 		/* RSASSA-PKCS1-v1_5 + SHA-XXX */
 		/* ECDSA using P-XXX and SHA-XXX */
 		/* RSASSA-PSS using SHA-XXX and MGF1 with SHA-XXX */
@@ -574,22 +776,52 @@ end:
 	return retval;
 }
 
+/* Parse 'jwt.allow_none_arg' option */
+static int cfg_parse_global_jwt_none_alg(char **args, int section_type, struct proxy *curpx,
+                                         const struct proxy *defpx, const char *file, int linenum, char **err)
+{
+	if (*args[1]) {
+		memprintf(err, "parsing [%s:%d]: keyword '%s' in '%s' section does not take any arguments.\n", file, linenum, args[0], cursection);
+		goto error;
+	}
+
+	jwt_verify_allow_none_alg = 1;
+
+	return 0;
+
+error:
+	return -1;
+}
+
+
 
 static void jwt_deinit(void)
 {
 	struct ebmb_node *node = NULL;
 	struct jwt_cert_tree_entry *entry = NULL;
 
+	HA_RWLOCK_WRLOCK(JWT_LOCK, &jwt_tree_lock);
+
 	node = ebmb_first(&jwt_cert_tree);
 	while (node) {
 		entry = ebmb_entry(node, struct jwt_cert_tree_entry, node);
 		ebmb_delete(node);
 		EVP_PKEY_free(entry->pubkey);
+		EVP_PKEY_free(entry->privkey);
 		ha_free(&entry);
 		node = ebmb_first(&jwt_cert_tree);
 	}
+
+	HA_RWLOCK_WRUNLOCK(JWT_LOCK, &jwt_tree_lock);
 }
 REGISTER_POST_DEINIT(jwt_deinit);
+
+static struct cfg_kw_list cfg_kws = {ILH, {
+	{ CFG_GLOBAL, "jwt.allow_none_alg", cfg_parse_global_jwt_none_alg },
+	{ 0, NULL, NULL },
+}};
+
+INITCALL1(STG_REGISTER, cfg_register_keywords, &cfg_kws);
 
 
 #endif /* USE_OPENSSL */

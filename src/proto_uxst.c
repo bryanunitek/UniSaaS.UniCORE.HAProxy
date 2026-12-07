@@ -35,7 +35,6 @@
 #include <haproxy/proto_uxst.h>
 #include <haproxy/sock.h>
 #include <haproxy/sock_unix.h>
-#include <haproxy/tools.h>
 #include <haproxy/version.h>
 
 
@@ -316,10 +315,6 @@ static int uxst_connect_server(struct connection *conn, int flags)
 	BUG_ON(!conn->dst);
 
 	switch (obj_type(conn->target)) {
-	case OBJ_TYPE_PROXY:
-		be = __objt_proxy(conn->target);
-		srv = NULL;
-		break;
 	case OBJ_TYPE_SERVER:
 		srv = __objt_server(conn->target);
 		be = srv->proxy;
@@ -368,18 +363,21 @@ static int uxst_connect_server(struct connection *conn, int flags)
 
 			qfprintf(stderr,"Connect() failed for backend %s: %s (%s).\n", be->id, msg, strerror(errno));
 			close(fd);
+			conn->handle.fd = DEAD_FD_MAGIC;
 			send_log(be, LOG_ERR, "Connect() failed for backend %s: %s (%s).\n", be->id, msg, strerror(errno));
 			conn->flags |= CO_FL_ERROR;
 			return SF_ERR_RESOURCE;
 		}
 		else if (errno == ETIMEDOUT) {
 			close(fd);
+			conn->handle.fd = DEAD_FD_MAGIC;
 			conn->err_code = CO_ER_SOCK_ERR;
 			conn->flags |= CO_FL_ERROR;
 			return SF_ERR_SRVTO;
 		}
 		else {	// (errno == ECONNREFUSED || errno == ENETUNREACH || errno == EACCES || errno == EPERM)
 			close(fd);
+			conn->handle.fd = DEAD_FD_MAGIC;
 			conn->err_code = CO_ER_SOCK_ERR;
 			conn->flags |= CO_FL_ERROR;
 			return SF_ERR_SRVCL;

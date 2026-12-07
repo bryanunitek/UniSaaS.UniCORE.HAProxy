@@ -32,6 +32,8 @@ haproxy h1 -conf {
     .endif
         tune.ssl.capture-buffer-size 1
         stats socket "${tmpdir}/h1/stats" level admin
+        jwt.allow_none_alg
+        expose-deprecated-directives
 
     defaults
         mode http
@@ -49,6 +51,13 @@ haproxy h1 -conf {
         use_backend auth_bearer_be if { path /auth_bearer }
         default_backend dflt_be
 
+    # Frontend used only to check binary HMAC secrets containing '\0' characters
+    frontend bin_hmac_fe
+        bind "fd@${binhmacfe}"
+        http-request set-var(txn.key) str(YQBiY2RlZg==),b64dec
+        http-request set-var(txn.ikey) int(12345)
+        http-request return status 200 hdr x-res "%[req.hdr(x-tok),jwt_verify(HS256,txn.key)]" hdr x-int "%[req.hdr(x-tok),jwt_verify(HS256,txn.ikey)]"
+
     crt-store named_store
         load crt "${testdir}/cert.rsa.pem" jwt on
 
@@ -61,9 +70,22 @@ haproxy h1 -conf {
         http-response set-header x-jwt-token %[var(txn.bearer)]
         http-response set-header x-jwt-alg %[var(txn.jwt_alg)]
 
+        # both query converters return the decoded part they are named
+        # after when they are called without any argument, and perform a
+        # json_query on it otherwise
+        http-response set-header x-jwt-header %[var(txn.bearer),jwt_header_query]
+        http-response set-header x-jwt-payload %[var(txn.bearer),jwt_payload_query]
+        http-response set-header x-jwt-sub %[var(txn.bearer),jwt_payload_query('$.sub')]
+        http-response set-header x-jwt-iat %[var(txn.bearer),jwt_payload_query('$.iat',"int"),add(1)]
+        http-response set-header x-jwt-nokey %[var(txn.bearer),jwt_payload_query('$.nokey')]
+
         http-response set-header x-jwt-verify-HS256 %[var(txn.bearer),jwt_verify(txn.jwt_alg,"hmac key hs256")] if { var(txn.jwt_alg) -m str "HS256" }
         http-response set-header x-jwt-verify-HS384 %[var(txn.bearer),jwt_verify(txn.jwt_alg,"hmac key hs384")] if { var(txn.jwt_alg) -m str "HS384" }
         http-response set-header x-jwt-verify-HS512 %[var(txn.bearer),jwt_verify(txn.jwt_alg,"hmac key hs512")] if { var(txn.jwt_alg) -m str "HS512" }
+
+        http-response set-header x-jwt-verify-secret-HS256 %[var(txn.bearer),jwt_verify_secret(txn.jwt_alg,"hmac key hs256")] if { var(txn.jwt_alg) -m str "HS256" }
+        http-response set-header x-jwt-verify-secret-HS384 %[var(txn.bearer),jwt_verify_secret(txn.jwt_alg,"hmac key hs384")] if { var(txn.jwt_alg) -m str "HS384" }
+        http-response set-header x-jwt-verify-secret-HS512 %[var(txn.bearer),jwt_verify_secret(txn.jwt_alg,"hmac key hs512")] if { var(txn.jwt_alg) -m str "HS512" }
         server s1 ${s1_addr}:${s1_port}
 
     backend rsXXX_be
@@ -141,12 +163,14 @@ haproxy h1 -conf {
     backend dflt_be
         http-request set-var(txn.bearer) http_auth_bearer
         http-request set-var(txn.jwt_alg) var(txn.bearer),jwt_header_query('$.alg')
+        http-request set-var(txn.cert) req.hdr(x-jwt-cert) if { req.hdr(x-jwt-cert) -m found }
 
         http-request set-var(txn.jwt_verify) var(txn.bearer),jwt_verify(txn.jwt_alg,"unknown_cert.pem")
 
         http-response set-header x-jwt-token %[var(txn.bearer)]
         http-response set-header x-jwt-alg %[var(txn.jwt_alg)]
         http-response set-header x-jwt-verify %[var(txn.jwt_verify)]
+        http-response set-header x-jwt-cert-verify %[var(txn.bearer),jwt_verify_cert(txn.jwt_alg,txn.cert)] if { var(txn.cert) -m found }
 
         server s1 ${s1_addr}:${s1_port}
 
@@ -164,6 +188,14 @@ client c1 -connect ${h1_mainfe_sock} {
     expect resp.status == 200
     expect resp.http.x-jwt-alg == "HS256"
     expect resp.http.x-jwt-verify-HS256 == "1"
+    expect resp.http.x-jwt-verify-secret-HS256 == "1"
+    # the two parts of that token are {"alg":"HS256","typ":"JWT"} and
+    # {"sub":"1234567890","name":"John Doe","iat":1516239022}
+    expect resp.http.x-jwt-header ~ "\"alg\":\"HS256\""
+    expect resp.http.x-jwt-payload ~ "\"name\":\"John Doe\""
+    expect resp.http.x-jwt-sub == "1234567890"
+    expect resp.http.x-jwt-iat == "1516239023"
+    expect resp.http.x-jwt-nokey == ""
 } -run
 
 client c2 -connect ${h1_mainfe_sock} {
@@ -177,6 +209,7 @@ client c2 -connect ${h1_mainfe_sock} {
     expect resp.status == 200
     expect resp.http.x-jwt-alg == "HS384"
     expect resp.http.x-jwt-verify-HS384 == "1"
+    expect resp.http.x-jwt-verify-secret-HS384 == "1"
 } -run
 
 client c3 -connect ${h1_mainfe_sock} {
@@ -190,6 +223,7 @@ client c3 -connect ${h1_mainfe_sock} {
     expect resp.status == 200
     expect resp.http.x-jwt-alg == "HS512"
     expect resp.http.x-jwt-verify-HS512 == "1"
+    expect resp.http.x-jwt-verify-secret-HS512 == "1"
 } -run
 
 # The following token is invalid (it has three extra characters at the end of the signature)
@@ -204,6 +238,7 @@ client c4 -connect ${h1_mainfe_sock} {
     expect resp.status == 200
     expect resp.http.x-jwt-alg == "HS512"
     expect resp.http.x-jwt-verify-HS512 == "-3"
+    expect resp.http.x-jwt-verify-secret-HS512 == "-3"
 } -run
 
 
@@ -583,3 +618,63 @@ client c29 -connect ${h1_mainfe_sock} {
     expect resp.http.x-jwt-verify == "-3"
 } -run
 
+# Check binary HMAC secrets
+client c30 -connect ${h1_binhmacfe_sock} {
+    # signed with the full secret "a\0bcdef"
+    txreq -hdr "x-tok: eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJzdWIiOiJ4In0.x8ao0qtdSK7Gp8GOzciqyucdsYIupoT46NutNBuvnsk"
+    rxresp
+    expect resp.status == 200
+    expect resp.http.x-res == "1"
+
+    # signed with the truncated secret "a"
+    txreq -hdr "x-tok: eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJzdWIiOiJ4In0.rtjwa3Fd19oC-izY5CrSva-VlzmxyLsYDVy0gtkWqkQ"
+    rxresp
+    expect resp.status == 200
+    expect resp.http.x-res == "0"
+
+    # signed with "12345", the integer variable's string form
+    txreq -hdr "x-tok: eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJzdWIiOiJ4In0.uigQcqlOQfXIx6y3FZoQiyA_vnvq6jCU0DKT33UXW1Q"
+    rxresp
+    expect resp.status == 200
+    expect resp.http.x-int == "1"
+} -run
+
+# The JWT entry of a certificate created through "new ssl cert" must survive
+# the "commit ssl cert" call even when the certificate does not use JWT. It is
+# kept as a keyless entry so that jwt_verify_cert() reports
+# JWT_VRFY_UNAVAIL_CERT (-7) instead of JWT_VRFY_UNKNOWN_CERT (-5).
+shell {
+    echo "new ssl cert ${tmpdir}/keyless.pem" | socat "${tmpdir}/h1/stats" -
+    printf "set ssl cert ${tmpdir}/keyless.pem <<\n$(cat ${testdir}/cert.rsa.pem)\n\n" | socat "${tmpdir}/h1/stats" -
+    echo "commit ssl cert ${tmpdir}/keyless.pem" | socat "${tmpdir}/h1/stats" -
+}
+
+client c31 -connect ${h1_mainfe_sock} {
+    txreq -url "/errors" \
+          -hdr "Authorization: Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.AA" \
+          -hdr "x-jwt-cert: ${tmpdir}/keyless.pem"
+    rxresp
+    expect resp.status == 200
+    expect resp.http.x-jwt-cert-verify == "-7"
+} -run
+
+# Repeated "add/del ssl jwt" on a certificate must not leak references on its
+# JWT entry. Once the certificate is deleted, the entry must be removed and
+# jwt_verify_cert() must return JWT_VRFY_UNKNOWN_CERT (-5).
+shell {
+    echo "add ssl jwt ${tmpdir}/keyless.pem" | socat "${tmpdir}/h1/stats" -
+    echo "del ssl jwt ${tmpdir}/keyless.pem" | socat "${tmpdir}/h1/stats" -
+    echo "add ssl jwt ${tmpdir}/keyless.pem" | socat "${tmpdir}/h1/stats" -
+    echo "del ssl jwt ${tmpdir}/keyless.pem" | socat "${tmpdir}/h1/stats" -
+
+    echo "del ssl cert ${tmpdir}/keyless.pem" | socat "${tmpdir}/h1/stats" -
+}
+
+client c32 -connect ${h1_mainfe_sock} {
+    txreq -url "/errors" \
+          -hdr "Authorization: Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.AA" \
+          -hdr "x-jwt-cert: ${tmpdir}/keyless.pem"
+    rxresp
+    expect resp.status == 200
+    expect resp.http.x-jwt-cert-verify == "-5"
+} -run

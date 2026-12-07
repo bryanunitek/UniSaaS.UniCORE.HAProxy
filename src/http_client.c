@@ -21,6 +21,12 @@
 #include <haproxy/global.h>
 #include <haproxy/istbuf.h>
 #include <haproxy/h1_htx.h>
+#ifdef USE_LUA
+#include <haproxy/chunk.h>
+#include <haproxy/hlua.h>
+#include <haproxy/hlua_fcn.h>
+#include <haproxy/task.h>
+#endif
 #include <haproxy/http.h>
 #include <haproxy/http_ana-t.h>
 #include <haproxy/http_client.h>
@@ -35,9 +41,13 @@
 #include <haproxy/ssl_sock.h>
 #include <haproxy/sock_inet.h>
 #include <haproxy/stconn.h>
-#include <haproxy/tools.h>
 
 #include <string.h>
+
+#ifdef USE_LUA
+static int class_httpclient_ref; /* httpclient LUA class */
+static int class_httpclient_request_ref; /* httpclient request LUA class */
+#endif
 
 static struct proxy *httpclient_proxy;
 
@@ -157,7 +167,7 @@ int httpclient_req_gen(struct httpclient *hc, const struct ist url, enum http_me
 	/* If req.payload was set, does not set the end of stream which *MUST*
 	 * be set in the callback */
 	if (!hc->ops.req_payload)
-		htx->flags |= HTX_FL_EOM;
+		htx_set_eom(htx);
 
 	htx_to_buf(htx, &hc->req.buf);
 
@@ -165,6 +175,20 @@ int httpclient_req_gen(struct httpclient *hc, const struct ist url, enum http_me
 error:
 	err_code |= ERR_ALERT | ERR_ABORT;
 	return err_code;
+}
+
+/*
+ * Must be called by the caller when it has consumed data from the httpclient
+ * response buffer, to let the applet fill it again. It is automatically called
+ * by httpclient_res_xfer(). Callers accessing <hc->res.buf> by hand must call it
+ * by themselves.
+ */
+void httpclient_res_consumed(struct httpclient *hc)
+{
+	if (hc->appctx) {
+		applet_will_consume(hc->appctx);
+		appctx_wakeup(hc->appctx);
+	}
 }
 
 /*
@@ -180,14 +204,15 @@ int httpclient_res_xfer(struct httpclient *hc, struct buffer *dst)
 
 	ret = b_force_xfer(dst, &hc->res.buf, MIN(room, b_data(&hc->res.buf)));
 
-	/* call the client once we consumed all data */
-	if (!b_data(&hc->res.buf)) {
+	if (!b_data(&hc->res.buf))
 		b_free(&hc->res.buf);
-		if (ret && hc->appctx) {
-			applet_will_consume(hc->appctx);
-			appctx_wakeup(hc->appctx);
-		}
-	}
+
+	/* Some room was released in the response buffer. Notify the applet it
+	 * can fill it again.
+	 */
+	if (ret)
+		httpclient_res_consumed(hc);
+
 	return ret;
 }
 
@@ -225,17 +250,9 @@ int httpclient_req_xfer(struct httpclient *hc, struct ist src, int end)
 
 	/* if we copied all the data and the end flag is set */
 	if ((istlen(src) == ret) && end) {
-		/* no more data are expected. If the HTX buffer is empty, be
-		 * sure to add something (EOT block in this case) to have
-		 * something to send. It is important to be sure the EOM flags
-		 * will be handled by the endpoint. Because the message is
-		 * empty, this should not fail. Otherwise it is an error
-		 */
-		if (htx_is_empty(htx)) {
-			if (!htx_add_endof(htx, HTX_BLK_EOT))
-				goto end;
-		}
-		htx->flags |= HTX_FL_EOM;
+		/* no more data are expected */
+		if (!htx_set_eom(htx))
+			goto end;
 	}
 	htx_to_buf(htx, &hc->req.buf);
 
@@ -247,7 +264,7 @@ int httpclient_req_xfer(struct httpclient *hc, struct ist src, int end)
 /* Set the 'timeout server' in ms for the next httpclient request */
 void httpclient_set_timeout(struct httpclient *hc, int timeout)
 {
-	hc->timeout_server = timeout;
+	hc->timeout_server = MS_TO_TICKS(timeout);
 }
 
 /*
@@ -494,7 +511,7 @@ int httpclient_set_proxy(struct httpclient *hc, struct proxy *px)
 
 	hc->px = px;
 
-	for (srv = px->srv; srv != NULL; srv = srv->next) {
+	list_for_each_entry(srv, &px->servers, el_px) {
 		if (srv->xprt == xprt_get(XPRT_RAW)) {
 			hc->srv_raw = srv;
 #ifdef USE_OPENSSL
@@ -515,6 +532,7 @@ void httpclient_applet_io_handler(struct appctx *appctx)
 	struct htx *htx;
 	struct htx_sl *sl = NULL;
 	uint32_t hdr_num;
+	int res_has_eom = 0;
 	int ret;
 
 	if (unlikely(applet_fl_test(appctx, APPCTX_FL_EOS|APPCTX_FL_ERROR))) {
@@ -558,7 +576,7 @@ void httpclient_applet_io_handler(struct appctx *appctx)
 					goto out;
 				}
 
-				if (htx->flags & HTX_FL_EOM) { /* check if a body need to be added */
+				if (htx_msg_ended(htx)) { /* check if a body need to be added */
 					appctx->st0 = HTTPCLIENT_S_RES_STLINE;
 					applet_set_eoi(appctx);
 					goto out; /* we need to leave the IO handler once we wrote the request */
@@ -594,11 +612,11 @@ void httpclient_applet_io_handler(struct appctx *appctx)
 					hc->ops.req_payload(hc);
 
 					hc_htx = htxbuf(&hc->req.buf);
-					if (htx_is_empty(hc_htx))
+					if (htx_is_empty_noerr(hc_htx))
 						goto out;
 
 					htx = htx_from_buf(outbuf);
-					if (htx_is_empty(htx)) {
+					if (htx_is_empty_noerr(htx)) {
 						/* Here htx_to_buf() will set buffer data to 0 because
 						 * the HTX is empty, and allow us to do an xfer.
 						 */
@@ -610,11 +628,6 @@ void httpclient_applet_io_handler(struct appctx *appctx)
 							applet_have_more_data(appctx);
 							goto out;
 						}
-
-						/* we must copy the EOM if we empty the buffer */
-						if (htx_is_empty(hc_htx)) {
-							htx->flags |= (hc_htx->flags & HTX_FL_EOM);
-						}
 						htx_to_buf(htx, outbuf);
 						htx_to_buf(hc_htx, &hc->req.buf);
 					}
@@ -625,8 +638,8 @@ void httpclient_applet_io_handler(struct appctx *appctx)
 
 				htx = htxbuf(outbuf);
 
-				/* if the request contains the HTX_FL_EOM, we finished the request part. */
-				if (htx->flags & HTX_FL_EOM) {
+				/* if the request contains the EOM, we finished the request part. */
+				if (htx_msg_ended(htx)) {
 					appctx->st0 = HTTPCLIENT_S_RES_STLINE;
 					applet_set_eoi(appctx);
 					goto out; /* we need to leave the IO handler once we wrote the request */
@@ -654,6 +667,7 @@ void httpclient_applet_io_handler(struct appctx *appctx)
 				htx = htxbuf(inbuf);
 				if (htx_get_head_type(htx) != HTX_BLK_RES_SL)
 					goto error;
+				res_has_eom = htx_msg_ended(htx);
 				blk = DISGUISE(htx_get_head_blk(htx));
 				sl = htx_get_blk_ptr(htx, blk);
 
@@ -677,6 +691,10 @@ void httpclient_applet_io_handler(struct appctx *appctx)
 
 				/* copy the status line in the httpclient */
 				hc->res.status = sl->info.res.status;
+
+				if (__sc_strm(appctx_sc(appctx))->flags & SF_ERR_MASK)
+					hc->res.status = 0;
+
 				hc->res.vsn = istdup(htx_sl_res_vsn(sl));
 				hc->res.reason = istdup(htx_sl_res_reason(sl));
 				htx_remove_blk(htx, blk);
@@ -687,7 +705,7 @@ void httpclient_applet_io_handler(struct appctx *appctx)
 
 				/* if there is no HTX data anymore and the EOM flag is
 				 * set, leave (no body) */
-				if (htx_is_empty(htx) && htx->flags & HTX_FL_EOM)
+				if (htx_is_empty(htx) && res_has_eom)
 					appctx->st0 = HTTPCLIENT_S_RES_END;
 				else
 					appctx->st0 = HTTPCLIENT_S_RES_HDR;
@@ -706,7 +724,7 @@ void httpclient_applet_io_handler(struct appctx *appctx)
 
 				htx = htxbuf(inbuf);
 				BUG_ON(htx_is_empty(htx));
-
+				res_has_eom = htx_msg_ended(htx);
 				if (hc->options & HTTPCLIENT_O_RES_HTX) {
 					/* HTX mode transfers the header to the hc buffer */
 					struct htx *hc_htx;
@@ -724,9 +742,6 @@ void httpclient_applet_io_handler(struct appctx *appctx)
 					}
 					else
 						applet_fl_clr(appctx, APPCTX_FL_INBLK_FULL);
-
-					if (htx->flags & HTX_FL_EOM)
-						hc_htx->flags |= HTX_FL_EOM;
 
 					htx_to_buf(hc_htx, &hc->res.buf);
 
@@ -773,7 +788,7 @@ void httpclient_applet_io_handler(struct appctx *appctx)
 
 				/* if there is no HTX data anymore and the EOM flag is
 				 * set, leave (no body) */
-				if (htx_is_empty(htx) && htx->flags & HTX_FL_EOM) {
+				if (htx_is_empty(htx) && res_has_eom) {
 					appctx->st0 = HTTPCLIENT_S_RES_END;
 				} else {
 					appctx->st0 = HTTPCLIENT_S_RES_BODY;
@@ -798,6 +813,7 @@ void httpclient_applet_io_handler(struct appctx *appctx)
 					applet_need_more_data(appctx);
 					goto out;
 				}
+				res_has_eom = htx_msg_ended(htx);
 
 				if (!b_alloc(&hc->res.buf, DB_MUX_TX)) {
 					applet_wont_consume(appctx);
@@ -814,9 +830,6 @@ void httpclient_applet_io_handler(struct appctx *appctx)
 						applet_wont_consume(appctx);
 					else
 						applet_fl_clr(appctx, APPCTX_FL_INBLK_FULL);
-
-					if (htx_is_empty(htx) && (htx->flags & HTX_FL_EOM))
-						hc_htx->flags |= HTX_FL_EOM;
 
 					htx_to_buf(hc_htx, &hc->res.buf);
 				} else {
@@ -858,7 +871,7 @@ void httpclient_applet_io_handler(struct appctx *appctx)
 					hc->ops.res_payload(hc);
 
 				/* if not finished, should be called again */
-				if ((htx_is_empty(htx) && (htx->flags & HTX_FL_EOM))) {
+				if (htx_is_empty(htx) && res_has_eom) {
 					appctx->st0 = HTTPCLIENT_S_RES_END;
 					htx_to_buf(htx, inbuf);
 					break;
@@ -875,8 +888,17 @@ void httpclient_applet_io_handler(struct appctx *appctx)
 	}
 
 out:
-	if (appctx->st0 != HTTPCLIENT_S_RES_END && !b_is_null(&hc->res.buf)) {
-		/* Don't accept more data while the httpclient response buffer is not empty */
+	if (hc && appctx->st0 != HTTPCLIENT_S_RES_END &&
+	    !(hc->options & HTTPCLIENT_O_RES_ACCUM) && b_data(&hc->res.buf)) {
+		/* Don't accept more data while the httpclient response buffer is
+		 * not empty. It will be re-enabled by the caller, when it will
+		 * consume these data.
+		 *
+		 * This is only performed for callers consuming the response on
+		 * the fly. The others expect to retrieve the whole payload at
+		 * the end of the response. For these ones, we must continue to
+		 * fill the response buffer.
+		 */
 		applet_wont_consume(appctx);
 	}
 	return;
@@ -948,15 +970,7 @@ int httpclient_applet_init(struct appctx *appctx)
 	}
 
 	s = appctx_strm(appctx);
-	s->target = target;
-	if (objt_server(s->target)) {
-		struct server *srv = __objt_server(s->target);
-
-		if (srv->counters.shared.tg)
-			s->sv_tgcounters = __objt_server(s->target)->counters.shared.tg[tgid - 1];
-		else
-			s->sv_tgcounters = NULL;
-	}
+	stream_set_target(s, target);
 
 	/* set the "timeout server" */
 	s->scb->ioto = hc->timeout_server;
@@ -1174,6 +1188,12 @@ struct proxy *httpclient_create_proxy(const char *id)
 		goto err;
 	}
 #endif
+	if (ssl_sock_init_srv(srv_ssl)) {
+		memprintf(&errmsg, "out of memory.");
+		err_code |= ERR_ALERT | ERR_FATAL;
+		goto err;
+	}
+
 	srv_ssl->ssl_ctx.verify = httpclient_ssl_verify;
 	/* if the verify is required, try to load the system CA */
 	if (httpclient_ssl_verify == SSL_SOCK_VERIFY_REQUIRED) {
@@ -1199,8 +1219,7 @@ struct proxy *httpclient_create_proxy(const char *id)
 #endif
 
 	/* add the proxy in the proxy list only if everything is successful */
-	px->next = proxies_list;
-	proxies_list = px;
+	main_proxies_register(px);
 
 	if (httpclient_resolve_init(px) != 0) {
 		memprintf(&errmsg, "cannot initialize resolvers.");
@@ -1270,7 +1289,7 @@ static int httpclient_postcheck_proxy(struct proxy *curproxy)
 #ifdef USE_OPENSSL
 	/* initialize the SNI for the SSL servers */
 
-	for (srv = curproxy->srv; srv != NULL; srv = srv->next) {
+	list_for_each_entry(srv, &curproxy->servers, el_px) {
 		if (srv->xprt == xprt_get(XPRT_SSL)) {
 			srv_ssl = srv;
 		}
@@ -1487,3 +1506,563 @@ static struct cfg_kw_list cfg_kws = {ILH, {
 }};
 
 INITCALL1(STG_REGISTER, cfg_register_keywords, &cfg_kws);
+
+/*
+ *
+ *
+ * Class HTTPClient
+ *
+ *
+ */
+#ifdef USE_LUA
+
+/* kill all associated httpclient to this hlua task
+ * We must take extra precautions as we're manipulating lua-exposed
+ * objects without the main lua lock.
+ */
+void hlua_httpclient_destroy_all(struct hlua *hlua)
+{
+	struct hlua_httpclient *hlua_hc;
+
+	/* use thread-safe accessors for hc_list since GC cycle initiated by
+	 * another thread sharing the same main lua stack (lua coroutine)
+	 * could execute hlua_httpclient_gc() on the hlua->hc_list items
+	 * in parallel: Lua GC applies on the main stack, it is not limited to
+	 * a single coroutine stack, see Github issue #2037 for reference.
+	 * Remember, coroutines created using lua_newthread() are not meant to
+	 * be thread safe in Lua. (From lua co-author:
+	 * http://lua-users.org/lists/lua-l/2011-07/msg00072.html)
+	 *
+	 * This security measure is superfluous when 'lua-load-per-thread' is used
+	 * since in this case coroutines exclusively run on the same thread
+	 * (main stack is not shared between OS threads).
+	 */
+	while ((hlua_hc = MT_LIST_POP(&hlua->hc_list, typeof(hlua_hc), by_hlua))) {
+		httpclient_stop_and_destroy(hlua_hc->hc);
+		hlua_hc->hc = NULL;
+	}
+}
+
+__LJMP static struct hlua_httpclient *hlua_checkhttpclient(lua_State *L, int ud)
+{
+	return MAY_LJMP(hlua_checkudata(L, ud, class_httpclient_request_ref));
+}
+
+
+/* stops the httpclient and ask it to kill itself */
+__LJMP static int hlua_httpclient_gc(lua_State *L)
+{
+	struct hlua_httpclient *hlua_hc;
+
+	MAY_LJMP(hlua_check_args(L, 1, "__gc"));
+
+	hlua_hc = MAY_LJMP(hlua_checkhttpclient(L, 1));
+
+	if (MT_LIST_DELETE(&hlua_hc->by_hlua)) {
+		/* we won the race against hlua_httpclient_destroy_all() */
+		httpclient_stop_and_destroy(hlua_hc->hc);
+		hlua_hc->hc = NULL;
+	}
+	return 0;
+}
+
+
+__LJMP static int hlua_httpclient_factory_new(lua_State *L)
+{
+
+	lua_newtable(L);
+	lua_rawgeti(L, LUA_REGISTRYINDEX, class_httpclient_ref);
+	lua_setmetatable(L, -2);
+
+	return 1;
+}
+
+__LJMP static int hlua_httpclient_new(lua_State *L)
+{
+	struct hlua_httpclient *hlua_hc;
+	struct hlua *hlua;
+
+	/* Get hlua struct, or NULL if we execute from main lua state */
+	hlua = hlua_gethlua(L);
+	if (!hlua)
+		return 0;
+
+	/* Check stack size. */
+	if (!lua_checkstack(L, 3)) {
+		hlua_pusherror(L, "httpclient: full stack");
+		goto err;
+	}
+	/* Create the object: obj[0] = userdata. */
+	lua_newtable(L);
+	hlua_hc = MAY_LJMP(lua_newuserdata(L, sizeof(*hlua_hc)));
+	lua_rawseti(L, -2, 0);
+	memset(hlua_hc, 0, sizeof(*hlua_hc));
+
+
+	MT_LIST_APPEND(&hlua->hc_list, &hlua_hc->by_hlua);
+
+	/* Pop a class stream metatable and affect it to the userdata. */
+	lua_rawgeti(L, LUA_REGISTRYINDEX, class_httpclient_request_ref);
+	lua_setmetatable(L, -2);
+
+	return 1;
+
+ err:
+	WILL_LJMP(lua_error(L));
+	return 0;
+}
+
+
+/*
+ * Callback of the httpclient, this callback wakes the lua task up, once the
+ * httpclient receives some data
+ *
+ */
+
+static void hlua_httpclient_cb(struct httpclient *hc)
+{
+	struct hlua *hlua = hc->caller;
+
+	if (!hlua || !hlua->task)
+		return;
+
+	task_wakeup(hlua->task, TASK_WOKEN_MSG);
+}
+
+/*
+ * Fill the lua stack with headers from the httpclient response
+ * This works the same way as the hlua_http_get_headers() function
+ */
+__LJMP static int hlua_httpclient_get_headers(lua_State *L, struct hlua_httpclient *hlua_hc)
+{
+	struct http_hdr *hdr;
+
+	lua_newtable(L);
+
+	for (hdr = hlua_hc->hc->res.hdrs; hdr && isttest(hdr->n); hdr++) {
+		struct ist n, v;
+		int len;
+
+		n = hdr->n;
+		v = hdr->v;
+
+		/* Check for existing entry:
+		 * assume that the table is on the top of the stack, and
+		 * push the key in the stack, the function lua_gettable()
+		 * perform the lookup.
+		 */
+
+		lua_pushlstring(L, n.ptr, n.len);
+		lua_gettable(L, -2);
+
+		switch (lua_type(L, -1)) {
+			case LUA_TNIL:
+				/* Table not found, create it. */
+				lua_pop(L, 1); /* remove the nil value. */
+				lua_pushlstring(L, n.ptr, n.len);  /* push the header name as key. */
+				lua_newtable(L); /* create and push empty table. */
+				lua_pushlstring(L, v.ptr, v.len); /* push header value. */
+				lua_rawseti(L, -2, 0); /* index header value (pop it). */
+				lua_rawset(L, -3); /* index new table with header name (pop the values). */
+				break;
+
+			case LUA_TTABLE:
+				/* Entry found: push the value in the table. */
+				len = lua_rawlen(L, -1);
+				lua_pushlstring(L, v.ptr, v.len); /* push header value. */
+				lua_rawseti(L, -2, len+1); /* index header value (pop it). */
+				lua_pop(L, 1); /* remove the table (it is stored in the main table). */
+				break;
+
+			default:
+				/* Other cases are errors. */
+				hlua_pusherror(L, "internal error during the parsing of headers.");
+				WILL_LJMP(lua_error(L));
+		}
+	}
+	return 1;
+}
+
+/*
+ * Allocate and return an array of http_hdr ist extracted from the <headers> lua table
+ *
+ * Caller must free the result
+ */
+__LJMP static struct http_hdr *hlua_httpclient_table_to_hdrs(lua_State *L)
+{
+	struct http_hdr hdrs[global.tune.max_http_hdr];
+	struct http_hdr *result = NULL;
+	uint32_t hdr_num = 0;
+
+	lua_pushnil(L);
+	while (lua_next(L, -2) != 0) {
+		struct ist name, value;
+		const char *n, *v;
+		size_t nlen, vlen;
+
+		if (!lua_isstring(L, -2) || !lua_istable(L, -1)) {
+			/* Skip element if the key is not a string or if the value is not a table */
+			goto next_hdr;
+		}
+
+		n = lua_tolstring(L, -2, &nlen);
+		name = ist2(n, nlen);
+
+		/* Loop on header's values */
+		lua_pushnil(L);
+		while (lua_next(L, -2)) {
+			if (!lua_isstring(L, -1)) {
+				/* Skip the value if it is not a string */
+				goto next_value;
+			}
+
+			if (hdr_num >= global.tune.max_http_hdr) {
+				while (hdr_num--) {
+					istfree(&hdrs[hdr_num].n);
+					istfree(&hdrs[hdr_num].v);
+				}
+				WILL_LJMP(luaL_error(L, "too many headers (tune.http.maxhdr is %d)",
+				                     global.tune.max_http_hdr));
+			}
+
+			v = lua_tolstring(L, -1, &vlen);
+			value = ist2(v, vlen);
+			name = ist2(n, nlen);
+
+			hdrs[hdr_num].n = istdup(name);
+			hdrs[hdr_num].v = istdup(value);
+
+			hdr_num++;
+
+		  next_value:
+			lua_pop(L, 1);
+		}
+
+	  next_hdr:
+		lua_pop(L, 1);
+
+	}
+
+	if (hdr_num) {
+		/* alloc and copy the headers in the httpclient struct */
+		result = calloc((hdr_num + 1), sizeof(*result));
+		if (!result)
+			goto skip_headers;
+		memcpy(result, hdrs, sizeof(struct http_hdr) * hdr_num);
+
+		result[hdr_num].n = IST_NULL;
+		result[hdr_num].v = IST_NULL;
+	}
+
+skip_headers:
+
+	return result;
+}
+
+
+/*
+ * For each yield, checks if there is some data in the httpclient and push them
+ * in the lua buffer, once the httpclient finished its job, push the result on
+ * the stack
+ */
+__LJMP static int hlua_httpclient_rcv_yield(lua_State *L, int status, lua_KContext ctx)
+{
+	struct buffer *tr;
+	int res;
+	struct hlua *hlua = hlua_gethlua(L);
+	struct hlua_httpclient *hlua_hc = hlua_checkhttpclient(L, 1);
+
+
+	tr = get_trash_chunk();
+
+	res = httpclient_res_xfer(hlua_hc->hc, tr);
+	luaL_addlstring(&hlua_hc->b, b_orig(tr), res);
+
+	if (!httpclient_data(hlua_hc->hc) && httpclient_ended(hlua_hc->hc)) {
+
+		luaL_pushresult(&hlua_hc->b);
+		lua_settable(L, -3);
+
+		lua_pushstring(L, "status");
+		lua_pushinteger(L, hlua_hc->hc->res.status);
+		lua_settable(L, -3);
+
+
+		lua_pushstring(L, "reason");
+		lua_pushlstring(L, hlua_hc->hc->res.reason.ptr, hlua_hc->hc->res.reason.len);
+		lua_settable(L, -3);
+
+		lua_pushstring(L, "headers");
+		hlua_httpclient_get_headers(L, hlua_hc);
+		lua_settable(L, -3);
+
+		return 1;
+	}
+
+	if (httpclient_data(hlua_hc->hc))
+		task_wakeup(hlua->task, TASK_WOKEN_MSG);
+
+	MAY_LJMP(hlua_yieldk(L, 0, 0, hlua_httpclient_rcv_yield, TICK_ETERNITY, 0));
+
+	return 0;
+}
+
+/*
+ * Call this when trying to stream a body during a request
+ */
+__LJMP static int hlua_httpclient_snd_yield(lua_State *L, int status, lua_KContext ctx)
+{
+	struct hlua *hlua;
+	struct hlua_httpclient *hlua_hc = hlua_checkhttpclient(L, 1);
+	const char *body_str = NULL;
+	int ret;
+	int end = 0;
+	size_t buf_len;
+	size_t to_send = 0;
+
+	hlua = hlua_gethlua(L);
+
+	if (!hlua || !hlua->task)
+		WILL_LJMP(luaL_error(L, "The 'get' function is only allowed in "
+		                     "'frontend', 'backend' or 'task'"));
+
+	ret = lua_getfield(L, -1, "body");
+	if (ret != LUA_TSTRING)
+		goto rcv;
+
+	body_str = lua_tolstring(L, -1, &buf_len);
+	lua_pop(L, 1);
+
+	to_send = buf_len - hlua_hc->sent;
+
+	if ((hlua_hc->sent + to_send) >= buf_len)
+		end = 1;
+
+	/* the end flag is always set since we are using the whole remaining size */
+	hlua_hc->sent += httpclient_req_xfer(hlua_hc->hc, ist2(body_str + hlua_hc->sent, to_send), end);
+
+	if (buf_len > hlua_hc->sent) {
+		/* still need to process the buffer */
+		MAY_LJMP(hlua_yieldk(L, 0, 0, hlua_httpclient_snd_yield, TICK_ETERNITY, 0));
+	} else {
+		goto rcv;
+		/* we sent the whole request buffer we can recv */
+	}
+	return 0;
+
+rcv:
+
+	/* we return a "res" object */
+	lua_newtable(L);
+
+	lua_pushstring(L, "body");
+	luaL_buffinit(L, &hlua_hc->b);
+
+	task_wakeup(hlua->task, TASK_WOKEN_MSG);
+	MAY_LJMP(hlua_yieldk(L, 0, 0, hlua_httpclient_rcv_yield, TICK_ETERNITY, 0));
+
+	return 1;
+}
+
+/*
+ * Send an HTTP request and wait for a response
+ */
+
+__LJMP static int hlua_httpclient_send(lua_State *L, enum http_meth_t meth)
+{
+	struct hlua_httpclient *hlua_hc;
+	struct http_hdr *hdrs = NULL;
+	struct http_hdr *hdrs_i = NULL;
+	struct hlua *hlua;
+	const char *url_str = NULL;
+	const char *body_str = NULL;
+	size_t buf_len = 0;
+	int ret;
+
+	hlua = hlua_gethlua(L);
+
+	if (!hlua || !hlua->task)
+		WILL_LJMP(luaL_error(L, "The 'get' function is only allowed in "
+		                     "'frontend', 'backend' or 'task'"));
+
+	if (lua_gettop(L) != 2 || lua_type(L, -1) != LUA_TTABLE)
+		WILL_LJMP(luaL_error(L, "'get' needs a table as argument"));
+
+	/* Create the internal httpclient request object and replace the factory at index 1 */
+	hlua_httpclient_new(L);
+	lua_replace(L, 1);
+
+	hlua_hc = hlua_checkhttpclient(L, 1);
+
+	hlua_hc->hc = httpclient_new(hlua, 0, IST_NULL);
+	if (!hlua_hc->hc)
+		WILL_LJMP(luaL_error(L, "out of memory"));
+
+	lua_pushnil(L);  /* first key */
+	while (lua_next(L, 2)) {
+		if (strcmp(lua_tostring(L, -2), "dst") == 0) {
+			if (httpclient_set_dst(hlua_hc->hc, lua_tostring(L, -1)) < 0)
+				WILL_LJMP(luaL_error(L, "Can't use the 'dst' argument"));
+
+		} else if (strcmp(lua_tostring(L, -2), "url") == 0) {
+			if (lua_type(L, -1) != LUA_TSTRING)
+				WILL_LJMP(luaL_error(L, "invalid parameter in 'url', must be a string"));
+			url_str = lua_tostring(L, -1);
+
+		} else if (strcmp(lua_tostring(L, -2), "timeout") == 0) {
+			if (lua_type(L, -1) != LUA_TNUMBER)
+				WILL_LJMP(luaL_error(L, "invalid parameter in 'timeout', must be a number"));
+			httpclient_set_timeout(hlua_hc->hc, lua_tointeger(L, -1));
+
+		} else if (strcmp(lua_tostring(L, -2), "headers") == 0) {
+			if (lua_type(L, -1) != LUA_TTABLE)
+				WILL_LJMP(luaL_error(L, "invalid parameter in 'headers', must be a table"));
+			hdrs = MAY_LJMP(hlua_httpclient_table_to_hdrs(L));
+
+		} else if (strcmp(lua_tostring(L, -2), "body") == 0) {
+			if (lua_type(L, -1) != LUA_TSTRING)
+				WILL_LJMP(luaL_error(L, "invalid parameter in 'body', must be a string"));
+			body_str = lua_tolstring(L, -1, &buf_len);
+
+		} else {
+			WILL_LJMP(luaL_error(L, "'%s' invalid parameter name", lua_tostring(L, -2)));
+		}
+		/* removes 'value'; keeps 'key' for next iteration */
+		lua_pop(L, 1);
+	}
+
+	if (!url_str) {
+		WILL_LJMP(luaL_error(L, "'get' need a 'url' argument"));
+		return 0;
+	}
+
+	hlua_hc->sent = 0;
+
+	istfree(&hlua_hc->hc->req.url);
+	hlua_hc->hc->req.url = istdup(ist(url_str));
+	hlua_hc->hc->req.meth = meth;
+
+	/* update the httpclient callbacks */
+	hlua_hc->hc->ops.res_stline = hlua_httpclient_cb;
+	hlua_hc->hc->ops.res_headers = hlua_httpclient_cb;
+	hlua_hc->hc->ops.res_payload = hlua_httpclient_cb;
+	hlua_hc->hc->ops.res_end = hlua_httpclient_cb;
+
+	/* a body is available, it will use the request callback */
+	if (body_str && buf_len) {
+		hlua_hc->hc->ops.req_payload = hlua_httpclient_cb;
+	}
+
+	ret = httpclient_req_gen(hlua_hc->hc, hlua_hc->hc->req.url, meth, hdrs, IST_NULL);
+
+	/* free the temporary headers array */
+	hdrs_i = hdrs;
+	while (hdrs_i && isttest(hdrs_i->n)) {
+		istfree(&hdrs_i->n);
+		istfree(&hdrs_i->v);
+		hdrs_i++;
+	}
+	ha_free(&hdrs);
+
+
+	if (ret != ERR_NONE) {
+		WILL_LJMP(luaL_error(L, "Can't generate the HTTP request"));
+		return 0;
+	}
+
+	if (!httpclient_start(hlua_hc->hc))
+		WILL_LJMP(luaL_error(L, "couldn't start the httpclient"));
+
+	MAY_LJMP(hlua_yieldk(L, 0, 0, hlua_httpclient_snd_yield, TICK_ETERNITY, 0));
+
+	return 0;
+}
+
+/*
+ * Sends an HTTP HEAD request and wait for a response
+ *
+ * httpclient:head(url, headers, payload)
+ */
+__LJMP static int hlua_httpclient_head(lua_State *L)
+{
+	return hlua_httpclient_send(L, HTTP_METH_HEAD);
+}
+
+/*
+ * Send an HTTP GET request and wait for a response
+ *
+ * httpclient:get(url, headers, payload)
+ */
+__LJMP static int hlua_httpclient_get(lua_State *L)
+{
+	return hlua_httpclient_send(L, HTTP_METH_GET);
+}
+
+/*
+ * Sends an HTTP PUT request and wait for a response
+ *
+ * httpclient:put(url, headers, payload)
+ */
+__LJMP static int hlua_httpclient_put(lua_State *L)
+{
+	return hlua_httpclient_send(L, HTTP_METH_PUT);
+}
+
+/*
+ * Send an HTTP POST request and wait for a response
+ *
+ * httpclient:post(url, headers, payload)
+ */
+__LJMP static int hlua_httpclient_post(lua_State *L)
+{
+	return hlua_httpclient_send(L, HTTP_METH_POST);
+}
+
+
+/*
+ * Sends an HTTP DELETE request and wait for a response
+ *
+ * httpclient:delete(url, headers, payload)
+ */
+__LJMP static int hlua_httpclient_delete(lua_State *L)
+{
+	return hlua_httpclient_send(L, HTTP_METH_DELETE);
+}
+
+/* Registers the HTTPClient Lua class and exposes core.httpclient constructor.
+ * Called for each new lua_State created by hlua_init_state().
+ */
+static int hlua_http_client_init_state(lua_State *L, char **errmsg)
+{
+	/* Register HTTPClientRequest */
+	lua_newtable(L);
+	/* Register the garbage collector entry. */
+	lua_pushstring(L, "__gc");
+	lua_pushcclosure(L, hlua_httpclient_gc, 0);
+	lua_settable(L, -3);
+
+	class_httpclient_request_ref = hlua_register_metatable(L, CLASS_HTTPCLIENT_REQ);
+
+	/* Register HTTPClient */
+	lua_newtable(L);
+	lua_pushstring(L, "__index");
+	lua_newtable(L);
+	hlua_class_function(L, "get",         hlua_httpclient_get);
+	hlua_class_function(L, "head",        hlua_httpclient_head);
+	hlua_class_function(L, "put",         hlua_httpclient_put);
+	hlua_class_function(L, "post",        hlua_httpclient_post);
+	hlua_class_function(L, "delete",      hlua_httpclient_delete);
+	lua_settable(L, -3); /* Sets the __index entry. */
+
+	class_httpclient_ref = hlua_register_metatable(L, CLASS_HTTPCLIENT);
+
+	lua_getglobal(L, "core");
+	hlua_class_function(L, "httpclient", hlua_httpclient_factory_new);
+	lua_pop(L, 1);
+
+	return ERR_NONE;
+}
+
+REGISTER_HLUA_STATE_INIT(hlua_http_client_init_state);
+
+#endif /* USE_LUA */

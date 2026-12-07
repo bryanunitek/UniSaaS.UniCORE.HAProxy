@@ -1,12 +1,12 @@
 #
-# weekly run against modern QuicTLS branch, i.e. https://github.com/quictls/quictls
+# daily run against modern QuicTLS branch, i.e. https://github.com/quictls/quictls
 #
 
 name: QuicTLS
 
 on:
   schedule:
-    - cron: "0 0 * * 4"
+    - cron: "0 0 * * *"
   workflow_dispatch:
 
 permissions:
@@ -43,7 +43,7 @@ jobs:
       - name: Run VTest for HAProxy
         id: vtest
         run: |
-          make reg-tests VTEST_PROGRAM=${{ github.workspace }}/vtest/vtest REGTESTS_TYPES=default,bug,devel
+          make reg-tests VTEST_PROGRAM="$GITHUB_WORKSPACE/vtest/vtest" REGTESTS_TYPES=default,bug,devel
       - name: Show VTest results
         if: ${{ failure() && steps.vtest.outcome == 'failure' }}
         run: |

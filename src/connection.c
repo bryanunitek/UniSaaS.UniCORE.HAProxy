@@ -34,7 +34,6 @@
 #include <haproxy/ssl_sock.h>
 #include <haproxy/stconn.h>
 #include <haproxy/tcpcheck.h>
-#include <haproxy/tools.h>
 #include <haproxy/xxhash.h>
 
 
@@ -125,17 +124,23 @@ int conn_create_mux(struct connection *conn, int *closed_connection)
 		struct server *srv;
 		struct stconn *sc = conn->ctx;
 		struct session *sess = conn->owner;
+		const struct mux_ops *alt_mux = NULL;
 
 		if (conn->flags & CO_FL_ERROR)
 			goto fail;
 
+		srv = objt_server(conn->target);
 		if (sess && obj_type(sess->origin) == OBJ_TYPE_CHECK) {
 			if (conn_install_mux_chk(conn, conn->ctx, sess) < 0)
 				goto fail;
 		}
-		else if (conn_install_mux_be(conn, conn->ctx, sess, NULL) < 0)
-			goto fail;
-		srv = objt_server(conn->target);
+		else {
+			if (srv && sc && sc_strm(sc) && (__sc_strm(sc)->flags & SF_WEBSOCKET) &&
+			    !proto_is_quic(conn->ctrl) && !(srv->mux_proto && srv->mux_proto->init_xprt))
+				alt_mux = srv_get_ws_proto(srv);
+			if (conn_install_mux_be(conn, conn->ctx, sess, alt_mux) < 0)
+				goto fail;
+		}
 
 		/* If we're doing http-reuse always, and the connection is not
 		 * private with available streams (an http2 connection), add it
@@ -385,7 +390,6 @@ const struct mux_proto_list *conn_select_mux_be(const struct connection *conn)
 {
 	struct session *sess;
 	struct server *srv;
-	struct proxy *prx;
 	struct check *check;
 	struct ist alpn;
 	const char *alpn_str = NULL;
@@ -407,25 +411,22 @@ const struct mux_proto_list *conn_select_mux_be(const struct connection *conn)
 	}
 	else {
 		srv = objt_server(conn->target);
-		prx = objt_proxy(conn->target);
-		if (srv)
-			prx = srv->proxy;
-
-		if (!prx) {
-			/* Target should either be a server or a proxy.
+		if (!srv) {
+			/* Target must be a server.
 			 * USE a full a BUG_ON() once considered definitive.
 			 */
 			BUG_ON_HOT(1);
 			return NULL;
 		}
 
-		mode = conn_pr_mode_to_proto_mode(prx->mode);
+		mode = conn_pr_mode_to_proto_mode(srv->proxy->mode);
 
 		if (srv && srv->mux_proto)
 			return srv->mux_proto;
 
 		if (!conn_get_alpn(conn, &alpn_str, &alpn_len)) {
-			if (srv && srv->path_params.nego_alpn[0]) {
+			if (srv && !(conn->flags & CO_FL_SSL_NO_CACHED_INFO) &&
+			    srv->path_params.nego_alpn[0]) {
 				alpn_str = srv->path_params.nego_alpn;
 				alpn_len = strlen(alpn_str);
 			}
@@ -448,29 +449,26 @@ int conn_install_mux_be(struct connection *conn, void *ctx, struct session *sess
                         const struct mux_ops *force_mux_ops)
 {
 	struct server *srv = objt_server(conn->target);
-	struct proxy  *prx = objt_proxy(conn->target);
 	const struct mux_ops *mux_ops;
 
-	if (srv)
-		prx = srv->proxy;
-
-	if (!prx) // target must be either proxy or server
+	if (!srv) // target must be a server
 		return -1;
 
-	if (srv && srv->mux_proto && likely(!force_mux_ops)) {
+	if (srv->mux_proto && likely(!force_mux_ops)) {
 		mux_ops = srv->mux_proto->mux;
 	}
-	else if (srv && unlikely(force_mux_ops)) {
+	else if (unlikely(force_mux_ops)) {
 		mux_ops = force_mux_ops;
 	}
 	else {
 		struct ist alpn;
 		const char *alpn_str = NULL;
 		int alpn_len = 0;
-		int mode = conn_pr_mode_to_proto_mode(prx->mode);
+		int mode = conn_pr_mode_to_proto_mode(srv->proxy->mode);
 
 		if (!conn_get_alpn(conn, &alpn_str, &alpn_len)) {
-			if (srv && srv->path_params.srv_hash == conn->hash_node.key && srv->path_params.nego_alpn[0]) {
+			if (srv && !(conn->flags & CO_FL_SSL_NO_CACHED_INFO) &&
+			    srv->path_params.srv_hash == conn->hash_node.key && srv->path_params.nego_alpn[0]) {
 				alpn_str = srv->path_params.nego_alpn;
 				alpn_len = strlen(alpn_str);
 			}
@@ -488,11 +486,11 @@ int conn_install_mux_be(struct connection *conn, void *ctx, struct session *sess
 	 * any ambiguity.
 	 */
 	if (!(conn->flags & CO_FL_PRIVATE) &&
-	    ((prx->options & PR_O_REUSE_MASK) != PR_O_REUSE_SAFE ||
+	    ((srv->proxy->options & PR_O_REUSE_MASK) != PR_O_REUSE_SAFE ||
 	     !(mux_ops->flags & MX_FL_HOL_RISK)))
 		conn->owner = NULL;
 
-	return conn_install_mux(conn, mux_ops, ctx, prx, sess);
+	return conn_install_mux(conn, mux_ops, ctx, srv->proxy, sess);
 }
 
 /* installs the best mux for outgoing connection <conn> for a check using the
@@ -503,16 +501,12 @@ int conn_install_mux_chk(struct connection *conn, void *ctx, struct session *ses
 {
 	struct check *check = objt_check(sess->origin);
 	struct server *srv = objt_server(conn->target);
-	struct proxy *prx = objt_proxy(conn->target);
 	const struct mux_ops *mux_ops;
 
 	if (!check) // Check must be defined
 		return -1;
 
-	if (srv)
-		prx = srv->proxy;
-
-	if (!prx) // target must be either proxy or server
+	if (!srv) // target must be a proxy
 		return -1;
 
 	if (check->mux_proto)
@@ -530,7 +524,7 @@ int conn_install_mux_chk(struct connection *conn, void *ctx, struct session *ses
 		if (!mux_ops)
 			return -1;
 	}
-	return conn_install_mux(conn, mux_ops, ctx, prx, sess);
+	return conn_install_mux(conn, mux_ops, ctx, srv->proxy, sess);
 }
 
 /* Set the ALPN of connection <conn> to <alpn>. If force is false, <alpn> must
@@ -921,6 +915,7 @@ const char *conn_err_code_name(struct connection *c)
 	case CO_ER_SSL_TOO_MANY:     return "SSL_TOO_MANY";
 	case CO_ER_SSL_NO_MEM:       return "SSL_NO_MEM";
 	case CO_ER_SSL_RENEG:        return "SSL_RENEG";
+	case CO_ER_SSL_KEYUPDATE:    return "SSL_KEYUPDATE";
 	case CO_ER_SSL_CA_FAIL:      return "SSL_CA_FAIL";
 	case CO_ER_SSL_CRT_FAIL:     return "SSL_CRT_FAIL";
 	case CO_ER_SSL_MISMATCH:     return "SSL_MISMATCH";
@@ -992,6 +987,7 @@ const char *conn_err_code_str(struct connection *c)
 	case CO_ER_SSL_TOO_MANY:  return "Too many SSL connections";
 	case CO_ER_SSL_NO_MEM:    return "Out of memory when initializing an SSL connection";
 	case CO_ER_SSL_RENEG:     return "Rejected a client-initiated SSL renegotiation attempt";
+	case CO_ER_SSL_KEYUPDATE: return "Aborted connection after a TLS 1.3 KeyUpdate flood";
 	case CO_ER_SSL_CA_FAIL:   return "SSL client CA chain cannot be verified";
 	case CO_ER_SSL_CRT_FAIL:  return "SSL client certificate not trusted";
 	case CO_ER_SSL_MISMATCH:  return "Server presented an SSL certificate different from the configured one";
@@ -1770,6 +1766,12 @@ int conn_recv_netscaler_cip(struct connection *conn, int flag)
 	if (trash.data < 20)
 		goto missing;
 
+	/* Fail if the announced header does not fit in what was received,
+	 * since it will be consumed below in a single recv() into the trash.
+	 */
+	if (hdr_len > trash.data - (line - trash.area))
+		goto missing;
+
 	/* Get IP version from the first four bits */
 	ip_ver = (*line & 0xf0) >> 4;
 
@@ -1786,6 +1788,14 @@ int conn_recv_netscaler_cip(struct connection *conn, int flag)
 		}
 		else if (hdr_ip4->ip_p != IPPROTO_TCP) {
 			/* The protocol does not include a TCP header */
+			conn->err_code = CO_ER_CIP_BAD_PROTO;
+			goto fail;
+		}
+		else if (hdr_ip4->ip_hl < 5 ||
+			 hdr_len < hdr_ip4->ip_hl * 4 + sizeof(struct my_tcphdr)) {
+			/* The IPv4 header length is invalid or the announced
+			 * header is too short to contain the TCP ports.
+			 */
 			conn->err_code = CO_ER_CIP_BAD_PROTO;
 			goto fail;
 		}
@@ -1817,6 +1827,11 @@ int conn_recv_netscaler_cip(struct connection *conn, int flag)
 		}
 		else if (hdr_ip6->ip6_nxt != IPPROTO_TCP) {
 			/* The protocol does not include a TCP header */
+			conn->err_code = CO_ER_CIP_BAD_PROTO;
+			goto fail;
+		}
+		else if (hdr_len < sizeof(struct ip6_hdr) + sizeof(struct my_tcphdr)) {
+			/* The announced header is too short to contain the TCP ports */
 			conn->err_code = CO_ER_CIP_BAD_PROTO;
 			goto fail;
 		}
@@ -2368,7 +2383,8 @@ static int make_proxy_line_v2(char *buf, int buf_len, struct server *srv, struct
 	if (srv->pp_opts & SRV_PP_V2_CRC32C) {
 		uint32_t zero_crc32c = 0;
 
-		if ((buf_len - ret) < sizeof(struct tlv))
+		/* make sure the whole TLV fits, not just its header */
+		if ((buf_len - ret) < sizeof(struct tlv) + sizeof(zero_crc32c))
 			return 0;
 		tlv_crc32c_p = (void *)((struct tlv *)&buf[ret])->value;
 		ret += make_tlv(&buf[ret], (buf_len - ret), PP2_TYPE_CRC32C, sizeof(zero_crc32c), (const char *)&zero_crc32c);
@@ -2543,7 +2559,6 @@ int conn_append_debug_info(struct buffer *buf, const struct connection *conn, co
 {
 	const struct listener *li;
 	const struct server   *sv;
-	const struct proxy    *px;
 	char addr[40];
 	int old_len = buf->data;
 
@@ -2556,8 +2571,6 @@ int conn_append_debug_info(struct buffer *buf, const struct connection *conn, co
 		chunk_appendf(buf, " fe=%s", li->bind_conf->frontend->id);
 	else if ((sv = objt_server(conn->target)))
 		chunk_appendf(buf, " sv=%s/%s", sv->proxy->id, sv->id);
-	else if ((px = objt_proxy(conn->target)))
-		chunk_appendf(buf, " be=%s", px->id);
 
 	chunk_appendf(buf, " %s/%s", conn_get_xprt_name(conn), conn_get_ctrl_name(conn));
 
@@ -2741,7 +2754,16 @@ int smp_fetch_fc_pp_tlv(const struct arg *args, struct sample *smp, const char *
 		return 0;
 
 	idx = args[0].data.sint;
-	conn_tlv = smp->ctx.p ? smp->ctx.p : LIST_ELEM(conn->tlv_list.n, struct conn_tlv_list *, list);
+	conn_tlv = smp->ctx.p;
+	if (conn_tlv) {
+		/* resume *after* the TLV returned on the previous call:
+		 * list_for_each_entry_from() starts on the element it is given, so
+		 * resuming on it would match it again and return it forever
+		 */
+		conn_tlv = LIST_NEXT(&conn_tlv->list, struct conn_tlv_list *, list);
+	}
+	else
+		conn_tlv = LIST_ELEM(conn->tlv_list.n, struct conn_tlv_list *, list);
 	list_for_each_entry_from(conn_tlv, &conn->tlv_list, list) {
 		if (conn_tlv->type == idx) {
 			smp->flags |= SMP_F_NOT_LAST;

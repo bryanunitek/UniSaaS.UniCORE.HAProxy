@@ -9,7 +9,6 @@
 #include <haproxy/istbuf.h>
 #include <haproxy/h1_htx.h>
 #include <haproxy/http_client.h>
-#include <haproxy/tools.h>
 
 #include <string.h>
 
@@ -201,8 +200,8 @@ static int hc_cli_io_handler(struct appctx *appctx)
 		if (!ctx->is_htx) {
 			chunk_reset(&trash);
 			hdrs = hc->res.hdrs;
-			for (hdr = hdrs; isttest(hdr->v); hdr++) {
-				if (!h1_format_htx_hdr(hdr->n, hdr->v, &trash))
+			for (hdr = hdrs; hdr && isttest(hdr->n); hdr++) {
+				if (!h1_format_htx_hdr(hdr->n, hdr->v, &trash, NULL))
 					goto too_many_hdrs;
 			}
 			if (!chunk_memcat(&trash, "\r\n", 2))
@@ -230,6 +229,7 @@ static int hc_cli_io_handler(struct appctx *appctx)
 			goto more;
 		htx_reset(hc_htx);
 		htx_to_buf(hc_htx, &hc->res.buf);
+		httpclient_res_consumed(hc);
 
 	}
 

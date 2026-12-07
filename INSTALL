@@ -1,17 +1,12 @@
 Installation instructions for HAProxy
 =====================================
 
-HAProxy 3.4 is a long-term supported version, which means that it will get
-fixes for bugs as they are discovered till around Q2 2031 and will not receive
-new features. This version is suitable for general deployment as it is expected
-to receive less frequent updates than regular stable branches which have an odd
-digit in the minor version number. New users are encouraged to use long-term
-supported versions such as the ones provided by their software vendor, Linux
-distribution, or by a trusted package maintainer. Experienced users who manage
-a fleet of load balancers are encouraged to deploy at least one node with the
-latest weekly development version to get familiar with upcoming changes and
-possibly detect unwelcome changes or bugs before the release. This is also a
-great way to get new features implemented exactly as desired.
+HAProxy 3.5 is a stable version, which means that it will get fixes for bugs as
+they are discovered till around Q1 2028 and should not receive new features.
+This version is mostly suited at experienced users who are willing to quickly
+follow updates. New users are encouraged to use long term supported versions
+such as the ones provided by their software vendor or Linux distribution, as
+such versions require far less common updates.
 
 If for any reason you would prefer a different version than the one packaged
 for your system, you want to be certain to have all the fixes or to get some
@@ -241,18 +236,18 @@ to forcefully enable it using "USE_LIBCRYPT=1".
 -----------------
 For SSL/TLS, it is necessary to use a cryptography library. HAProxy currently
 supports the OpenSSL library, and is known to build and work with branches
-1.0.0, 1.0.1, 1.0.2, 1.1.0, 1.1.1, and 3.0 to 4.0. It is recommended to use
-at least OpenSSL 1.1.1 to have support for all SSL keywords and configuration
-in HAProxy. OpenSSL follows a long-term support cycle similar to HAProxy's,
-and each of the branches above receives its own fixes, without forcing you to
-upgrade to another branch. There is no excuse for staying vulnerable by not
-applying a fix available for your version. There is always a small risk of
-regression when jumping from one branch to another one, especially when it's
-very new, so it's preferable to observe for a while if you use a different
-version than your system's defaults. Specifically, it has been well established
-that OpenSSL 3.0 can be 2 to 20 times slower than earlier versions on
-multiprocessor systems due to design issues that cannot be fixed without a
-major redesign, so in this case upgrading should be carefully thought about
+1.1.1, and 3.0 to 4.1. It is recommended to use at least OpenSSL 1.1.1 to have
+support for all SSL keywords and configuration in HAProxy. OpenSSL follows a
+long-term support cycle similar to HAProxy's, and each of the branches above
+receives its own fixes, without forcing you to upgrade to another branch. There
+is no excuse for staying vulnerable by not applying a fix available for your
+version. There is always a small risk of regression when jumping from one
+branch to another one, especially when it's very new, so it's preferable to
+observe for a while if you use a different version than your system's defaults.
+Specifically, it has been well established that OpenSSL 3.0 can be 2 to 20
+times slower than earlier versions on multiprocessor systems due to design
+issues that cannot be fixed without a major redesign, so in this case upgrading
+should be carefully thought about
 (please see https://github.com/openssl/openssl/issues/20286 and
 https://github.com/openssl/openssl/issues/17627). If a migration to 3.x is
 mandated by support reasons, at least 3.1 recovers a small fraction of this
@@ -479,9 +474,9 @@ are the extra libraries that may be referenced at build time :
 -------------------
 Some build errors may happen depending on the options combinations or the
 selected target. When facing build errors, if you know that your system is a
-bit special or particularly old, start from TARGET=generic, it is easier to
-start from there and fix the remaining issues than trying to degrade another
-target. Common issues may include:
+bit special or particularly old, start from TARGET=generic or TARGET=tiny; it
+is easier to start from there and fix the remaining issues than trying to
+degrade another target. Common issues may include:
 
   - clock_gettime() not found
     => your system needs USE_RT=1
@@ -583,6 +578,7 @@ and assign it to the TARGET variable :
   - haiku               for Haiku
   - generic             for any other OS or version.
   - custom              to manually adjust every setting
+  - tiny                to turn all default options off by default
 
 Example:
     $ make -j $(nproc) TARGET=linux-glibc
@@ -607,8 +603,14 @@ well use that property to define your own set of options. USE_POLL and USE_SLZ
 can even be disabled by setting them to an empty string or a zero. For
 example :
 
-  $ gmake TARGET=tiny USE_POLL="" USE_SLZ=0 TARGET_CFLAGS=-fomit-frame-pointer
+  $ gmake TARGET=small USE_POLL="" USE_SLZ=0 TARGET_CFLAGS=-fomit-frame-pointer
 
+Note that when seeking the absolute smallest build (e.g. for low-spec embedded
+devices), the "tiny" target disables everything configurable and generally
+results in a binary that's 4-5 times smaller than the default one. From this
+point it then becomes possible to enable only what is desired:
+
+  $ make -j $(nproc) TARGET=tiny USE_EPOLL=1 USE_DL=1 USE_OPENSSL=1
 
 5.2) Adding extra CFLAGS for compiling
 --------------------------------------

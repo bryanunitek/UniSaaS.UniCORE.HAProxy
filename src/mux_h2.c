@@ -32,6 +32,7 @@
 #include <haproxy/stats.h>
 #include <haproxy/stconn.h>
 #include <haproxy/stream.h>
+#include <haproxy/sym.h>
 #include <haproxy/trace.h>
 #include <haproxy/xref.h>
 
@@ -86,6 +87,7 @@ struct h2c {
 	unsigned int nb_sc;       /* number of attached stream connectors */
 	unsigned int nb_reserved; /* number of reserved streams */
 	unsigned int stream_cnt;  /* total number of streams seen */
+	const struct http_hdng_prf *hdng_prf; /* hardening profile of this connection, always set */
 	int glitches;             /* total number of glitches on this connection */
 
 	uint32_t term_evts_log;  /* Termination events log: first 4 events reported */
@@ -125,6 +127,7 @@ struct h2s {
 	uint64_t next_max_ofs; /* max stream offset that next WU must permit (curr_rx_ofs+rx_win) */
 	uint rx_head, rx_tail; /* head and tail of rx buffer in the conn's shared rx buf */
 	uint rx_count;         /* total number of allocated rxbufs */
+	struct http_hdng_chk hdng_chk;
 	/* 4 bytes hole here */
 	struct wait_event *subs;  /* recv wait_event the stream connector associated is waiting on (via h2_subscribe) */
 	struct list list; /* To be used when adding in h2c->send_list or h2c->fctl_list */
@@ -142,15 +145,6 @@ struct h2_fh {
 	uint8_t ff;         /* frame flags */
 };
 
-/* trace source and events */
-static void h2_trace(enum trace_level level, uint64_t mask, \
-                     const struct trace_source *src,
-                     const struct ist where, const struct ist func,
-                     const void *a1, const void *a2, const void *a3, const void *a4);
-
-static void h2_trace_fill_ctx(struct trace_ctx *ctx, const struct trace_source *src,
-                              const void *a1, const void *a2, const void *a3, const void *a4);
-
 /* The event representation is split like this :
  *   strm  - application layer
  *   h2s   - internal H2 stream
@@ -158,7 +152,7 @@ static void h2_trace_fill_ctx(struct trace_ctx *ctx, const struct trace_source *
  *   conn  - external connection
  *
  */
-static const struct trace_event h2_trace_events[] = {
+static const struct trace_event h2_trace_events[] __maybe_unused = {
 #define           H2_EV_H2C_NEW       (1ULL <<  0)
 	{ .mask = H2_EV_H2C_NEW,      .name = "h2c_new",     .desc = "new H2 connection" },
 #define           H2_EV_H2C_RECV      (1ULL <<  1)
@@ -266,6 +260,8 @@ static const struct trace_event h2_trace_events[] = {
 	{ }
 };
 
+#if defined(USE_TRACE)
+
 static const struct name_desc h2_trace_lockon_args[4] = {
 	/* arg1 */ { /* already used by the connection */ },
 	/* arg2 */ { .name="h2s", .desc="H2 stream" },
@@ -287,6 +283,15 @@ static const struct name_desc h2_trace_decoding[] = {
 	{ /* end */ }
 };
 
+/* trace source and events */
+static void h2_trace(enum trace_level level, uint64_t mask, \
+                     const struct trace_source *src,
+                     const struct ist where, const struct ist func,
+                     const void *a1, const void *a2, const void *a3, const void *a4);
+
+static void h2_trace_fill_ctx(struct trace_ctx *ctx, const struct trace_source *src,
+                              const void *a1, const void *a2, const void *a3, const void *a4);
+
 static struct trace_source trace_h2 __read_mostly = {
 	.name = IST("h2"),
 	.desc = "HTTP/2 multiplexer",
@@ -301,6 +306,8 @@ static struct trace_source trace_h2 __read_mostly = {
 
 #define TRACE_SOURCE &trace_h2
 INITCALL1(STG_REGISTER, trace_register_source, TRACE_SOURCE);
+
+#endif
 
 /* h2 stats module */
 enum {
@@ -574,6 +581,8 @@ static forceinline struct stconn *h2s_sc(const struct h2s *h2s)
 	return h2s->sd->sc;
 }
 
+#if defined(USE_TRACE)
+
 /* the H2 traces always expect that arg1, if non-null, is of type connection
  * (from which we can derive h2c), that arg2, if non-null, is of type h2s, and
  * that arg3, if non-null, is either of type htx for tx headers, or of type
@@ -714,6 +723,109 @@ static void h2_trace_fill_ctx(struct trace_ctx *ctx, const struct trace_source *
 			ctx->strm = sc_strm(h2s_sc(h2s));
 	}
 }
+
+/* Unconditionally produce a trace of the header. Please do not call this one
+ * and use h2_trace_header() instead which first checks if traces are enabled.
+ */
+void _h2_trace_header(const struct ist hn, const struct ist hv,
+		      uint64_t mask, const struct ist trc_loc, const char *func,
+		      const struct h2c *h2c, const struct h2s *h2s)
+{
+	struct ist n_ist, v_ist;
+	const char __maybe_unused *c_str, *s_str;
+
+	chunk_reset(&trash);
+	c_str = chunk_newstr(&trash);
+	if (h2c) {
+		chunk_appendf(&trash, "h2c=%p(%c,%s) ",
+			      h2c, (h2c->flags & H2_CF_IS_BACK) ? 'B' : 'F', h2c_st_to_str(h2c->st0));
+	}
+
+	s_str = chunk_newstr(&trash);
+	if (h2s) {
+		if (h2s->id <= 0)
+			chunk_appendf(&trash, "dsi=%d ", h2s->h2c->dsi);
+		chunk_appendf(&trash, "h2s=%p(%d,%s) ", h2s, h2s->id, h2s_st_to_str(h2s->st));
+	}
+	else if (h2c)
+		chunk_appendf(&trash, "dsi=%d ", h2c->dsi);
+
+	n_ist = ist2(chunk_newstr(&trash), 0);
+	istscpy(&n_ist, hn, 256);
+	trash.data += n_ist.len;
+	if (n_ist.len != hn.len)
+		chunk_appendf(&trash, " (... +%ld)", (long)(hn.len - n_ist.len));
+
+	v_ist = ist2(chunk_newstr(&trash), 0);
+	istscpy(&v_ist, hv, 1024);
+	trash.data += v_ist.len;
+	if (v_ist.len != hv.len)
+		chunk_appendf(&trash, " (... +%ld)", (long)(hv.len - v_ist.len));
+
+	TRACE_PRINTF_LOC(TRACE_LEVEL_USER, mask, trc_loc, func,
+	                 (h2c ? h2c->conn : 0), 0, 0, 0,
+	                 "%s%s%s %s: %s", c_str, s_str,
+	                 (mask & H2_EV_TX_HDR) ? "sndh" : "rcvh",
+	                 n_ist.ptr, v_ist.ptr);
+}
+
+/* produce a trace of the header after checking that tracing is enabled */
+static inline void h2_trace_header(const struct ist hn, const struct ist hv,
+				   uint64_t mask, const struct ist trc_loc, const char *func,
+				   const struct h2c *h2c, const struct h2s *h2s)
+{
+	if ((TRACE_SOURCE)->verbosity >= H2_VERB_ADVANCED &&
+	    TRACE_ENABLED(TRACE_LEVEL_USER, mask, h2c ? h2c->conn : 0, h2s, 0, 0))
+		_h2_trace_header(hn, hv, mask, trc_loc, func, h2c, h2s);
+}
+
+/* hpack-encode header name <hn> and value <hv>, possibly emitting a trace if
+ * currently enabled. This is done on behalf of function <func> at <trc_loc>
+ * passed as ist(TRC_LOC), h2c <h2c>, and h2s <h2s>, all of which may be NULL.
+ * The trace is only emitted if the header is emitted (in which case non-zero
+ * is returned). The trash is modified. In the traces, the header's name will
+ * be truncated to 256 chars and the header's value to 1024 chars.
+ */
+static inline int h2_encode_header(struct buffer *buf, const struct ist hn, const struct ist hv,
+				   uint64_t mask, const struct ist trc_loc, const char *func,
+				   const struct h2c *h2c, const struct h2s *h2s)
+{
+	struct ist v;
+	int ret;
+
+	/* trim leading/trailing LWS as per RC9113#8.2.1 */
+	for (v = hv; v.len; v.len--) {
+		if (unlikely(HTTP_IS_LWS(*v.ptr)))
+			v.ptr++;
+		else if (!unlikely(HTTP_IS_LWS(v.ptr[v.len - 1])))
+			break;
+	}
+
+	ret = hpack_encode_header(buf, hn, v);
+	if (ret)
+		h2_trace_header(hn, v, mask, trc_loc, func, h2c, h2s);
+
+	return ret;
+}
+
+#else /* USE_TRACE not defined */
+
+/* dummy trace functions */
+
+static inline void h2_trace_header(const struct ist hn, const struct ist hv,
+				   uint64_t mask, const struct ist trc_loc, const char *func,
+				   const struct h2c *h2c, const struct h2s *h2s)
+{
+}
+
+static inline int h2_encode_header(struct buffer *buf, const struct ist hn, const struct ist hv,
+				   uint64_t mask, const struct ist trc_loc, const char *func,
+				   const struct h2c *h2c, const struct h2s *h2s)
+{
+	return 0;
+}
+
+#endif /* USE_TRACE */
 
 static inline void h2c_report_term_evt(struct h2c *h2c, enum muxc_term_event_type type)
 {
@@ -904,8 +1016,14 @@ static void h2c_update_timeout(struct h2c *h2c)
 
 	if (h2c_may_expire(h2c)) {
 		/* no more streams attached */
-		if (br_data(h2c->mbuf)) {
-			/* pending output data: always the regular data timeout */
+		if (br_data(h2c->mbuf) || !LIST_ISEMPTY(&h2c->send_list) ||
+		    !LIST_ISEMPTY(&h2c->fctl_list)) {
+			/* pending output data, or streams still queued to send
+			 * some (blocked on a missing mux buffer or on the
+			 * connection window, their data or the frame to emit
+			 * being still pending): always the regular data
+			 * timeout.
+			 */
 			h2c->task->expire = tick_add_ifset(now_ms, h2c->timeout);
 		}
 		else {
@@ -1139,52 +1257,85 @@ static inline int h2_frt_has_too_many_sc(const struct h2c *h2c)
 }
 
 /* Tries to grab a buffer and to re-enable processing on mux <target>. The h2c
- * flags are used to figure what buffer was requested. It returns 1 if the
- * allocation succeeds, in which case the connection is woken up, or 0 if it's
- * impossible to wake up and we prefer to be woken up later.
+ * flags are used to figure what buffers were requested, since the same
+ * buffer_wait is shared by all of them, and all of them are served at once.
+ * It returns 1 once all requested allocations succeeded, in which case the
+ * connection is dequeued. Otherwise it returns 0 so that the connection stays
+ * in the queue and gets called again for the remaining ones. In any case the
+ * connection is woken up if some progress was made.
  */
 static int h2_buf_available(void *target)
 {
 	struct h2c *h2c = target;
 	struct h2s *h2s;
+	int progress = 0;
 
-	if ((h2c->flags & H2_CF_DEM_DALLOC) && b_alloc(&h2c->dbuf, DB_MUX_RX)) {
+	/* Note: we're still in the buffer wait queue when called, so we must
+	 * pass DB_F_NOQUEUE to b_alloc() otherwise our own presence in the
+	 * queue would make it refuse to allocate.
+	 */
+	if ((h2c->flags & H2_CF_DEM_DALLOC) && b_alloc(&h2c->dbuf, DB_MUX_RX | DB_F_NOQUEUE)) {
 		h2c->flags &= ~H2_CF_DEM_DALLOC;
 		h2c_restart_reading(h2c, 1);
-		return 1;
+		progress = 1;
 	}
 
-	if ((h2c->flags & H2_CF_MUX_MALLOC) && b_alloc(br_tail(h2c->mbuf), DB_MUX_TX)) {
+	if ((h2c->flags & H2_CF_MUX_MALLOC) && b_alloc(br_tail(h2c->mbuf), DB_MUX_TX | DB_F_NOQUEUE)) {
 		h2c->flags &= ~H2_CF_MUX_MALLOC;
 
 		if (h2c->flags & H2_CF_DEM_MROOM) {
 			h2c->flags &= ~H2_CF_DEM_MROOM;
 			h2c_restart_reading(h2c, 1);
 		}
-		return 1;
+		/* streams blocked on the mbuf are resumed by h2_send() */
+		tasklet_wakeup(h2c->wait_event.tasklet);
+		progress = 1;
+	}
+
+	if ((h2c->flags & H2_CF_DEM_SALLOC) &&
+	    !h2s_sc(h2c_st_by_id(h2c, h2c->dsi))) {
+		/* no stream to allocate for, let the demux retry */
+		h2c->flags &= ~H2_CF_DEM_SALLOC;
+		h2c->flags |= H2_CF_DEM_MAYALLOC;
+		h2c_restart_reading(h2c, 1);
+		progress = 1;
 	}
 
 	if ((h2c->flags & H2_CF_DEM_SALLOC) &&
 	    (h2s = h2c_st_by_id(h2c, h2c->dsi)) && h2s_sc(h2s) &&
 	    (h2s_rxbuf_tail(h2s) || h2s_get_rxbuf(h2s))) {
 		h2c->flags &= ~(H2_CF_DEM_RXBUF | H2_CF_DEM_SFULL);
-		if (b_alloc(_h2s_rxbuf_tail(h2s), DB_SE_RX)) {
+		if (b_alloc(_h2s_rxbuf_tail(h2s), DB_SE_RX | DB_F_NOQUEUE)) {
 			h2c->flags &= ~H2_CF_DEM_SALLOC;
 			h2c_restart_reading(h2c, 1);
-			return 1;
+			progress = 1;
 		}
 	}
 
-	return 0;
+	/* stay in the queue as long as some allocations are still pending,
+	 * otherwise nobody would ever retry them.
+	 */
+	return progress &&
+		!(h2c->flags & (H2_CF_DEM_DALLOC | H2_CF_MUX_MALLOC | H2_CF_DEM_SALLOC));
 }
 
+/* note that bptr may not be NULL here */
 static inline struct buffer *h2_get_buf(struct h2c *h2c, struct buffer *bptr)
 {
 	struct buffer *buf = NULL;
 
-	if (likely(!LIST_INLIST(&h2c->buf_wait.list)) &&
-	    unlikely((buf = b_alloc(bptr, DB_MUX_RX)) == NULL)) {
-		b_queue(DB_MUX_RX, &h2c->buf_wait, h2c, h2_buf_available);
+	/* an already allocated buffer must always be returned, even while
+	 * waiting for another one to be allocated.
+	 */
+	if (b_size(bptr))
+		return bptr;
+
+	if (likely(!LIST_INLIST(&h2c->buf_wait.list))) {
+		buf = b_alloc(bptr, DB_MUX_RX |
+			      ((h2c->flags & H2_CF_DEM_MAYALLOC) ? DB_F_NOQUEUE : 0));
+		h2c->flags &= ~H2_CF_DEM_MAYALLOC;
+		if (unlikely(!buf))
+			b_queue(DB_MUX_RX, &h2c->buf_wait, h2c, h2_buf_available);
 	}
 	return buf;
 }
@@ -1273,90 +1424,6 @@ static int h2_avail_streams(struct connection *conn)
 	return ret1;
 }
 
-/* Unconditionally produce a trace of the header. Please do not call this one
- * and use h2_trace_header() instead which first checks if traces are enabled.
- */
-void _h2_trace_header(const struct ist hn, const struct ist hv,
-		      uint64_t mask, const struct ist trc_loc, const char *func,
-		      const struct h2c *h2c, const struct h2s *h2s)
-{
-	struct ist n_ist, v_ist;
-	const char __maybe_unused *c_str, *s_str;
-
-	chunk_reset(&trash);
-	c_str = chunk_newstr(&trash);
-	if (h2c) {
-		chunk_appendf(&trash, "h2c=%p(%c,%s) ",
-			      h2c, (h2c->flags & H2_CF_IS_BACK) ? 'B' : 'F', h2c_st_to_str(h2c->st0));
-	}
-
-	s_str = chunk_newstr(&trash);
-	if (h2s) {
-		if (h2s->id <= 0)
-			chunk_appendf(&trash, "dsi=%d ", h2s->h2c->dsi);
-		chunk_appendf(&trash, "h2s=%p(%d,%s) ", h2s, h2s->id, h2s_st_to_str(h2s->st));
-	}
-	else if (h2c)
-		chunk_appendf(&trash, "dsi=%d ", h2c->dsi);
-
-	n_ist = ist2(chunk_newstr(&trash), 0);
-	istscpy(&n_ist, hn, 256);
-	trash.data += n_ist.len;
-	if (n_ist.len != hn.len)
-		chunk_appendf(&trash, " (... +%ld)", (long)(hn.len - n_ist.len));
-
-	v_ist = ist2(chunk_newstr(&trash), 0);
-	istscpy(&v_ist, hv, 1024);
-	trash.data += v_ist.len;
-	if (v_ist.len != hv.len)
-		chunk_appendf(&trash, " (... +%ld)", (long)(hv.len - v_ist.len));
-
-	TRACE_PRINTF_LOC(TRACE_LEVEL_USER, mask, trc_loc, func,
-	                 (h2c ? h2c->conn : 0), 0, 0, 0,
-	                 "%s%s%s %s: %s", c_str, s_str,
-	                 (mask & H2_EV_TX_HDR) ? "sndh" : "rcvh",
-	                 n_ist.ptr, v_ist.ptr);
-}
-
-/* produce a trace of the header after checking that tracing is enabled */
-static inline void h2_trace_header(const struct ist hn, const struct ist hv,
-				   uint64_t mask, const struct ist trc_loc, const char *func,
-				   const struct h2c *h2c, const struct h2s *h2s)
-{
-	if ((TRACE_SOURCE)->verbosity >= H2_VERB_ADVANCED &&
-	    TRACE_ENABLED(TRACE_LEVEL_USER, mask, h2c ? h2c->conn : 0, h2s, 0, 0))
-		_h2_trace_header(hn, hv, mask, trc_loc, func, h2c, h2s);
-}
-
-/* hpack-encode header name <hn> and value <hv>, possibly emitting a trace if
- * currently enabled. This is done on behalf of function <func> at <trc_loc>
- * passed as ist(TRC_LOC), h2c <h2c>, and h2s <h2s>, all of which may be NULL.
- * The trace is only emitted if the header is emitted (in which case non-zero
- * is returned). The trash is modified. In the traces, the header's name will
- * be truncated to 256 chars and the header's value to 1024 chars.
- */
-static inline int h2_encode_header(struct buffer *buf, const struct ist hn, const struct ist hv,
-				   uint64_t mask, const struct ist trc_loc, const char *func,
-				   const struct h2c *h2c, const struct h2s *h2s)
-{
-	struct ist v;
-	int ret;
-
-	/* trim leading/trailing LWS as per RC9113#8.2.1 */
-	for (v = hv; v.len; v.len--) {
-		if (unlikely(HTTP_IS_LWS(*v.ptr)))
-			v.ptr++;
-		else if (!unlikely(HTTP_IS_LWS(v.ptr[v.len - 1])))
-			break;
-	}
-
-	ret = hpack_encode_header(buf, hn, v);
-	if (ret)
-		h2_trace_header(hn, v, mask, trc_loc, func, h2c, h2s);
-
-	return ret;
-}
-
 /*****************************************************************/
 /* functions below are dedicated to the mux setup and management */
 /*****************************************************************/
@@ -1373,9 +1440,20 @@ static int h2_init(struct connection *conn, struct proxy *prx, struct session *s
 	struct h2c *h2c;
 	struct task *t = NULL;
 	void *conn_ctx = conn->ctx;
+	const struct listener *li;
+	const struct server *srv;
 	uint nb_rxbufs;
 
 	TRACE_ENTER(H2_EV_H2C_NEW);
+
+	/* "tune.h2.fe.enabled off" refuses any frontend H2 connection that
+	 * could still reach us (e.g. "proto h2", or "h2" negotiated via NPN).
+	 * Nothing was touched yet so we can leave without any cleanup.
+	 */
+	if (!conn_is_back(conn) && (global.tune.options2 & GTUNE2_DISABLE_H2_FE)) {
+		TRACE_ERROR("H2 disabled on frontends", H2_EV_H2C_NEW|H2_EV_H2C_END|H2_EV_H2C_ERR, conn);
+		return -1;
+	}
 
 	h2c = pool_alloc(pool_head_h2c);
 	if (!h2c)
@@ -1477,6 +1555,21 @@ static int h2_init(struct connection *conn, struct proxy *prx, struct session *s
 	h2c->receiving_streams = 0;
 	h2c->glitches = 0;
 	h2c->term_evts_log = 0;
+
+	srv = objt_server(conn->target);
+	li = objt_listener(conn->target);
+	if (srv)
+		h2c->hdng_prf = srv->hdng_prf;
+	else if (li)
+		h2c->hdng_prf = li->bind_conf->hdng_prf;
+
+	/* "auto": untrusted for non-local otherwise trusted */
+	if (!h2c->hdng_prf) {
+		if (conn_get_src(conn) && is_ip_untrusted(conn->src))
+			h2c->hdng_prf = &http_hardening_untrusted;
+		else
+			h2c->hdng_prf = &http_hardening_trusted;
+	}
 
 	h2c->dbuf = *input;
 	h2c->dsi = -1;
@@ -1736,6 +1829,24 @@ static void __maybe_unused h2s_notify_send(struct h2s *h2s)
 		TRACE_POINT(H2_EV_STRM_WAKE, h2s->h2c->conn, h2s);
 		tasklet_wakeup(h2s->shut_tl);
 	}
+}
+
+/* Blocks <h2s> until its tunnel is established or aborted. It cannot write,
+ * so it leaves the send list, unless a shut is pending.
+ */
+static inline void h2s_wait_tunnel(struct h2s *h2s)
+{
+	h2s->flags |= H2_SF_WAIT_TUNNEL;
+	if (!(h2s->flags & (H2_SF_WANT_SHUTR | H2_SF_WANT_SHUTW)))
+		h2_remove_from_list(h2s);
+}
+
+/* Unblocks <h2s>, back to the send list if it was waiting to send */
+static inline void h2s_resume_tunnel(struct h2s *h2s)
+{
+	h2s->flags &= ~H2_SF_WAIT_TUNNEL;
+	if (!LIST_INLIST(&h2s->list) && h2s->subs && (h2s->subs->events & SUB_RETRY_SEND))
+		LIST_APPEND(&h2s->h2c->send_list, &h2s->list);
 }
 
 /* alerts the data layer by waking it up. TASK_WOKEN_MSG state is used by
@@ -2040,8 +2151,11 @@ static void h2s_destroy(struct h2s *h2s)
 
 	if (freed) {
 		offer_buffers(NULL, freed);
-		if (h2s->h2c->flags & H2_CF_DEM_RXBUF) {
-			/* just released resources the demux is waiting for */
+		if ((h2s->h2c->flags & H2_CF_DEM_RXBUF) ||
+		    ((h2s->h2c->flags & H2_CF_DEM_SFULL) && h2s->id == h2s->h2c->dsi)) {
+			/* just released resources the demux is waiting for,
+			 * either rxbuf slots or this stream's full rxbuf.
+			 */
 			h2s->h2c->flags &= ~(H2_CF_DEM_SFULL | H2_CF_DEM_RXBUF);
 			h2c_restart_reading(h2s->h2c, 1);
 		}
@@ -2103,6 +2217,8 @@ static struct h2s *h2s_new(struct h2c *h2c, int id)
 	h2s->rx_tail   = 0;
 	h2s->rx_head   = 0;
 	h2s->rx_count  = 0;
+	http_reset_hardening_check(&h2s->hdng_chk);
+	h2s->hdng_chk.rules = h2c->hdng_prf->mask;
 	memset(h2s->upgrade_protocol, 0, sizeof(h2s->upgrade_protocol));
 
 	h2s->by_id.key = h2s->id = id;
@@ -2260,6 +2376,7 @@ static struct h2s *h2c_bck_stream_new(struct h2c *h2c, struct stconn *sc, struct
 		h2s = NULL;
 		goto out;
 	}
+
 	h2s->sd = sc->sedesc;
 	h2s->sess = sess;
 	h2c->nb_sc++;
@@ -2590,8 +2707,15 @@ static int h2s_send_rst_stream(struct h2c *h2c, struct h2s *h2s)
 	 * RST_STREAM in response to a RST_STREAM frame.
 	 *
 	 * if h2s is not assigned yet (id == 0), don't send a RST_STREAM frame.
+	 * Similarly, on the backend side, an ID may already have been assigned
+	 * while the HEADERS frame was not sent (e.g. failed to be encoded or
+	 * blocked), in which case the stream is still idle for the server,
+	 * and RFC9113#6.4 says that an RST_STREAM on an idle stream is a
+	 * connection error, which would kill all other streams. The ID will
+	 * simply never be used (which implicitly closes it).
 	 */
-	if ((h2s->id == 0) || (h2c->dsi == h2s->id && h2c->dft == H2_FT_RST_STREAM)) {
+	if ((h2s->id == 0) || (h2c->dsi == h2s->id && h2c->dft == H2_FT_RST_STREAM) ||
+	    ((h2c->flags & H2_CF_IS_BACK) && !(h2s->flags & H2_SF_HEADERS_SENT))) {
 		ret = 1;
 		goto ignore;
 	}
@@ -3027,6 +3151,12 @@ static int h2c_ack_settings(struct h2c *h2c)
  */
 static int h2c_handle_ping(struct h2c *h2c)
 {
+	/* process full frame only */
+	if (b_data(&h2c->dbuf) < h2c->dfl) {
+		h2c->flags |= H2_CF_DEM_SHORT_READ;
+		return 0;
+	}
+
 	if (h2c->dff & H2_F_PING_ACK) {
 		TRACE_PROTO("receiving H2 PING ACK frame", H2_EV_RX_FRAME|H2_EV_RX_PING, h2c->conn);
 		if ((h2c->flags & (H2_CF_IDL_PING|H2_CF_IDL_PING_SENT)) == H2_CF_IDL_PING_SENT) {
@@ -3541,6 +3671,7 @@ static struct h2s *h2c_frt_handle_headers(struct h2c *h2c, struct h2s *h2s)
 	struct buffer rxbuf = BUF_NULL;
 	unsigned long long body_len = ULLONG_MAX;
 	uint32_t flags = 0;
+	struct http_hdng_chk hdng_chk;
 	int error;
 
 	TRACE_ENTER(H2_EV_RX_FRAME|H2_EV_RX_HDR, h2c->conn, h2s);
@@ -3560,12 +3691,19 @@ static struct h2s *h2c_frt_handle_headers(struct h2c *h2c, struct h2s *h2s)
 		/* The stream exists/existed, this must be a trailers frame */
 		if (h2s->st != H2_SS_CLOSED) {
 			if (!h2s_rxbuf_tail(h2s) && !h2s_get_rxbuf(h2s)) {
-				TRACE_USER("Not allowed to get an extra buffer for H2 request trailers", H2_EV_RX_FRAME|H2_EV_RX_HDR|H2_EV_STRM_NEW|H2_EV_STRM_END, h2c->conn, );
+				TRACE_USER("Not allowed to get an extra buffer for H2 request trailers", H2_EV_RX_FRAME|H2_EV_RX_HDR|H2_EV_STRM_NEW|H2_EV_STRM_END, h2c->conn, 0);
 				h2c->flags |= H2_CF_DEM_RXBUF;
 				goto out;
 			}
 
+			/* set the global hardening context to our current one */
+			http_hdng_chk = h2s->hdng_chk;
 			error = h2c_dec_hdrs(h2c, h2s_rxbuf_tail(h2s), &h2s->flags, &h2s->body_len, NULL);
+
+			/* and collect what was found */
+			h2s->hdng_chk = http_hdng_chk;
+			http_reset_hardening_check(&http_hdng_chk);
+
 			/* unrecoverable error ? */
 			if (h2c->st0 >= H2_CS_ERROR) {
 				TRACE_USER("Unrecoverable error decoding H2 trailers", H2_EV_RX_FRAME|H2_EV_RX_HDR|H2_EV_STRM_NEW|H2_EV_STRM_END, h2c->conn, 0, h2s_rxbuf_tail(h2s));
@@ -3599,7 +3737,20 @@ static struct h2s *h2c_frt_handle_headers(struct h2c *h2c, struct h2s *h2s)
 		/* the stream was already killed by an RST, let's consume
 		 * the data and send another RST.
 		 */
+
+		/* set hardening bits from the bind_conf or server profile */
+		http_reset_hardening_check(&hdng_chk);
+		hdng_chk.rules = h2c->hdng_prf->mask;
+
+		/* set the global hardening context to our current one */
+		http_hdng_chk = hdng_chk;
+
 		error = h2c_dec_hdrs(h2c, &rxbuf, &flags, &body_len, NULL);
+
+		/* and collect what was found */
+		hdng_chk = http_hdng_chk;
+		http_reset_hardening_check(&http_hdng_chk);
+
 		h2_sess_log_strm(h2c->conn->owner);
 		h2s = (struct h2s*)h2_error_stream;
 		h2c_report_glitch(h2c, 1, "rcvd H2 trailers on closed stream");
@@ -3636,7 +3787,17 @@ static struct h2s *h2c_frt_handle_headers(struct h2c *h2c, struct h2s *h2s)
 		goto conn_err;
 	}
 
+	/* set hardening bits from the bind_conf or server profile */
+	http_reset_hardening_check(&hdng_chk);
+	hdng_chk.rules = h2c->hdng_prf->mask;
+
+	/* set the global hardening context to our current one */
+	http_hdng_chk = hdng_chk;
 	error = h2c_dec_hdrs(h2c, &rxbuf, &flags, &body_len, NULL);
+
+	/* and collect what was found */
+	hdng_chk = http_hdng_chk;
+	http_reset_hardening_check(&http_hdng_chk);
 
 	if (error == 0) {
 		/* No error but missing data for demuxing, it is an incomplete frame */
@@ -3700,6 +3861,7 @@ static struct h2s *h2c_frt_handle_headers(struct h2c *h2c, struct h2s *h2s)
 	h2s->body_len = body_len;
 	if (h2s->flags & H2_SF_DATA_CLEN)
 		h2s->sd->kip = h2s->body_len;
+	h2s->hdng_chk = hdng_chk;
 	h2s_propagate_term_flags(h2c, h2s);
 
  done:
@@ -3794,12 +3956,18 @@ static struct h2s *h2c_bck_handle_headers(struct h2c *h2c, struct h2s *h2s)
 	}
 
 	if (!h2s_rxbuf_tail(h2s) && !h2s_get_rxbuf(h2s)) {
-		TRACE_USER("Not allowed to get an extra buffer for H2 response HEADERS", H2_EV_RX_FRAME|H2_EV_RX_HDR|H2_EV_STRM_NEW|H2_EV_STRM_END, h2c->conn, );
+		TRACE_USER("Not allowed to get an extra buffer for H2 response HEADERS", H2_EV_RX_FRAME|H2_EV_RX_HDR|H2_EV_STRM_NEW|H2_EV_STRM_END, h2c->conn, 0);
 		h2c->flags |= H2_CF_DEM_RXBUF;
 		goto fail;
 	}
 
+	/* set the global hardening context to our current one */
+	http_hdng_chk = h2s->hdng_chk;
 	error = h2c_dec_hdrs(h2c, h2s_rxbuf_tail(h2s), &h2s->flags, &h2s->body_len, h2s->upgrade_protocol);
+
+	/* and collect what was found */
+	h2s->hdng_chk = http_hdng_chk;
+	http_reset_hardening_check(&http_hdng_chk);
 
 	/* unrecoverable error ? */
 	if (h2c->st0 >= H2_CS_ERROR) {
@@ -3855,10 +4023,10 @@ static struct h2s *h2c_bck_handle_headers(struct h2c *h2c, struct h2s *h2s)
 	 * the tunnel establishment or the end of the response of an oborted
 	 * tunnel
 	 */
-	if ((h2s->flags & (H2_SF_BODY_TUNNEL|H2_SF_BLK_MBUSY)) == (H2_SF_BODY_TUNNEL|H2_SF_BLK_MBUSY) ||
-	    (h2s->flags & (H2_SF_TUNNEL_ABRT|H2_SF_ES_RCVD|H2_SF_BLK_MBUSY)) == (H2_SF_TUNNEL_ABRT|H2_SF_ES_RCVD|H2_SF_BLK_MBUSY)) {
+	if ((h2s->flags & (H2_SF_BODY_TUNNEL|H2_SF_WAIT_TUNNEL)) == (H2_SF_BODY_TUNNEL|H2_SF_WAIT_TUNNEL) ||
+	    (h2s->flags & (H2_SF_TUNNEL_ABRT|H2_SF_ES_RCVD|H2_SF_WAIT_TUNNEL)) == (H2_SF_TUNNEL_ABRT|H2_SF_ES_RCVD|H2_SF_WAIT_TUNNEL)) {
 		TRACE_STATE("Unblock h2s blocked on tunnel establishment/abort", H2_EV_RX_FRAME|H2_EV_RX_DATA, h2c->conn, h2s);
-		h2s->flags &= ~H2_SF_BLK_MBUSY;
+		h2s_resume_tunnel(h2s);
 	}
 
 	TRACE_USER("rcvd H2 response ", H2_EV_RX_FRAME|H2_EV_RX_HDR, h2c->conn, 0, h2s_rxbuf_tail(h2s));
@@ -3994,9 +4162,9 @@ static int h2c_handle_data(struct h2c *h2c, struct h2s *h2s)
 	 * aborted tunnel
 	 */
 	if ((h2c->flags & H2_CF_IS_BACK) &&
-	    (h2s->flags & (H2_SF_TUNNEL_ABRT|H2_SF_ES_RCVD|H2_SF_BLK_MBUSY)) == (H2_SF_TUNNEL_ABRT|H2_SF_ES_RCVD|H2_SF_BLK_MBUSY)) {
+	    (h2s->flags & (H2_SF_TUNNEL_ABRT|H2_SF_ES_RCVD|H2_SF_WAIT_TUNNEL)) == (H2_SF_TUNNEL_ABRT|H2_SF_ES_RCVD|H2_SF_WAIT_TUNNEL)) {
 		TRACE_STATE("Unblock h2s blocked on tunnel abort", H2_EV_RX_FRAME|H2_EV_RX_DATA, h2c->conn, h2s);
-		h2s->flags &= ~H2_SF_BLK_MBUSY;
+		h2s_resume_tunnel(h2s);
 	}
 
 	TRACE_LEAVE(H2_EV_RX_FRAME|H2_EV_RX_DATA, h2c->conn, h2s);
@@ -5399,6 +5567,7 @@ static int h2_wake(struct connection *conn)
 		if (unlikely(conn_reverse_in_preconnect(conn)) && h2c_is_dead(h2c)) {
 			TRACE_DEVEL("leaving and killing dead connection", H2_EV_STRM_END, h2c->conn);
 			h2_release(h2c);
+			ret = -1;
 		}
 	}
 
@@ -5679,6 +5848,12 @@ static int h2_sctl(struct stconn *sc, enum mux_sctl_type mux_sctl, void *output)
 		return ret;
 	case MUX_SCTL_TEVTS:
 		return h2s->sd->term_evts_log;
+	case MUX_SCTL_GET_HDNG_FOUND:
+		*((uint32_t *)output) = h2s->hdng_chk.found;
+		return ret;
+	case MUX_SCTL_GET_HDNG_FIXED:
+		*((uint32_t *)output) = h2s->hdng_chk.fixed;
+		return ret;
 
 	default:
 		return -1;
@@ -5698,6 +5873,106 @@ static void h2_destroy(void *ctx)
 		h2_release(h2c);
 	}
 	TRACE_LEAVE(H2_EV_H2C_END);
+}
+
+/* Performs the idle/avail list management of a backend connection after one
+ * of its streams was destroyed. It is called from h2_detach(), and from
+ * h2_deferred_shut() for orphaned streams that were blocked at detach time.
+ * The connection must not be dead and its timeout must already have been
+ * refreshed. <sess> is the session owning the connection if it is private. It
+ * may be NULL if the session is already gone, in which case an idle private
+ * connection cannot be reused anymore and is destroyed.
+ *
+ * Returns 1 if the connection was moved to an idle list or destroyed, in which
+ * case the caller must not use <h2c> anymore. Otherwise 0 is returned.
+ */
+static int h2_may_idle_conn(struct h2c *h2c, struct session *sess)
+{
+	if (!(h2c->flags & H2_CF_IS_BACK) ||
+	    (h2c->flags & (H2_CF_RCVD_SHUT|H2_CF_ERR_PENDING|H2_CF_ERROR)))
+		return 0;
+
+	if (h2c->conn->flags & CO_FL_PRIVATE) {
+		if (!sess) {
+			if (!eb_is_empty(&h2c->streams_by_id))
+				return 0;
+
+			/* The session is gone and the connection is idle, nobody can reuse it */
+			CALL_MUX_NO_RET(h2c->conn->mux, destroy(h2c));
+			TRACE_DEVEL("leaving after killing orphaned private connection", H2_EV_STRM_END);
+			return 1;
+		}
+
+		/* Add the connection in the session server list, if not already done */
+		session_add_conn(sess, h2c->conn);
+
+		if (eb_is_empty(&h2c->streams_by_id)) {
+			if (!LIST_INLIST(&h2c->conn->sess_el)) {
+				/* Session insertion above has failed and connection is idle, remove it. */
+				CALL_MUX_NO_RET(h2c->conn->mux, destroy(h2c));
+				TRACE_DEVEL("leaving on error after killing outgoing connection", H2_EV_STRM_END|H2_EV_H2C_ERR);
+				return 1;
+			}
+
+			/* mark that the tasklet may lose its context to another thread and
+			 * that the handler needs to check it under the idle conns lock.
+			 */
+			HA_ATOMIC_OR(&h2c->wait_event.tasklet->state, TASK_F_USR1);
+			xprt_set_idle(h2c->conn, h2c->conn->xprt, h2c->conn->xprt_ctx);
+
+			/* Ensure session can keep a new idle connection. */
+			if (session_check_idle_conn(sess, h2c->conn) != 0) {
+				CALL_MUX_NO_RET(h2c->conn->mux, destroy(h2c));
+				TRACE_DEVEL("leaving without reusable idle connection", H2_EV_STRM_END);
+				return 1;
+			}
+
+			/* At this point, the connection is inserted into
+			 * session list and marked as idle, so it may already
+			 * have been purged from another thread.
+			 */
+			TRACE_DEVEL("private connection marked as idle", H2_EV_STRM_END);
+			return 1;
+		}
+	}
+	else {
+		if (eb_is_empty(&h2c->streams_by_id)) {
+			/* If the connection is owned by the session, first remove it
+			 * from its list
+			 */
+			if (h2c->conn->owner) {
+				session_unown_conn(h2c->conn->owner, h2c->conn);
+				h2c->conn->owner = NULL;
+			}
+
+			/* mark that the tasklet may lose its context to another thread and
+			 * that the handler needs to check it under the idle conns lock.
+			 */
+			HA_ATOMIC_OR(&h2c->wait_event.tasklet->state, TASK_F_USR1);
+			xprt_set_idle(h2c->conn, h2c->conn->xprt, h2c->conn->xprt_ctx);
+
+			if (!srv_add_to_idle_list(objt_server(h2c->conn->target), h2c->conn, 1)) {
+				/* The server doesn't want it, let's kill the connection right away */
+				CALL_MUX_NO_RET(h2c->conn->mux, destroy(h2c));
+				TRACE_DEVEL("leaving on error after killing outgoing connection", H2_EV_STRM_END|H2_EV_H2C_ERR);
+				return 1;
+			}
+			/* At this point, the connection has been added to the
+			 * server idle list, so another thread may already have
+			 * hijacked it, so we can't do anything with it.
+			 */
+			TRACE_DEVEL("reusable idle connection", H2_EV_STRM_END);
+			return 1;
+
+		}
+		else if (!ceb_intree(&h2c->conn->hash_node.node) &&
+			 h2_avail_streams(h2c->conn) > 0 && objt_server(h2c->conn->target) &&
+			 !LIST_INLIST(&h2c->conn->sess_el)) {
+			srv_add_to_avail_list(__objt_server(h2c->conn->target), h2c->conn);
+		}
+	}
+
+	return 0;
 }
 
 /*
@@ -5759,102 +6034,23 @@ static void h2_detach(struct sedesc *sd)
 
 	h2s_destroy(h2s);
 
-	if (h2c->flags & H2_CF_IS_BACK && !h2c_is_dead(h2c)) {
-		if (!(h2c->flags & (H2_CF_RCVD_SHUT|H2_CF_ERR_PENDING|H2_CF_ERROR))) {
-			/* Ensure idle-ping is activated before going to idle. */
-			if (eb_is_empty(&h2c->streams_by_id) &&
-			    tick_isset(conn_idle_ping(h2c->conn))) {
-				h2c_update_timeout(h2c);
-			}
-
-			if (h2c->conn->flags & CO_FL_PRIVATE) {
-				/* Add the connection in the session server list, if not already done */
-				session_add_conn(sess, h2c->conn);
-
-				if (eb_is_empty(&h2c->streams_by_id)) {
-					if (!LIST_INLIST(&h2c->conn->sess_el)) {
-						/* Session insertion above has failed and connection is idle, remove it. */
-						CALL_MUX_NO_RET(h2c->conn->mux, destroy(h2c));
-						TRACE_DEVEL("leaving on error after killing outgoing connection", H2_EV_STRM_END|H2_EV_H2C_ERR);
-						return;
-					}
-
-					/* mark that the tasklet may lose its context to another thread and
-					 * that the handler needs to check it under the idle conns lock.
-					 */
-					HA_ATOMIC_OR(&h2c->wait_event.tasklet->state, TASK_F_USR1);
-					xprt_set_idle(h2c->conn, h2c->conn->xprt, h2c->conn->xprt_ctx);
-
-					/* Ensure session can keep a new idle connection. */
-					if (session_check_idle_conn(sess, h2c->conn) != 0) {
-						CALL_MUX_NO_RET(h2c->conn->mux, destroy(h2c));
-						TRACE_DEVEL("leaving without reusable idle connection", H2_EV_STRM_END);
-						return;
-					}
-
-					/* At this point, the connection is inserted into
-					 * session list and marked as idle, so it may already
-					 * have been purged from another thread.
-					 */
-					TRACE_DEVEL("private connection marked as idle", H2_EV_STRM_END);
-					return;
-				}
-			}
-			else {
-				if (eb_is_empty(&h2c->streams_by_id)) {
-					/* If the connection is owned by the session, first remove it
-					 * from its list
-					 */
-					if (h2c->conn->owner) {
-						session_unown_conn(h2c->conn->owner, h2c->conn);
-						h2c->conn->owner = NULL;
-					}
-
-					/* mark that the tasklet may lose its context to another thread and
-					 * that the handler needs to check it under the idle conns lock.
-					 */
-					HA_ATOMIC_OR(&h2c->wait_event.tasklet->state, TASK_F_USR1);
-					xprt_set_idle(h2c->conn, h2c->conn->xprt, h2c->conn->xprt_ctx);
-
-					if (!srv_add_to_idle_list(objt_server(h2c->conn->target), h2c->conn, 1)) {
-						/* The server doesn't want it, let's kill the connection right away */
-						CALL_MUX_NO_RET(h2c->conn->mux, destroy(h2c));
-						TRACE_DEVEL("leaving on error after killing outgoing connection", H2_EV_STRM_END|H2_EV_H2C_ERR);
-						return;
-					}
-					/* At this point, the connection has been added to the
-					 * server idle list, so another thread may already have
-					 * hijacked it, so we can't do anything with it.
-					 */
-					TRACE_DEVEL("reusable idle connection", H2_EV_STRM_END);
-					return;
-
-				}
-				else if (!ceb_intree(&h2c->conn->hash_node.node) &&
-					 h2_avail_streams(h2c->conn) > 0 && objt_server(h2c->conn->target) &&
-					 !LIST_INLIST(&h2c->conn->sess_el)) {
-					srv_add_to_avail_list(__objt_server(h2c->conn->target), h2c->conn);
-				}
-			}
-		}
-	}
-
-	/* We don't want to close right now unless we're removing the
-	 * last stream, and either the connection is in error, or it
-	 * reached the ID already specified in a GOAWAY frame received
-	 * or sent (as seen by last_sid >= 0).
+	/* Don't close unless the last stream is gone and either the
+	 * connection is in error, or it reached the ID already specified in
+	 * a GOAWAY frame received or sent (h2c_is_dead() documents this).
 	 */
 	if (h2c_is_dead(h2c)) {
-		/* no more stream will come, kill it now */
 		TRACE_DEVEL("leaving and killing dead connection", H2_EV_STRM_END, h2c->conn);
 		h2_release(h2c);
+		return;
 	}
-	else if (h2c->task) {
-		h2c_update_timeout(h2c);
-		TRACE_DEVEL("leaving, refreshing connection's timeout", H2_EV_STRM_END, h2c->conn);
-	}
-	else
-		TRACE_DEVEL("leaving", H2_EV_STRM_END, h2c->conn);
+
+	/* A stream left, refresh the timeout if necessary. */
+	h2c_update_timeout(h2c);
+
+	if (h2_may_idle_conn(h2c, sess))
+		return;
+
+	TRACE_DEVEL("leaving", H2_EV_STRM_END, h2c->conn);
 }
 
 /* Performs a synchronous or asynchronous shutr(). */
@@ -6050,11 +6246,27 @@ struct task *h2_deferred_shut(struct task *t, void *ctx, unsigned int state)
 		h2_remove_from_list(h2s);
 
 		if (!h2s_sc(h2s)) {
+			/* note: this frees the tasklet as well */
 			h2s_destroy(h2s);
+			t = NULL;
 			if (h2c_is_dead(h2c)) {
 				h2_release(h2c);
-				t = NULL;
+				goto end;
 			}
+
+			/* A stream left, refresh the timeout if necessary. */
+			h2c_update_timeout(h2c);
+
+			/* The stream was blocked in h2_detach() which left before
+			 * the connection could be made idle or available again,
+			 * let's do it now. The stream's session cannot be used
+			 * here because it may have been released in the mean
+			 * time. The connection owner is only reliable if the
+			 * connection is still attached to its session, because
+			 * session_free() only resets it in this case.
+			 */
+			if (h2_may_idle_conn(h2c, (LIST_INLIST(&h2c->conn->sess_el) ? h2c->conn->owner : NULL)))
+				goto end;
 		}
 	}
  end:
@@ -6136,6 +6348,7 @@ static int h2c_dec_hdrs(struct h2c *h2c, struct buffer *rxbuf, uint32_t *flags, 
 	struct buffer *tmp = get_trash_chunk();
 	struct http_hdr list[global.tune.max_http_hdr * 2];
 	struct buffer *copy = NULL;
+	enum http_parser_status prs_status;
 	unsigned int msgf;
 	struct htx *htx = NULL;
 	int flen = 0; // header frame len
@@ -6278,6 +6491,7 @@ next_frame:
 	outlen = hpack_decode_frame(h2c->ddht, hdrs, flen, list,
 	                            sizeof(list)/sizeof(list[0]), tmp);
 
+#if defined(USE_TRACE)
 	if (outlen > 0 &&
 	    (TRACE_SOURCE)->verbosity >= H2_VERB_ADVANCED &&
 	    TRACE_ENABLED(TRACE_LEVEL_USER, H2_EV_RX_FRAME|H2_EV_RX_HDR, h2c->conn, 0, 0, 0)) {
@@ -6296,6 +6510,7 @@ next_frame:
 			                ist(TRC_LOC), __FUNCTION__, h2c, NULL);
 		}
 	}
+#endif
 
 	if (outlen < 0) {
 		h2c_report_glitch(h2c, 1, "failed to decompress HPACK");
@@ -6319,7 +6534,7 @@ next_frame:
 	 * to convert 200 response to 101 htx response. We only support this if
 	 * the connection supports RFC8441.
 	 * On the backend, that means the origin server advertised the setting.
-	 * On the frontend, RFC 8441 §3 only requires the server (us) to
+	 * On the frontend, RFC 8441 section 3 only requires the server (us) to
 	 * advertise it; clients are not required to echo it back. Use whether
 	 * we ourselves advertised it as the gate.
 	 */
@@ -6362,8 +6577,8 @@ next_frame:
 
 	if (msgf & H2_MSGF_BODY_TUNNEL)
 		*flags |= H2_SF_BODY_TUNNEL;
-	else {
-		/* Abort the tunnel attempt, if any */
+	else if (!(msgf & H2_MSGF_RSP_1XX)) {
+		/* Abort the tunnel attempt, if any, on a final response */
 		if (*flags & H2_SF_BODY_TUNNEL)
 			*flags |= H2_SF_TUNNEL_ABRT;
 		*flags &= ~H2_SF_BODY_TUNNEL;
@@ -6394,7 +6609,7 @@ next_frame:
 			goto fail;
 		}
 		/* no more data are expected for this message */
-		htx->flags |= HTX_FL_EOM;
+		htx_set_eom(htx);
 		*flags |= H2_SF_ES_RCVD;
 	}
 
@@ -6447,6 +6662,29 @@ next_frame:
 
  trailers:
 	/* This is the last HEADERS frame hence a trailer */
+	if ((*flags & H2_SF_BODY_TUNNEL) ||
+	    (!(h2c->flags & H2_CF_IS_BACK) && (*flags & H2_SF_TUNNEL_ABRT))) {
+		/* No trailers are expected on a tunneled stream. The end of the
+		 * HTTP message was already reported, just after the headers, so
+		 * only tunneled data may be received now.
+		 *
+		 * On the request side, this remains true when the tunnel attempt
+		 * was aborted, because the early end of the message was already
+		 * reported for the CONNECT request. But not on the response
+		 * side: an aborted tunnel means the response is a regular one,
+		 * with a payload and thus possibly with trailers. In this case,
+		 * no early end of the message was reported.
+		 *
+		 * Note: Regarding the RFC, it is not strickly speaking
+		 * forbidden. But internally, we don't know how to handle such
+		 * frames. So better to reject them.
+		 */
+		h2c_report_glitch(h2c, 1, "rcvd trailers on a tunneled stream");
+		TRACE_STATE("rcvd trailers on a tunneled stream", H2_EV_RX_FRAME|H2_EV_RX_HDR|H2_EV_H2S_ERR|H2_EV_PROTO_ERR, h2c->conn);
+		HA_ATOMIC_INC(&h2c->px_counters->strm_proto_err);
+		goto fail;
+	}
+
 	if (!(h2c->dff & H2_F_HEADERS_END_STREAM)) {
 		/* It's a trailer but it's missing ES flag */
 		h2c_report_glitch(h2c, 1, "missing EH on trailers frame");
@@ -6457,9 +6695,30 @@ next_frame:
 	}
 
 	/* Trailers terminate a DATA sequence */
-	if (h2_make_htx_trailers(list, htx) <= 0) {
-		h2c_report_glitch(h2c, 1, "failed to append HTX trailers into rxbuf");
-		TRACE_STATE("failed to append HTX trailers into rxbuf", H2_EV_RX_FRAME|H2_EV_RX_HDR|H2_EV_H2S_ERR, h2c->conn);
+	prs_status = http_trailers_to_htx(list, htx, (h2c->flags & H2_CF_IS_BACK) ? HTTP_PF_DIR_RES : 0);
+	if (prs_status != HTTP_PRS_SUCCESS) {
+		switch (prs_status) {
+		case HTTP_PRS_INV_HNAME:
+			h2c_report_glitch(h2c, 1, "invalid character in trailer name");
+			TRACE_STATE("invalid character in trailer name", H2_EV_RX_FRAME|H2_EV_RX_HDR|H2_EV_H2S_ERR, h2c->conn);
+			break;
+		case HTTP_PRS_INV_HVAL:
+			h2c_report_glitch(h2c, 1, "invalid character in trailer value");
+			TRACE_STATE("invalid character in trailer value", H2_EV_RX_FRAME|H2_EV_RX_HDR|H2_EV_H2S_ERR, h2c->conn);
+			break;
+		case HTTP_PRS_PHDR_TRL:
+			h2c_report_glitch(h2c, 1, "pseudo-header field in trailers");
+			TRACE_STATE("pseudo-header field in trailers", H2_EV_RX_FRAME|H2_EV_RX_HDR|H2_EV_H2S_ERR, h2c->conn);
+			break;
+		case HTTP_PRS_FORB_TRL:
+			h2c_report_glitch(h2c, 1, "forbidden trailer name");
+			TRACE_STATE("forbidden trailer name", H2_EV_RX_FRAME|H2_EV_RX_HDR|H2_EV_H2S_ERR, h2c->conn);
+			break;
+		default:
+			h2c_report_glitch(h2c, 1, "failed to append HTX trailers into rxbuf");
+			TRACE_STATE("failed to append HTX trailers into rxbuf", H2_EV_RX_FRAME|H2_EV_RX_HDR|H2_EV_H2S_ERR, h2c->conn);
+			break;
+		}
 		htx->flags |= HTX_FL_PARSING_ERROR;
 		goto fail;
 	}
@@ -6502,7 +6761,7 @@ static int h2_frt_transfer_data(struct h2s *h2s)
 
  next_buffer:
 	/* now we have a non-full rxbuf */
-	scbuf = h2_get_buf(h2c, h2s_rxbuf_tail(h2s));
+	scbuf = h2_get_buf(h2c, _h2s_rxbuf_tail(h2s));
 	if (!scbuf) {
 		h2c->flags |= H2_CF_DEM_SALLOC;
 		TRACE_STATE("waiting for an h2s rxbuf", H2_EV_RX_FRAME|H2_EV_RX_DATA|H2_EV_H2S_BLK, h2c->conn, h2s);
@@ -6524,7 +6783,7 @@ try_again:
 	block = htx_free_data_space(htx);
 	if (!block) {
 		if (h2s_get_rxbuf(h2s))
-			goto next_buffer;
+			goto switch_buffer;
 
 		h2c->flags |= H2_CF_DEM_SFULL;
 		TRACE_STATE("h2s rxbuf is full", H2_EV_RX_FRAME|H2_EV_RX_DATA|H2_EV_H2S_BLK, h2c->conn, h2s);
@@ -6538,7 +6797,19 @@ try_again:
 	if (flen > block)
 		flen = block;
 
-	sent = htx_add_data(htx, ist2(b_head(&h2c->dbuf), flen));
+	/* Tunneled data must never be mixed with HTTP data. A dedicated block
+	 * type is used for them. This way, the end of the HTTP message, reported
+	 * just after the headers for a tunneled stream, is preserved. On the
+	 * request side, this remains true after a tunnel attempt was aborted:
+	 * some tunneled data may still be in flight after the early end of the
+	 * message was reported. On the response side, an aborted tunnel carries
+	 * a regular HTTP response instead.
+	 */
+	if ((h2s->flags & H2_SF_BODY_TUNNEL) ||
+	    (!(h2c->flags & H2_CF_IS_BACK) && (h2s->flags & H2_SF_TUNNEL_ABRT)))
+		sent = htx_add_raw_data(htx, ist2(b_head(&h2c->dbuf), flen));
+	else
+		sent = htx_add_data(htx, ist2(b_head(&h2c->dbuf), flen));
 	TRACE_DATA("move some data to h2s rxbuf", H2_EV_RX_FRAME|H2_EV_RX_DATA, h2c->conn, h2s, 0, (void *)(long)sent);
 
 	b_del(&h2c->dbuf, sent);
@@ -6549,7 +6820,7 @@ try_again:
 
 	if (sent < flen) {
 		if (h2s_get_rxbuf(h2s))
-			goto next_buffer;
+			goto switch_buffer;
 
 		h2c->flags |= H2_CF_DEM_SFULL;
 		TRACE_STATE("h2s rxbuf is full", H2_EV_RX_FRAME|H2_EV_RX_DATA|H2_EV_H2S_BLK, h2c->conn, h2s);
@@ -6557,6 +6828,15 @@ try_again:
 	}
 
 	goto try_again;
+
+ switch_buffer:
+	/* the current rxbuf is full and a new slot was assigned to the
+	 * stream: release the current HTX message before switching to the
+	 * next buffer, whose allocation may fail.
+	 */
+	htx_to_buf(htx, scbuf);
+	htx = NULL;
+	goto next_buffer;
 
  end_transfer:
 	/* here we're done with the frame, all the payload (except padding) was
@@ -6584,9 +6864,18 @@ try_again:
 		 * EOM was already reported.
 		 */
 		if ((h2c->flags & H2_CF_IS_BACK) || !(h2s->flags & H2_SF_TUNNEL_ABRT)) {
-			/* htx may be empty if receiving an empty DATA frame. */
-			if (!htx_set_eom(htx))
-				goto fail;
+			/*
+			 * Do not report end of message if we had a
+			 * Content-Length, but we got less than that, otherwise
+			 * the other mux will consider it complete when it
+			 * should not.
+			 */
+			if (!(h2s->flags & H2_SF_DATA_CLEN) || !h2s->body_len ||
+			    ((h2c->flags & H2_CF_IS_BACK) && (h2s->flags & H2_SF_BODYLESS_RESP))) {
+				/* htx may be empty if receiving an empty DATA frame. */
+				if (!htx_set_eom(htx))
+					goto fail;
+			}
 		}
 	}
 
@@ -6632,9 +6921,6 @@ static size_t h2s_snd_fhdrs(struct h2s *h2s, struct htx *htx)
 	for (blk = htx_get_head_blk(htx); blk; blk = htx_get_next_blk(htx, blk)) {
 		type = htx_get_blk_type(blk);
 
-		if (type == HTX_BLK_UNUSED)
-			continue;
-
 		if (type == HTX_BLK_EOH)
 			break;
 
@@ -6653,7 +6939,7 @@ static size_t h2s_snd_fhdrs(struct h2s *h2s, struct htx *htx)
 			BUG_ON(sl); /* Only one start-line expected */
 			sl = htx_get_blk_ptr(htx, blk);
 			h2s->status = sl->info.res.status;
-			if (sl->flags & HTX_SL_F_XFER_LEN)
+			if ((sl->flags & HTX_SL_F_XFER_LEN) && (h2s->status == 101 || h2s->status >= 200))
 				h2s->flags |= H2_SF_MORE_HTX_DATA;
 			if ((sl->flags & HTX_SL_F_BODYLESS_RESP) || h2s->status == 204 || h2s->status == 304)
 				h2s->flags |= H2_SF_BODYLESS_RESP;
@@ -6672,6 +6958,12 @@ static size_t h2s_snd_fhdrs(struct h2s *h2s, struct htx *htx)
 					TRACE_ERROR("will not encode an invalid status code", H2_EV_TX_FRAME|H2_EV_TX_HDR|H2_EV_H2S_ERR, h2c->conn, h2s);
 					goto fail;
 				}
+			}
+			else if (unlikely(h2s->flags & H2_SF_EXT_CONNECT_RCVD) &&
+				 h2s->status >= 200 && h2s->status < 300) {
+				/* no 101 from the server: a 2xx would mean the tunnel is established */
+				TRACE_ERROR("upgrade not performed by the server, reject the 2xx response to Extended CONNECT", H2_EV_TX_FRAME|H2_EV_TX_HDR|H2_EV_H2S_ERR, h2c->conn, h2s);
+				goto fail;
 			}
 			else if ((h2s->flags & H2_SF_BODY_TUNNEL) && h2s->status >= 300) {
 				/* Abort the tunnel attempt */
@@ -6745,6 +7037,7 @@ static size_t h2s_snd_fhdrs(struct h2s *h2s, struct htx *htx)
 		goto full;
 	}
 
+#if defined(USE_TRACE)
 	if ((TRACE_SOURCE)->verbosity >= H2_VERB_ADVANCED) {
 		char sts[4];
 
@@ -6752,6 +7045,7 @@ static size_t h2s_snd_fhdrs(struct h2s *h2s, struct htx *htx)
 				    H2_EV_TX_FRAME|H2_EV_TX_HDR, ist(TRC_LOC), __FUNCTION__,
 				    h2c, h2s);
 	}
+#endif
 
 	/* encode all headers, stop at empty name */
 	for (hdr = 0; hdr < sizeof(list)/sizeof(list[0]); hdr++) {
@@ -6801,6 +7095,15 @@ static size_t h2s_snd_fhdrs(struct h2s *h2s, struct htx *htx)
 	while (blk) {
 		type = htx_get_blk_type(blk);
 		ret += htx_get_blksz(blk);
+		if ((blk->flags & HTX_BLK_FL_EOM) && h2s->status >= 200) {
+			/* EOM: we may need to add END_STREAM except for 1xx
+			 * responses and tunneled response.
+			 */
+			h2s->flags &= ~H2_SF_MORE_HTX_DATA;
+			if (!(h2s->flags & H2_SF_BODY_TUNNEL) || h2s->status >= 300)
+				es_now = 1;
+		}
+
 		blk = htx_remove_blk(htx, blk);
 		/* The removed block is the EOH */
 		if (type == HTX_BLK_EOH)
@@ -6810,14 +7113,6 @@ static size_t h2s_snd_fhdrs(struct h2s *h2s, struct htx *htx)
 	if (!h2s_sc(h2s) || se_fl_test(h2s->sd, SE_FL_SHW)) {
 		/* Response already closed: add END_STREAM */
 		es_now = 1;
-	}
-	else if ((htx->flags & HTX_FL_EOM) && htx_is_empty(htx) && h2s->status >= 200) {
-		/* EOM+empty: we may need to add END_STREAM except for 1xx
-		 * responses and tunneled response.
-		 */
-		h2s->flags &= ~H2_SF_MORE_HTX_DATA;
-		if (!(h2s->flags & H2_SF_BODY_TUNNEL) || h2s->status >= 300)
-			es_now = 1;
 	}
 
 	if (es_now)
@@ -6902,9 +7197,6 @@ static size_t h2s_snd_bhdrs(struct h2s *h2s, struct htx *htx)
 	for (blk = htx_get_head_blk(htx); blk; blk = htx_get_next_blk(htx, blk)) {
 		type = htx_get_blk_type(blk);
 
-		if (type == HTX_BLK_UNUSED)
-			continue;
-
 		if (type == HTX_BLK_EOH)
 			break;
 
@@ -6938,6 +7230,15 @@ static size_t h2s_snd_bhdrs(struct h2s *h2s, struct htx *htx)
 
 				if (!(sl->flags & HTX_SL_F_BODYLESS)) {
 					TRACE_STATE("cannot convert upgrade for request with payload", H2_EV_TX_FRAME|H2_EV_TX_HDR, h2c->conn, h2s);
+					goto fail;
+				}
+
+				/* RFC8441 only maps GET + Upgrade requests. An Extended
+				 * CONNECT is turned into a GET on the other side, so
+				 * other methods cannot be converted.
+				 */
+				if (sl->info.req.meth != HTTP_METH_GET) {
+					TRACE_STATE("cannot convert upgrade for non-GET request", H2_EV_TX_FRAME|H2_EV_TX_HDR, h2c->conn, h2s);
 					goto fail;
 				}
 
@@ -7042,6 +7343,18 @@ static size_t h2s_snd_bhdrs(struct h2s *h2s, struct htx *htx)
 	write_n32(outbuf.area + 5, h2s->id); // 4 bytes
 	outbuf.data = 9;
 
+	if ((h2c->flags & (H2_CF_SHTS_UPDATED|H2_CF_DTSU_EMITTED)) == H2_CF_SHTS_UPDATED) {
+		/* SETTINGS_HEADER_TABLE_SIZE changed, we must send an HPACK
+		 * dynamic table size update at the beginning of the next
+		 * header block. See h2s_snd_fhdrs() for more details.
+		 */
+		if (b_room(&outbuf) < 1)
+			goto full;
+		outbuf.area[outbuf.data++] = 0x20; // HPACK DTSU 0 bytes
+
+		/* flags will only be updated once the buffer is committed */
+	}
+
 	/* encode the method, which necessarily is the first one */
 	if (!hpack_encode_method(&outbuf, sl->info.req.meth, meth)) {
 		if (b_space_wraps(mbuf))
@@ -7082,6 +7395,7 @@ static size_t h2s_snd_bhdrs(struct h2s *h2s, struct htx *htx)
 		 * from rfc 8441.
 		 */
 		struct ist scheme = { };
+		struct ist at;
 
 		if (uri.ptr[0] != '/' && uri.ptr[0] != '*') {
 			/* the URI seems to start with a scheme */
@@ -7095,12 +7409,30 @@ static size_t h2s_snd_bhdrs(struct h2s *h2s, struct htx *htx)
 				scheme = ist2(uri.ptr, len);
 				uri = istadv(uri, len + 3);
 
-				/* find the auth part of the URI */
+				/* find the auth part of the URI. As per RFC3986#3.2,
+				 * it ends at the first '/', '?' or '#'.
+				 */
 				auth = ist2(uri.ptr, 0);
-				while (auth.len < uri.len && auth.ptr[auth.len] != '/')
+				while (auth.len < uri.len && auth.ptr[auth.len] != '/' &&
+				       auth.ptr[auth.len] != '?' && auth.ptr[auth.len] != '#')
 					auth.len++;
 
 				uri = istadv(uri, auth.len);
+
+				for (at = ist2(istend(auth), 0); at.ptr > auth.ptr; at.ptr--) {
+					if (at.ptr[-1] == '@') {
+						auth = ist2(at.ptr, istend(auth) - at.ptr);
+						break;
+					}
+				}
+
+				if (uri.len && *uri.ptr != '/') {
+					struct buffer *path = get_trash_chunk();
+
+					if (!chunk_memcat(path, "/", 1) || !chunk_memcat(path, uri.ptr, uri.len))
+						goto fail;
+					uri = ist2(b_orig(path), b_data(path));
+				}
 			}
 		}
 
@@ -7239,6 +7571,15 @@ static size_t h2s_snd_bhdrs(struct h2s *h2s, struct htx *htx)
 	while (blk) {
 		type = htx_get_blk_type(blk);
 		ret += htx_get_blksz(blk);
+		if (blk->flags & HTX_BLK_FL_EOM) {
+			/* EOM+empty: we may need to add END_STREAM (except for CONNECT
+			 * request)
+			 */
+			h2s->flags &= ~H2_SF_MORE_HTX_DATA;
+			if (!(h2s->flags & H2_SF_BODY_TUNNEL))
+				es_now = 1;
+		}
+
 		blk = htx_remove_blk(htx, blk);
 		/* The removed block is the EOH */
 		if (type == HTX_BLK_EOH)
@@ -7249,14 +7590,6 @@ static size_t h2s_snd_bhdrs(struct h2s *h2s, struct htx *htx)
 		/* Request already closed: add END_STREAM */
 		es_now = 1;
 	}
-	if ((htx->flags & HTX_FL_EOM) && htx_is_empty(htx)) {
-		/* EOM+empty: we may need to add END_STREAM (except for CONNECT
-		 * request)
-		 */
-		h2s->flags &= ~H2_SF_MORE_HTX_DATA;
-		if (!(h2s->flags & H2_SF_BODY_TUNNEL))
-			es_now = 1;
-	}
 
 	if (es_now)
 		outbuf.area[4] |= H2_F_HEADERS_END_STREAM;
@@ -7264,6 +7597,13 @@ static size_t h2s_snd_bhdrs(struct h2s *h2s, struct htx *htx)
 	/* commit the H2 response */
 	b_add(mbuf, outbuf.data);
 	h2c->flags |= H2_CF_MBUF_HAS_DATA;
+
+	if (h2c->flags & H2_CF_SHTS_UPDATED) {
+		/* was sent above */
+		h2c->flags |= H2_CF_DTSU_EMITTED;
+		h2c->flags &= ~H2_CF_SHTS_UPDATED;
+	}
+
 	h2s->flags |= H2_SF_HEADERS_SENT;
 	h2s->st = H2_SS_OPEN;
 
@@ -7328,7 +7668,7 @@ static size_t h2s_make_data(struct h2s *h2s, struct buffer *buf, size_t count)
 		 * is not fully established yet. In this situation, we block
 		 * data sending.
 		 */
-		h2s->flags |= H2_SF_BLK_MBUSY;
+		h2s_wait_tunnel(h2s);
 		TRACE_STATE("Request DATA frame blocked waiting for tunnel establishment", H2_EV_TX_FRAME|H2_EV_TX_DATA, h2c->conn, h2s);
 		goto end;
 	}
@@ -7340,7 +7680,7 @@ static size_t h2s_make_data(struct h2s *h2s, struct buffer *buf, size_t count)
 		 */
 		if (!(h2s->flags & H2_SF_ES_RCVD)) {
 			TRACE_STATE("Request DATA frame blocked waiting end of aborted tunnel", H2_EV_TX_FRAME|H2_EV_TX_DATA, h2c->conn, h2s);
-			h2s->flags |= H2_SF_BLK_MBUSY;
+			h2s_wait_tunnel(h2s);
 		}
 		else {
 			TRACE_ERROR("Request DATA frame for aborted tunnel", H2_EV_TX_FRAME|H2_EV_TX_DATA, h2c->conn, h2s);
@@ -7354,7 +7694,7 @@ static size_t h2s_make_data(struct h2s *h2s, struct buffer *buf, size_t count)
 	bsize = htx_get_blksz(blk);
 	fsize = bsize;
 	trunc_out = 0;
-	if (type != HTX_BLK_DATA)
+	if (!htx_is_data_type(type))
 		goto end;
 
 	mbuf = br_tail(h2c->mbuf);
@@ -7393,7 +7733,7 @@ static size_t h2s_make_data(struct h2s *h2s, struct buffer *buf, size_t count)
 	 * from the HTX blocks.
 	 */
 	if (unlikely(fsize == count && b_size(mbuf) == b_size(buf) &&
-	             htx_nbblks(htx) == 1 && type == HTX_BLK_DATA &&
+	             htx_nbblks(htx) == 1 && htx_is_data_type(type) &&
 	             fsize <= h2s_mws(h2s) && fsize <= h2c->mws && fsize <= h2c->mfs)) {
 		void *old_area = mbuf->area;
 
@@ -7420,8 +7760,8 @@ static size_t h2s_make_data(struct h2s *h2s, struct buffer *buf, size_t count)
 			goto end;
 		}
 
-		if (htx->flags & HTX_FL_EOM) {
-			/* EOM+empty: we may need to add END_STREAM (except for tunneled
+		if (blk->flags & HTX_BLK_FL_EOM) {
+			/* EOM: we may need to add END_STREAM (except for tunneled
 			 * message)
 			 */
 			h2s->flags &= ~H2_SF_MORE_HTX_DATA;
@@ -7556,8 +7896,7 @@ static size_t h2s_make_data(struct h2s *h2s, struct buffer *buf, size_t count)
 	/* consume incoming HTX block */
 	total += fsize;
 	if (fsize == bsize) {
-		htx_remove_blk(htx, blk);
-		if ((htx->flags & HTX_FL_EOM) && htx_is_empty(htx)) {
+		if (blk->flags & HTX_BLK_FL_EOM) {
 			/* EOM+empty: we may need to add END_STREAM (except for tunneled
 			 * message)
 			 */
@@ -7565,6 +7904,7 @@ static size_t h2s_make_data(struct h2s *h2s, struct buffer *buf, size_t count)
 			if (!(h2s->flags & H2_SF_BODY_TUNNEL))
 				es_now = 1;
 		}
+		htx_remove_blk(htx, blk);
 	}
 	else {
 		/* we've truncated this block */
@@ -7632,7 +7972,7 @@ static size_t h2s_skip_data(struct h2s *h2s, struct buffer *buf, size_t count)
 	type  = htx_get_blk_type(blk);
 	bsize = htx_get_blksz(blk);
 	fsize = bsize;
-	if (type != HTX_BLK_DATA)
+	if (!htx_is_data_type(type))
 		goto end;
 
 	if (fsize > count)
@@ -7641,7 +7981,7 @@ static size_t h2s_skip_data(struct h2s *h2s, struct buffer *buf, size_t count)
 	if (fsize != bsize)
 		goto skip_data;
 
-	if (!(htx->flags & HTX_FL_EOM) || !htx_is_unique_blk(htx, blk))
+	if (!(blk->flags & HTX_BLK_FL_EOM))
 		goto skip_data;
 
 	h2s->flags &= ~H2_SF_MORE_HTX_DATA;
@@ -7694,26 +8034,31 @@ static size_t h2s_make_trailers(struct h2s *h2s, struct htx *htx)
 	int ret = 0;
 	int hdr;
 	int idx;
+	int eom = 0;
+	int drop;
 
 	TRACE_ENTER(H2_EV_TX_FRAME|H2_EV_TX_HDR, h2c->conn, h2s);
 
 	/* get trailers. */
 	hdr = 0;
 
-	/* Skip the trailers because the corresponding conf option was set */
-	if ((!(h2c->flags & H2_CF_IS_BACK) && (h2c->proxy->options & PR_O_HTTP_DROP_RES_TRLS)) ||
-	    ((h2c->flags & H2_CF_IS_BACK) && (h2c->proxy->options & PR_O_HTTP_DROP_REQ_TRLS)))
-		goto skip_trailers;
+	/* Skip the trailers if the corresponding conf option was set. But the
+	 * blocks must still be parsed to find the EOT and to know if the
+	 * message is finished, to emit the ES flag.
+	 */
+	drop = ((!(h2c->flags & H2_CF_IS_BACK) && (h2c->proxy->options & PR_O_HTTP_DROP_RES_TRLS)) ||
+		((h2c->flags & H2_CF_IS_BACK) && (h2c->proxy->options & PR_O_HTTP_DROP_REQ_TRLS)));
 
 	for (blk = htx_get_head_blk(htx); blk; blk = htx_get_next_blk(htx, blk)) {
 		type = htx_get_blk_type(blk);
 
-		if (type == HTX_BLK_UNUSED)
-			continue;
-
-		if (type == HTX_BLK_EOT)
+		if (type == HTX_BLK_EOT) {
+			eom = !!(blk->flags & HTX_BLK_FL_EOM);
 			break;
+		}
 		if (type == HTX_BLK_TLR) {
+			if (drop)
+				continue;
 			if (unlikely(hdr >= sizeof(list)/sizeof(list[0]) - 1)) {
 				TRACE_ERROR("too many headers", H2_EV_TX_FRAME|H2_EV_TX_HDR|H2_EV_H2S_ERR, h2c->conn, h2s);
 				goto fail;
@@ -7723,15 +8068,21 @@ static size_t h2s_make_trailers(struct h2s *h2s, struct htx *htx)
 			list[hdr].v = htx_get_blk_value(htx, blk);
 			hdr++;
 		}
-		else {
+		else if (type != HTX_BLK_NOOP) {
 			TRACE_ERROR("will not encode unexpected htx block", H2_EV_TX_FRAME|H2_EV_TX_HDR|H2_EV_H2S_ERR, h2c->conn, h2s);
 			goto fail;
 		}
 	}
 
- skip_trailers:
 	/* marker for end of trailers */
 	list[hdr].n = ist("");
+
+	/* An EOT block without the EOM flag means the message is not
+	 * finished. The trailers frame must not carry the END_STREAM flag
+	 * and, if there is nothing to emit, it is simply skipped.
+	 */
+	if (!eom && !hdr)
+		goto done;
 
 	mbuf = br_tail(h2c->mbuf);
  retry:
@@ -7755,10 +8106,13 @@ static size_t h2s_make_trailers(struct h2s *h2s, struct htx *htx)
 	if (outbuf.size < 9)
 		goto full;
 
-	/* len: 0x000000 (fill later), type: 1(HEADERS), flags: ENDH=4,ES=1 */
-	memcpy(outbuf.area, "\x00\x00\x00\x01\x05", 5);
+	/* len: 0x000000 (fill later), type: 1(HEADERS), flags: ENDH=4[+ES=1 if eom] */
+	memcpy(outbuf.area, "\x00\x00\x00\x01\x04", 5);
+	if (eom)
+		outbuf.area[4] |= 0x01;
 	write_n32(outbuf.area + 5, h2s->id); // 4 bytes
 	outbuf.data = 9;
+
 
 	/* encode all headers */
 	for (idx = 0; idx < hdr; idx++) {
@@ -7788,13 +8142,33 @@ static size_t h2s_make_trailers(struct h2s *h2s, struct htx *htx)
 		}
 	}
 
+	if (outbuf.data > 9 &&
+	    (h2c->flags & (H2_CF_SHTS_UPDATED|H2_CF_DTSU_EMITTED)) == H2_CF_SHTS_UPDATED) {
+		/* SETTINGS_HEADER_TABLE_SIZE changed, we must send an HPACK
+		 * dynamic table size update at the beginning of the next
+		 * header block (see h2s_snd_fhdrs()). It's inserted before the
+		 * encoded fields.
+		 */
+		if (b_room(&outbuf) < 1) {
+			if (b_space_wraps(mbuf))
+				goto realign_again;
+			goto full;
+		}
+		memmove(outbuf.area + 10, outbuf.area + 9, outbuf.data - 9);
+		outbuf.area[9] = 0x20; // HPACK DTSU 0 bytes
+		outbuf.data++;
+	}
+
 	if (outbuf.data == 9) {
 		/* here we have a problem, we have nothing to emit (either we
 		 * received an empty trailers block followed or we removed its
 		 * contents above). Because of this we can't send a HEADERS
 		 * frame, so we have to cheat and instead send an empty DATA
-		 * frame conveying the ES flag.
+		 * frame conveying the ES flag. It can only be done when the
+		 * message is finished, an empty DATA frame without the ES
+		 * flag is pointless.
 		 */
+		BUG_ON(!eom);
 		outbuf.area[3] = H2_FT_DATA;
 		outbuf.area[4] = H2_F_DATA_END_STREAM;
 	}
@@ -7817,10 +8191,18 @@ static size_t h2s_make_trailers(struct h2s *h2s, struct htx *htx)
 	h2c->flags |= H2_CF_MBUF_HAS_DATA;
 	h2s->flags |= H2_SF_ES_SENT;
 
-	if (h2s->st == H2_SS_OPEN)
-		h2s->st = H2_SS_HLOC;
-	else
-		h2s_close(h2s);
+	if (outbuf.data > 9 && (h2c->flags & H2_CF_SHTS_UPDATED)) {
+		/* was sent above (only in a HEADERS frame) */
+		h2c->flags |= H2_CF_DTSU_EMITTED;
+		h2c->flags &= ~H2_CF_SHTS_UPDATED;
+	}
+
+	if (eom) {
+		if (h2s->st == H2_SS_OPEN)
+			h2s->st = H2_SS_HLOC;
+		else
+			h2s_close(h2s);
+	}
 
 	/* OK we could properly deliver the response */
  done:
@@ -7879,7 +8261,13 @@ static int h2_subscribe(struct stconn *sc, int event_type, struct wait_event *es
 
 	if (event_type & SUB_RETRY_SEND) {
 		TRACE_DEVEL("subscribe(send)", H2_EV_STRM_SEND, h2c->conn, h2s);
-		if (!(h2s->flags & H2_SF_BLK_SFCTL) &&
+		/*
+		 * If the caller subscribes, that means he was enable to send
+		 * data, so let's not pretend it has already been notified
+		 * he could, this is obviously obsolete.
+		 */
+		h2s->flags &= ~H2_SF_NOTIFIED;
+		if (!(h2s->flags & (H2_SF_BLK_SFCTL|H2_SF_WAIT_TUNNEL)) &&
 		    !LIST_INLIST(&h2s->list)) {
 			if (h2s->flags & H2_SF_BLK_MFCTL) {
 				TRACE_DEVEL("Adding to fctl list", H2_EV_STRM_SEND, h2c->conn, h2s);
@@ -7960,7 +8348,7 @@ static size_t h2_rcv_buf(struct stconn *sc, struct buffer *buf, size_t count, in
 		goto end; // may be NULL if empty
 
 	h2s_htx = htx_from_buf(rxbuf);
-	if (htx_is_empty(h2s_htx) && !(h2s_htx->flags & HTX_FL_PARSING_ERROR)) {
+	if (htx_is_empty_noerr(h2s_htx)) {
 		/* Here htx_to_buf() will set buffer data to 0 because
 		 * the HTX is empty.
 		 */
@@ -7972,7 +8360,7 @@ static size_t h2_rcv_buf(struct stconn *sc, struct buffer *buf, size_t count, in
 
 	/* <buf> is empty and the message is small enough, swap the
 	 * buffers. */
-	if (htx_is_empty(buf_htx) && htx_used_space(h2s_htx) <= count) {
+	if (htx_is_empty_noerr(buf_htx) && htx_used_space(h2s_htx) <= count) {
 		count -= h2s_htx->data;
 		htx_to_buf(buf_htx, buf);
 		htx_to_buf(h2s_htx, rxbuf);
@@ -8009,8 +8397,16 @@ static size_t h2_rcv_buf(struct stconn *sc, struct buffer *buf, size_t count, in
 
 	/* tell the stream layer whether there are data left or not */
 	if (h2s_rxbuf_cnt(h2s)) {
+		if (!buf->data) {
+			/* we have pending data and the output buf is empty,
+			 * this is typical of too large a non-fragmentable
+			 * data (e.g headers, trailers) combined with a
+			 * reserve, so this will never unblock.
+			 */
+			se_fl_set(h2s->sd, SE_FL_ERROR);
+			goto leave;
+		}
 		se_fl_set(h2s->sd, SE_FL_RCV_MORE | SE_FL_WANT_ROOM);
-		BUG_ON_HOT(!buf->data);
 	}
 	else {
 		if (!(h2c->flags & H2_CF_IS_BACK) && (h2s->flags & (H2_SF_BODY_TUNNEL|H2_SF_ES_RCVD))) {
@@ -8034,6 +8430,7 @@ static size_t h2_rcv_buf(struct stconn *sc, struct buffer *buf, size_t count, in
 
 	BUG_ON_HOT(!buf->data && se_fl_test(h2s->sd, SE_FL_WANT_ROOM));
 
+ leave:
 	TRACE_LEAVE(H2_EV_STRM_RECV, h2c->conn, h2s);
 	return ret;
 }
@@ -8114,7 +8511,7 @@ static size_t h2_snd_buf(struct stconn *sc, struct buffer *buf, size_t count, in
 		eb32_insert(&h2s->h2c->streams_by_id, &h2s->by_id);
 	}
 
-	while (h2s->st < H2_SS_HLOC && !(h2s->flags & H2_SF_BLK_ANY) &&
+	while (h2s->st < H2_SS_HLOC && !(h2s->flags & (H2_SF_BLK_ANY|H2_SF_WAIT_TUNNEL)) &&
 	       count && !htx_is_empty(htx)) {
 		idx   = htx_get_head(htx);
 		blk   = htx_get_blk(htx, idx);
@@ -8149,6 +8546,7 @@ static size_t h2_snd_buf(struct stconn *sc, struct buffer *buf, size_t count, in
 				break;
 
 			case HTX_BLK_DATA:
+			case HTX_BLK_RAW_DATA:
 				/* all these cause the emission of a DATA frame (possibly empty) */
 				if (!(h2s->h2c->flags & H2_CF_IS_BACK) &&
 				    (h2s->flags & (H2_SF_BODY_TUNNEL|H2_SF_BODYLESS_RESP)) == H2_SF_BODYLESS_RESP)
@@ -8176,6 +8574,27 @@ static size_t h2_snd_buf(struct stconn *sc, struct buffer *buf, size_t count, in
 				}
 				break;
 
+			case HTX_BLK_NOOP:
+				/* Nothing is emitted for a NOOP block. But if it
+				 * carries the EOM flag, the end of the message
+				 * is reported, like for an empty DATA block.
+				 */
+				if (blk->flags & HTX_BLK_FL_EOM) {
+					h2s->flags &= ~H2_SF_MORE_HTX_DATA;
+					if (!(h2s->flags & H2_SF_BODY_TUNNEL)) {
+						if (h2_send_empty_data_es(h2s) > 0) {
+							if (h2s->st == H2_SS_OPEN)
+								h2s->st = H2_SS_HLOC;
+							else
+								h2s_close(h2s);
+						}
+					}
+				}
+				htx_remove_blk(htx, blk);
+				total += bsize;
+				count -= bsize;
+				break;
+
 			default:
 				htx_remove_blk(htx, blk);
 				total += bsize;
@@ -8186,11 +8605,14 @@ static size_t h2_snd_buf(struct stconn *sc, struct buffer *buf, size_t count, in
 
   done:
 	if (h2s->st >= H2_SS_HLOC) {
+		struct htx_ret htxret;
+
 		/* trim any possibly pending data after we close (extra CR-LF,
 		 * unprocessed trailers, abnormal extra data, ...)
 		 */
-		total += count;
-		count = 0;
+		htxret = htx_drain(htx, count);
+		total += htxret.ret;
+		count -= htxret.ret;
 	}
 
 	/* RST are sent similarly to frame acks */
@@ -8496,10 +8918,13 @@ static int h2_dump_h2s_info(struct buffer *msg, const struct h2s *h2s, const cha
 	if (pfx)
 		chunk_appendf(msg, "\n%s", pfx);
 
-	chunk_appendf(msg, " .sc=%p", h2s_sc(h2s));
-	if (h2s_sc(h2s))
-		chunk_appendf(msg, "(.flg=0x%08x .app=%p)",
-			      h2s_sc(h2s)->flags, h2s_sc(h2s)->app);
+	if (h2s->sd) {
+		/* h2s_sc requires an sd! */
+		chunk_appendf(msg, " .sc=%p", h2s_sc(h2s));
+		if (h2s_sc(h2s))
+			chunk_appendf(msg, "(.flg=0x%08x .app=%p)",
+				      h2s_sc(h2s)->flags, h2s_sc(h2s)->app);
+	}
 
 	chunk_appendf(msg, " .sd=%p", h2s->sd);
 	if (h2s->sd)
@@ -8748,8 +9173,7 @@ static int h2_parse_glitches_threshold(char **args, int section_type, struct pro
 	/* backend/frontend */
 	vptr = (args[0][8] == 'b') ? &h2_be_glitches_threshold : &h2_fe_glitches_threshold;
 
-	*vptr = atoi(args[1]);
-	if (*vptr < 0) {
+	if (str2irc(args[1], vptr) != 0 || *vptr < 0) {
 		memprintf(err, "'%s' expects a positive numeric value.", args[0]);
 		return -1;
 	}
@@ -8764,8 +9188,8 @@ static int h2_parse_header_table_size(char **args, int section_type, struct prox
 	if (too_many_args(1, args, err, NULL))
 		return -1;
 
-	h2_settings_header_table_size = atoi(args[1]);
-	if (h2_settings_header_table_size < 4096 || h2_settings_header_table_size > 65536) {
+	if (str2irc(args[1], &h2_settings_header_table_size) != 0 ||
+	    h2_settings_header_table_size < 4096 || h2_settings_header_table_size > 65536) {
 		memprintf(err, "'%s' expects a numeric value between 4096 and 65536.", args[0]);
 		return -1;
 	}
@@ -8787,8 +9211,7 @@ static int h2_parse_initial_window_size(char **args, int section_type, struct pr
 	       (args[0][8] == 'f') ? &h2_fe_settings_initial_window_size :
 	       &h2_settings_initial_window_size;
 
-	*vptr = atoi(args[1]);
-	if (*vptr < 0) {
+	if (str2irc(args[1], vptr) != 0 || *vptr < 0) {
 		memprintf(err, "'%s' expects a positive numeric value.", args[0]);
 		return -1;
 	}
@@ -8837,8 +9260,7 @@ static int h2_parse_max_concurrent_streams(char **args, int section_type, struct
 	if (args[0][8] != 'f' && too_many_args(1, args, err, NULL))
 		return -1;
 
-	*vptr = atoi(args[1]);
-	if ((int)*vptr < 0) {
+	if (str2uirc(args[1], vptr) != 0) {
 		memprintf(err, "'%s' expects a positive numeric value.", args[0]);
 		return -1;
 	}
@@ -8853,13 +9275,13 @@ static int h2_parse_max_concurrent_streams(char **args, int section_type, struct
 				h2_fe_max_rq_load = ~0;
 			else if (strcmp(args[arg + 1], "auto") == 0)
 				h2_fe_max_rq_load = 0;
-			else if (!*args[arg + 1] || (h2_fe_max_rq_load = atoi(args[arg + 1])) <= 0) {
+			else if (str2uirc(args[arg + 1], &h2_fe_max_rq_load) != 0 || h2_fe_max_rq_load == 0) {
 				memprintf(err, "'%s' expects a strictly positive run-queue length, or 'auto' or 'ignore'.", args[0]);
 				return -1;
 			}
 		}
 		else if (strcmp(args[arg], "min") == 0) {
-			if (!*args[arg + 1] || (h2_fe_min_concurrent_streams = atoi(args[arg + 1])) <= 0) {
+			if (str2uirc(args[arg + 1], &h2_fe_min_concurrent_streams) != 0|| h2_fe_min_concurrent_streams == 0) {
 				memprintf(err, "'%s' expects a strictly positive minimum number of streams'.", args[0]);
 				return -1;
 			}
@@ -8892,8 +9314,7 @@ static int h2_parse_max_total_streams(char **args, int section_type, struct prox
 	/* frontend only for now */
 	vptr = &h2_fe_max_total_streams;
 
-	*vptr = atoi(args[1]);
-	if ((int)*vptr < 0) {
+	if (str2uirc(args[1], vptr) != 0) {
 		memprintf(err, "'%s' expects a positive numeric value.", args[0]);
 		return -1;
 	}
@@ -8920,7 +9341,10 @@ static int h2_parse_max_frames_at_once(char **args, int section_type, struct pro
 	if (too_many_args(1, args, err, NULL))
 		return -1;
 
-	*vptr = atoi(args[1]);
+	if (str2uirc(args[1], vptr) != 0) {
+		memprintf(err, "'%s' expects a positive numeric value.", args[0]);
+		return -1;
+	}
 	return 0;
 }
 
@@ -8932,8 +9356,8 @@ static int h2_parse_max_frame_size(char **args, int section_type, struct proxy *
 	if (too_many_args(1, args, err, NULL))
 		return -1;
 
-	h2_settings_max_frame_size = atoi(args[1]);
-	if (h2_settings_max_frame_size < 16384 || h2_settings_max_frame_size > 16777215) {
+	if (str2irc(args[1], &h2_settings_max_frame_size) != 0 ||
+	    h2_settings_max_frame_size < 16384 || h2_settings_max_frame_size > 16777215) {
 		memprintf(err, "'%s' expects a numeric value between 16384 and 16777215.", args[0]);
 		return -1;
 	}

@@ -33,37 +33,25 @@
 #include <haproxy/server.h>
 #include <haproxy/stick_table.h>
 #include <haproxy/tcpcheck.h>
-#include <haproxy/tools.h>
 #include <haproxy/uri_auth.h>
 
-/* some keywords that are still being parsed using strcmp() and are not
- * registered anywhere. They are used as suggestions for mistyped words.
+/* Options which are not described in the cfg_opts* arrays because they need a
+ * dedicated parsing, and which are only used as suggestions for mistyped
+ * words. This list must be kept in sync with the options which have a
+ * dedicated parsing below.
  */
-static const char *common_kw_list[] = {
-	"listen", "frontend", "backend", "defaults", "server",
-	"default-server", "server-template", "bind", "monitor-net",
-	"monitor-uri", "mode", "id", "description", "disabled", "enabled",
-	"acl", "dynamic-cookie-key", "cookie", "email-alert",
-	"persist", "appsession", "load-server-state-from-file",
-	"server-state-file-name", "max-session-srv-conns", "capture",
-	"retries", "http-request", "http-response", "http-after-response",
-	"http-send-name-header", "block", "redirect", "use_backend",
-	"use-server", "force-persist", "ignore-persist",
-	"stick-table", "stick", "stats", "option", "default_backend",
-	"http-reuse", "monitor", "transparent", "maxconn", "backlog",
-	"fullconn", "dispatch", "balance", "hash-type",
-	"hash-balance-factor", "unique-id-format", "unique-id-header",
-	"log-format", "log-format-sd", "log-tag", "log", "source", "usesrc",
-	"error-log-format",
-	NULL /* must be last */
-};
-
 static const char *common_options[] = {
-	"httpclose", "http-server-close", "http-keep-alive",
-	"redispatch", "httplog", "tcplog", "tcpka", "httpchk",
-	"ssl-hello-chk", "smtpchk", "pgsql-check", "redis-check",
-	"mysql-check", "ldap-check", "spop-check", "tcp-check",
-	"external-check", "forwardfor", "original-to", "forwarded",
+	"accept-invalid-http-request", "accept-invalid-http-response",
+	"external-check", "forceclose", "forwarded", "forwardfor",
+	"http-keep-alive", "http-restrict-req-hdr-names",
+	"http-server-close", "http-tunnel", "http_proxy", "httpchk",
+	"httpclose", "httplog", "httpslog", "ldap-check", "mysql-check",
+	"originalto", "pgsql-check", "redis-check", "redispatch", "smtpchk",
+#if defined(USE_SPOE)
+	"spop-check",
+#endif
+	"ssl-hello-chk", "tcp-check", "tcpka", "tcplog",
+	"use-small-buffers",
 	NULL /* must be last */
 };
 
@@ -256,8 +244,15 @@ int cfg_parse_listen_match_option(const char *file, int linenum, int kwm,
 	for (optnum = 0; config_opts[optnum].name; optnum++) {
 		if (strcmp(args[1], config_opts[optnum].name) == 0) {
 			if (config_opts[optnum].cap == PR_CAP_NONE) {
-				ha_alert("parsing [%s:%d]: option '%s' is not supported due to build options.\n",
-					 file, linenum, config_opts[optnum].name);
+				if (config_opts[optnum].val)
+					ha_alert("parsing [%s:%d]: support for option '%s' was removed in version %u.%u.\n",
+					         file, linenum, config_opts[optnum].name,
+					         (config_opts[optnum].val >> 8) & 0xff,
+					         config_opts[optnum].val & 0xff);
+				else
+					ha_alert("parsing [%s:%d]: option '%s' is not supported due to build options.\n",
+					         file, linenum, config_opts[optnum].name);
+
 				*err_code |= ERR_ALERT | ERR_FATAL;
 				goto out;
 			}
@@ -296,15 +291,15 @@ int cfg_parse_listen_match_option(const char *file, int linenum, int kwm,
 	return 0;
 }
 
+/* main proxy section keyword parser */
 int cfg_parse_listen(const char *file, int linenum, char **args, int kwm)
 {
 	static struct proxy *curr_defproxy = NULL;
-	const char *err;
-	int rc;
+	struct cfg_kw_list *kwl;
+	const char *err, *best;
+	int rc, index;
 	int err_code = 0;
-	struct acl_cond *cond = NULL;
 	char *errmsg = NULL;
-	struct bind_conf *bind_conf;
 	const char *file_prev = NULL;
 	int line_prev = 0;
 
@@ -364,14 +359,19 @@ int cfg_parse_listen(const char *file, int linenum, char **args, int kwm)
 				err_code |= ERR_ALERT | ERR_FATAL;
 		}
 
-		if ((*args[2] && (!*args[3] || strcmp(args[2], "from") != 0)) ||
-		    alertif_too_many_args(3, file, linenum, args, &err_code)) {
-			if (rc & PR_CAP_FE) {
-				err_code |= ERR_ALERT | ERR_FATAL;
+		if (*args[2] && (!*args[3] || strcmp(args[2], "from") != 0)) {
+			/* the only form taking arguments is "<kw> <name> from <defaults>" */
+			if (rc & PR_CAP_FE)
 				ha_alert("parsing [%s:%d] : please use the 'bind' keyword for listening addresses.\n", file, linenum);
-			}
+			else
+				ha_alert("parsing [%s:%d] : '%s' cannot handle unexpected argument '%s'.\n",
+					 file, linenum, args[0], args[2]);
+			err_code |= ERR_ALERT | ERR_FATAL;
 			goto out;
 		}
+
+		if (alertif_too_many_args(3, file, linenum, args, &err_code))
+			goto out;
 	}
 
 	if (rc & PR_CAP_LISTEN) {  /* new proxy or defaults section */
@@ -502,9 +502,11 @@ int cfg_parse_listen(const char *file, int linenum, char **args, int kwm)
 		curproxy->conf.line_prev = line_prev;
 
 		if (curr_defproxy) {
-			err_code = proxy_ref_defaults(curproxy, curr_defproxy, &errmsg);
-			if (err_code)
+			int ret = proxy_ref_defaults(curproxy, curr_defproxy, &errmsg);
+
+			if (ret)
 				ha_alert("parsing [%s:%d]: %s.\n", file, linenum, errmsg);
+			err_code |= ret;
 		}
 
 		if (rc & PR_CAP_DEF) {
@@ -513,8 +515,7 @@ int cfg_parse_listen(const char *file, int linenum, char **args, int kwm)
 			curr_defproxy = last_defproxy = curproxy;
 		} else {
 			/* regular proxies are in a list */
-			curproxy->next = proxies_list;
-			proxies_list = curproxy;
+			main_proxies_register(curproxy);
 		}
 		goto out;
 	}
@@ -529,211 +530,416 @@ int cfg_parse_listen(const char *file, int linenum, char **args, int kwm)
 	curproxy->conf.args.line = linenum;
 
 	/* Now let's parse the proxy-specific keywords */
-	if ((strcmp(args[0], "server") == 0)) {
-		err_code |= parse_server(file, linenum, args,
-		                         curproxy, curr_defproxy,
-		                         SRV_PARSE_PARSE_ADDR);
+	list_for_each_entry(kwl, &cfg_keywords.list, list) {
+		for (index = 0; kwl->kw[index].kw != NULL; index++) {
+			if (kwl->kw[index].section != CFG_LISTEN)
+				continue;
+			if (strcmp(kwl->kw[index].kw, args[0]) != 0)
+				continue;
 
-		if (err_code & ERR_FATAL)
-			goto out;
-	}
-	else if (strcmp(args[0], "default-server") == 0) {
-		err_code |= parse_server(file, linenum, args,
-		                         curproxy, curr_defproxy,
-		                         SRV_PARSE_DEFAULT_SERVER);
-
-		if (err_code & ERR_FATAL)
-			goto out;
-	}
-	else if (strcmp(args[0], "server-template") == 0) {
-		err_code |= parse_server(file, linenum, args,
-		                         curproxy, curr_defproxy,
-		                         SRV_PARSE_TEMPLATE|SRV_PARSE_PARSE_ADDR);
-
-		if (err_code & ERR_FATAL)
-			goto out;
-	}
-	else if (strcmp(args[0], "bind") == 0) {  /* new listen addresses */
-		struct listener *l;
-		int cur_arg;
-
-		if (curproxy->cap & PR_CAP_DEF) {
-			ha_alert("parsing [%s:%d] : '%s' not allowed in 'defaults' section.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		if (warnifnotcap(curproxy, PR_CAP_FE, file, linenum, args[0], NULL))
-			err_code |= ERR_WARN;
-
-		if (!*(args[1])) {
-			ha_alert("parsing [%s:%d] : '%s' expects {<path>|[addr1]:port1[-end1]}{,[addr]:port[-end]}... as arguments.\n",
-				 file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		bind_conf = bind_conf_alloc(curproxy, file, linenum, args[1], xprt_get(XPRT_RAW));
-		if (!bind_conf)
-			goto alloc_error;
-
-		/* use default settings for unix sockets */
-		bind_conf->settings.ux.uid  = global.unix_bind.ux.uid;
-		bind_conf->settings.ux.gid  = global.unix_bind.ux.gid;
-		bind_conf->settings.ux.mode = global.unix_bind.ux.mode;
-
-		/* NOTE: the following line might create several listeners if there
-		 * are comma-separated IPs or port ranges. So all further processing
-		 * will have to be applied to all listeners created after last_listen.
-		 */
-		if (!str2listener(args[1], curproxy, bind_conf, file, linenum, &errmsg)) {
-			if (errmsg) {
-				indent_msg(&errmsg, 2);
-				ha_alert("parsing [%s:%d] : '%s' : %s\n", file, linenum, args[0], errmsg);
-			}
-			else
-				ha_alert("parsing [%s:%d] : '%s' : error encountered while parsing listening address '%s'.\n",
-					 file, linenum, args[0], args[1]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		list_for_each_entry(l, &bind_conf->listeners, by_bind) {
-			/* Set default global rights and owner for unix bind  */
-			global.maxsock++;
-		}
-
-		cur_arg = 2;
-		err_code |= bind_parse_args_list(bind_conf, args, cur_arg, cursection, file, linenum);
-		goto out;
-	}
-	else if (strcmp(args[0], "monitor-net") == 0) {  /* set the range of IPs to ignore */
-		ha_alert("parsing [%s:%d] : 'monitor-net' doesn't exist anymore. Please use 'http-request return status 200 if { src %s }' instead.\n", file, linenum, args[1]);
-		err_code |= ERR_ALERT | ERR_FATAL;
-		goto out;
-	}
-	else if (strcmp(args[0], "monitor-uri") == 0) {  /* set the URI to intercept */
-		if (warnifnotcap(curproxy, PR_CAP_FE, file, linenum, args[0], NULL))
-			err_code |= ERR_WARN;
-
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
-
-		if (!*args[1]) {
-			ha_alert("parsing [%s:%d] : '%s' expects an URI.\n",
-				 file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		istfree(&curproxy->monitor_uri);
-		curproxy->monitor_uri = istdup(ist(args[1]));
-		if (!isttest(curproxy->monitor_uri))
-			goto alloc_error;
-
-		goto out;
-	}
-	else if (strcmp(args[0], "mode") == 0) {  /* sets the proxy mode */
-		enum pr_mode mode;
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
-
-		if (unlikely(strcmp(args[1], "health") == 0)) {
-			ha_alert("parsing [%s:%d] : 'mode health' doesn't exist anymore. Please use 'http-request return status 200' instead.\n", file, linenum);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		mode = str_to_proxy_mode(args[1]);
-		if (!mode) {
-			if (strcmp(args[1], "haterm") == 0) {
-				if (!(curproxy->cap & PR_CAP_FE)) {
-					ha_alert("parsing [%s:%d] : mode haterm is only applicable"
-					         " on proxies with frontend capability.\n", file, linenum);
-					err_code |= ERR_ALERT | ERR_FATAL;
-					goto out;
-				}
-
-				mode = PR_MODE_HTTP;
-				curproxy->stream_new_from_sc = hstream_new;
-			}
-			else {
-				ha_alert("parsing [%s:%d] : unknown proxy mode '%s'.\n", file, linenum, args[1]);
+			if (check_kw_experimental(&kwl->kw[index], file, linenum, &errmsg)) {
+				ha_alert("%s\n", errmsg);
 				err_code |= ERR_ALERT | ERR_FATAL;
 				goto out;
 			}
-		}
-		else if ((mode == PR_MODE_SYSLOG || mode == PR_MODE_SPOP) &&
-		         !(curproxy->cap & PR_CAP_BE)) {
-			ha_alert("parsing [%s:%d] : mode %s is only applicable on proxies with backend capability.\n", file, linenum, proxy_mode_str(mode));
-			err_code |= ERR_ALERT | ERR_FATAL;
+
+			rc = kwl->kw[index].parse(args, CFG_LISTEN, curproxy, curr_defproxy, file, linenum, &errmsg);
+			if (rc < 0) {
+				if (errmsg)
+					ha_alert("parsing [%s:%d] : %s\n", file, linenum, errmsg);
+				err_code |= ERR_ALERT | ERR_FATAL;
+			}
+			else if (rc > 0) {
+				if (errmsg)
+					ha_warning("parsing [%s:%d] : %s\n", file, linenum, errmsg);
+				err_code |= ERR_WARN;
+			}
 			goto out;
+		}
+	}
+
+	best = cfg_find_best_match(args[0], &cfg_keywords.list, CFG_LISTEN);
+	if (best)
+		ha_alert("parsing [%s:%d] : unknown keyword '%s' in '%s' section; did you mean '%s' maybe ?\n", file, linenum, args[0], cursection, best);
+	else
+		ha_alert("parsing [%s:%d] : unknown keyword '%s' in '%s' section\n", file, linenum, args[0], cursection);
+	err_code |= ERR_ALERT | ERR_FATAL;
+
+ out:
+	free(errmsg);
+	return err_code;
+}
+
+/* Keywords which are not supported anymore. They are still parsed so that a
+ * helpful message can be emitted, pointing at the modern equivalent when there
+ * is one. The message is built as "the '<kw>' keyword is not supported anymore
+ * [since HAProxy <ver>]." optionally followed by <hint>.
+ */
+static const struct {
+	const char *kw;
+	const char *ver;
+	const char *hint;
+} removed_kw_list[] = {
+	{ "appsession",   "1.6", NULL },
+	{ "bind-process", "2.7", NULL },
+	{ "block",        "2.1", "Use 'http-request deny' which uses the exact same syntax." },
+	{ "cliexp",       "2.1", "Use 'http-request replace-path', 'http-request replace-uri' or 'http-request replace-header' instead." },
+	{ "grace",        "2.5", NULL },
+	{ "redisp",       "2.1", "Use 'option redispatch'." },
+	{ "redispatch",   "2.1", "Use 'option redispatch'." },
+	{ "reqadd",       "2.1", "Use 'http-request add-header' instead." },
+	{ "reqallow",     "2.1", "Use 'http-request allow' instead." },
+	{ "reqdel",       "2.1", "Use 'http-request del-header' instead." },
+	{ "reqdeny",      "2.1", "Use 'http-request deny' instead." },
+	{ "reqiallow",    "2.1", "Use 'http-request allow' instead." },
+	{ "reqidel",      "2.1", "Use 'http-request del-header' instead." },
+	{ "reqideny",     "2.1", "Use 'http-request deny' instead." },
+	{ "reqipass",     "2.1", NULL },
+	{ "reqirep",      "2.1", "Use 'http-request replace-header' instead." },
+	{ "reqitarpit",   "2.1", "Use 'http-request tarpit' instead." },
+	{ "reqpass",      "2.1", NULL },
+	{ "reqrep",       "2.1", "Use 'http-request replace-path', 'http-request replace-uri' or 'http-request replace-header' instead." },
+	{ "reqtarpit",    "2.1", "Use 'http-request tarpit' instead." },
+	{ "rspadd",       "2.1", "Use 'http-response add-header' instead." },
+	{ "rspdel",       "2.1", "Use 'http-response del-header' instead." },
+	{ "rspdeny",      "2.1", "Use 'http-response deny' instead." },
+	{ "rspidel",      "2.1", "Use 'http-response del-header' instead." },
+	{ "rspideny",     "2.1", "Use 'http-response deny' instead." },
+	{ "rspirep",      "2.1", "Use 'http-response replace-header' instead." },
+	{ "rsprep",       "2.1", "Use 'http-response replace-header' instead." },
+	{ "srvexp",       "2.1", "Use 'http-response replace-header' instead." },
+	{ "transparent",  "3.5", "The modern way to do the same is to create a server with address 0.0.0.0." },
+	{ NULL, NULL, NULL } /* must be last */
+};
+
+/* Parses the proxy keywords which are not supported anymore, and only reports
+ * what to use instead.
+ */
+static int proxy_parse_removed_kw(char **args, int section_type, struct proxy *curpx,
+                                  const struct proxy *defpx, const char *file, int line,
+                                  char **err)
+{
+	int i;
+
+	/* these two report the argument they were passed, so they can't be
+	 * described by a static message.
+	 */
+	if (strcmp(args[0], "monitor-net") == 0) {
+		memprintf(err, "the '%s' keyword is not supported anymore. "
+			  "Please use 'http-request return status 200 if { src %s }' instead.",
+			  args[0], args[1]);
+		return -1;
+	}
+
+	if (strcmp(args[0], "dispatch") == 0) {
+		memprintf(err, "the '%s' keyword is not supported anymore since HAProxy 3.5. "
+			  "The modern way to do the same is to create a server with the same address, "
+			  "and possibly to assign any extra server a weight of zero if any:\n"
+			  "    server dispatch %s", args[0], args[1]);
+		return -1;
+	}
+
+	for (i = 0; removed_kw_list[i].kw; i++) {
+		if (strcmp(args[0], removed_kw_list[i].kw) != 0)
+			continue;
+
+		if (removed_kw_list[i].ver)
+			memprintf(err, "the '%s' keyword is not supported anymore since HAProxy %s.",
+				  args[0], removed_kw_list[i].ver);
+		else
+			memprintf(err, "the '%s' keyword is not supported anymore.", args[0]);
+
+		if (removed_kw_list[i].hint)
+			memprintf(err, "%s %s", *err, removed_kw_list[i].hint);
+
+		return -1;
+	}
+
+	BUG_ON(1, "unhandled keyword in proxy_parse_removed_kw().");
+	return -1;
+}
+
+/* Parses the "disabled" and "enabled" keywords, which mark this proxy as
+ * disabled or not. "enabled" is mostly used to revert a "disabled" inherited
+ * from a defaults section.
+ */
+static int proxy_parse_enabled(char **args, int section_type, struct proxy *curpx,
+                               const struct proxy *defpx, const char *file, int line,
+                               char **err)
+{
+	if (too_many_args(0, args, err, NULL))
+		return -1;
+
+	if (strcmp(args[0], "disabled") == 0)
+		curpx->flags |= PR_FL_DISABLED;
+	else if (strcmp(args[0], "enabled") == 0)
+		curpx->flags &= ~PR_FL_DISABLED;
+	else {
+		BUG_ON(1, "unhandled keyword in proxy_parse_enabled().");
+		return -1;
+	}
+
+	return 0;
+}
+
+/* Parses the proxy keywords which limit the number of connections:
+ * "maxconn", "backlog", "fullconn" and "max-session-srv-conns". They all take
+ * a single integer argument.
+ */
+static int proxy_parse_conn_limits(char **args, int section_type, struct proxy *curpx,
+                                   const struct proxy *defpx, const char *file, int line,
+                                   char **err)
+{
+	if (too_many_args(1, args, err, NULL))
+		return -1;
+
+	if (*(args[1]) == 0) {
+		memprintf(err, "'%s' expects an integer argument.", args[0]);
+		return -1;
+	}
+
+	if (strcmp(args[0], "maxconn") == 0) {
+		warnifnotcap(curpx, PR_CAP_FE, file, line, args[0], " Maybe you want 'fullconn' instead ?");
+		curpx->maxconn = atol(args[1]);
+	}
+	else if (strcmp(args[0], "backlog") == 0) {
+		warnifnotcap(curpx, PR_CAP_FE, file, line, args[0], NULL);
+		curpx->backlog = atol(args[1]);
+	}
+	else if (strcmp(args[0], "fullconn") == 0) {
+		warnifnotcap(curpx, PR_CAP_BE, file, line, args[0], " Maybe you want 'maxconn' instead ?");
+		curpx->fullconn = atol(args[1]);
+	}
+	else if (strcmp(args[0], "max-session-srv-conns") == 0) {
+		warnifnotcap(curpx, PR_CAP_FE, file, line, args[0], NULL);
+		curpx->max_out_conns = atoi(args[1]);
+	}
+	else {
+		BUG_ON(1, "unhandled keyword in proxy_parse_conn_limits().");
+		return -1;
+	}
+
+	return 0;
+}
+
+/* Parses the proxy keywords which only make sense on a backend and which take
+ * a single argument: "retries", "http-reuse", "http-send-name-header",
+ * "dynamic-cookie-key", "load-server-state-from-file" and
+ * "server-state-file-name".
+ */
+static int proxy_parse_be_opts(char **args, int section_type, struct proxy *curpx,
+                               const struct proxy *defpx, const char *file, int line,
+                               char **err)
+{
+	warnifnotcap(curpx, PR_CAP_BE, file, line, args[0], NULL);
+
+	if (strcmp(args[0], "retries") == 0) {  /* connection retries */
+		if (too_many_args(1, args, err, NULL))
+			return -1;
+
+		if (*(args[1]) == 0) {
+			memprintf(err, "'%s' expects an integer argument (dispatch counts for one).", args[0]);
+			return -1;
+		}
+		curpx->conn_retries = atol(args[1]);
+	}
+	else if (strcmp(args[0], "http-reuse") == 0) {
+		int reuse;
+
+		if (too_many_args(1, args, err, NULL))
+			return -1;
+
+		if (strcmp(args[1], "never") == 0)
+			reuse = PR_O_REUSE_NEVR;
+		else if (strcmp(args[1], "safe") == 0)
+			reuse = PR_O_REUSE_SAFE;
+		else if (strcmp(args[1], "aggressive") == 0)
+			reuse = PR_O_REUSE_AGGR;
+		else if (strcmp(args[1], "always") == 0)
+			reuse = PR_O_REUSE_ALWS;
+		else {
+			memprintf(err, "'%s' only supports 'never', 'safe', 'aggressive', 'always'.", args[0]);
+			return -1;
+		}
+
+		curpx->options &= ~PR_O_REUSE_MASK;
+		curpx->options |= reuse;
+	}
+	else if (strcmp(args[0], "http-send-name-header") == 0) { /* send server name in request header */
+		if (!*args[1]) {
+			memprintf(err, "'%s' requires a header string.", args[0]);
+			return -1;
+		}
+
+		if (strcasecmp(args[1], "host") == 0 ||
+		    strcasecmp(args[1], "content-length") == 0 ||
+		    strcasecmp(args[1], "transfer-encoding") == 0 ||
+		    strcasecmp(args[1], "connection") == 0) {
+			memprintf(err, "'%s' cannot be used as header name for '%s' directive.", args[1], args[0]);
+			return -1;
+		}
+
+		/* set the desired header name, in lower case */
+		istfree(&curpx->server_id_hdr_name);
+		curpx->server_id_hdr_name = istdup(ist(args[1]));
+		if (!isttest(curpx->server_id_hdr_name))
+			goto alloc_error;
+		ist2bin_lc(istptr(curpx->server_id_hdr_name), curpx->server_id_hdr_name);
+	}
+	else if (strcmp(args[0], "dynamic-cookie-key") == 0) { /* Dynamic cookies secret key */
+		char *key;
+
+		if (*(args[1]) == 0) {
+			memprintf(err, "'%s' expects <secret_key> as argument.", args[0]);
+			return -1;
+		}
+
+		key = strdup(args[1]);
+		if (!key)
+			goto alloc_error;
+
+		free(curpx->dyncookie_key);
+		curpx->dyncookie_key = key;
+	}
+	else if (strcmp(args[0], "load-server-state-from-file") == 0) {
+		if (strcmp(args[1], "global") == 0)  /* use the file pointed to by the global server-state-file directive */
+			curpx->load_server_state_from_file = PR_SRV_STATE_FILE_GLOBAL;
+		else if (strcmp(args[1], "local") == 0) /* use the server-state-file-name variable to locate the server-state file */
+			curpx->load_server_state_from_file = PR_SRV_STATE_FILE_LOCAL;
+		else if (strcmp(args[1], "none") == 0)  /* don't use server-state-file directive for this backend */
+			curpx->load_server_state_from_file = PR_SRV_STATE_FILE_NONE;
+		else {
+			memprintf(err, "'%s' expects 'global', 'local' or 'none'. Got '%s'", args[0], args[1]);
+			return -1;
+		}
+	}
+	else if (strcmp(args[0], "server-state-file-name") == 0) {
+		char *name;
+
+		if (too_many_args(1, args, err, NULL))
+			return -1;
+
+		if (*(args[1]) == 0 || strcmp(args[1], "use-backend-name") == 0)
+			name = strdup(curpx->id);
+		else
+			name = strdup(args[1]);
+
+		if (!name)
+			goto alloc_error;
+
+		ha_free(&curpx->server_state_file_name);
+		curpx->server_state_file_name = name;
+	}
+	else {
+		BUG_ON(1, "unhandled keyword in proxy_parse_be_opts().");
+		return -1;
+	}
+
+	return 0;
+
+ alloc_error:
+	memprintf(err, "out of memory.");
+	return -1;
+}
+
+/* Parses the "mode" keyword, which sets the proxy's operating mode. */
+static int proxy_parse_mode(char **args, int section_type, struct proxy *curpx,
+                            const struct proxy *defpx, const char *file, int line,
+                            char **err)
+{
+	enum pr_mode mode;
+
+	if (too_many_args(1, args, err, NULL))
+		return -1;
+
+	if (unlikely(strcmp(args[1], "health") == 0)) {
+		memprintf(err, "'mode health' doesn't exist anymore. Please use 'http-request return status 200' instead.");
+		return -1;
+	}
+
+	mode = str_to_proxy_mode(args[1]);
+	if (!mode) {
+		if (strcmp(args[1], "haterm") == 0) {
+			if (!(curpx->cap & PR_CAP_FE)) {
+				memprintf(err, "mode haterm is only applicable on proxies with frontend capability.");
+				return -1;
+			}
+			mode = PR_MODE_HTTP;
+			curpx->stream_new_from_sc = hstream_new;
 		}
 		else {
-			/* valid mode, non "haterm" mode.
-			 * Possibly restore the ->stream_new_from_sc() callback
-			 * if set by default for "haterm" mode.
-			 */
-			curproxy->stream_new_from_sc = stream_new;
+			memprintf(err, "unknown proxy mode '%s'.", args[1]);
+			return -1;
 		}
-
-		curproxy->mode = mode;
-		if (curproxy->cap & PR_CAP_DEF)
-			curproxy->flags |= PR_FL_DEF_EXPLICIT_MODE;
 	}
-	else if (strcmp(args[0], "id") == 0) {
+	else if ((mode == PR_MODE_SYSLOG || mode == PR_MODE_SPOP) &&
+		 !(curpx->cap & PR_CAP_BE)) {
+		memprintf(err, "mode %s is only applicable on proxies with backend capability.", proxy_mode_str(mode));
+		return -1;
+	}
+	else {
+		/* valid mode, non "haterm" mode.
+		 * Possibly restore the ->stream_new_from_sc() callback
+		 * if set by default for "haterm" mode.
+		 */
+		curpx->stream_new_from_sc = stream_new;
+	}
+
+	curpx->mode = mode;
+	if (curpx->cap & PR_CAP_DEF)
+		curpx->flags |= PR_FL_DEF_EXPLICIT_MODE;
+
+	return 0;
+}
+
+/* Parses the "id" and "description" keywords, which respectively assign a
+ * numeric identifier and a description to this proxy. Neither is permitted in
+ * a defaults section.
+ */
+static int proxy_parse_id_desc(char **args, int section_type, struct proxy *curpx,
+                               const struct proxy *defpx, const char *file, int line,
+                               char **err)
+{
+	if (curpx->cap & PR_CAP_DEF) {
+		memprintf(err, "'%s' not allowed in 'defaults' section.", args[0]);
+		return -1;
+	}
+
+	if (strcmp(args[0], "id") == 0) {
 		struct proxy *conflict;
 
-		if (curproxy->cap & PR_CAP_DEF) {
-			ha_alert("parsing [%s:%d]: '%s' not allowed in 'defaults' section.\n",
-				 file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
+		if (too_many_args(1, args, err, NULL))
+			return -1;
 
 		if (!*args[1]) {
-			ha_alert("parsing [%s:%d]: '%s' expects an integer argument.\n",
-				 file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
+			memprintf(err, "'%s' expects an integer argument.", args[0]);
+			return -1;
 		}
 
-		curproxy->uuid = atol(args[1]);
-		curproxy->options |= PR_O_FORCED_ID;
+		curpx->uuid = atol(args[1]);
+		curpx->options |= PR_O_FORCED_ID;
 
-		if (curproxy->uuid <= 0) {
-			ha_alert("parsing [%s:%d]: custom id has to be > 0.\n",
-				 file, linenum);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
+		if (curpx->uuid <= 0) {
+			memprintf(err, "custom id has to be > 0.");
+			return -1;
 		}
 
-		conflict = proxy_find_by_id(curproxy->uuid, 0, 0);
+		conflict = proxy_find_by_id(curpx->uuid, 0, 0);
 		if (conflict) {
-			ha_alert("parsing [%s:%d]: %s %s reuses same custom id as %s %s (declared at %s:%d).\n",
-				 file, linenum, proxy_type_str(curproxy), curproxy->id,
-				 proxy_type_str(conflict), conflict->id, conflict->conf.file, conflict->conf.line);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
+			memprintf(err, "%s %s reuses same custom id as %s %s (declared at %s:%d).",
+				  proxy_type_str(curpx), curpx->id,
+				  proxy_type_str(conflict), conflict->id,
+				  conflict->conf.file, conflict->conf.line);
+			return -1;
 		}
-		proxy_index_id(curproxy);
+		proxy_index_id(curpx);
 	}
 	else if (strcmp(args[0], "description") == 0) {
-		int i, len=0;
+		int i, len = 0;
 		char *d;
 
-		if (curproxy->cap & PR_CAP_DEF) {
-			ha_alert("parsing [%s:%d]: '%s' not allowed in 'defaults' section.\n",
-				 file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
 		if (!*args[1]) {
-			ha_alert("parsing [%s:%d]: '%s' expects a string argument.\n",
-				 file, linenum, args[0]);
+			memprintf(err, "'%s' expects a string argument.", args[0]);
 			return -1;
 		}
 
@@ -741,2557 +947,2154 @@ int cfg_parse_listen(const char *file, int linenum, char **args, int kwm)
 			len += strlen(args[i]) + 1;
 
 		d = calloc(1, len);
-		if (!d)
-			goto alloc_error;
-		curproxy->desc = d;
+		if (!d) {
+			memprintf(err, "out of memory.");
+			return -1;
+		}
 
-		d += snprintf(d, curproxy->desc + len - d, "%s", args[1]);
+		ha_free(&curpx->desc);
+		curpx->desc = d;
+
+		d += snprintf(d, curpx->desc + len - d, "%s", args[1]);
 		for (i = 2; *args[i]; i++)
-			d += snprintf(d, curproxy->desc + len - d, " %s", args[i]);
-
+			d += snprintf(d, curpx->desc + len - d, " %s", args[i]);
 	}
-	else if (strcmp(args[0], "disabled") == 0) {  /* disables this proxy */
-		if (alertif_too_many_args(0, file, linenum, args, &err_code))
-			goto out;
-		curproxy->flags |= PR_FL_DISABLED;
+	else {
+		BUG_ON(1, "unhandled keyword in proxy_parse_id_desc().");
+		return -1;
 	}
-	else if (strcmp(args[0], "enabled") == 0) {  /* enables this proxy (used to revert a disabled default) */
-		if (alertif_too_many_args(0, file, linenum, args, &err_code))
-			goto out;
-		curproxy->flags &= ~PR_FL_DISABLED;
+
+	return 0;
+}
+
+/* Parses the "acl" keyword, which declares a named ACL. */
+static int proxy_parse_acl(char **args, int section_type, struct proxy *curpx,
+                           const struct proxy *defpx, const char *file, int line,
+                           char **err)
+{
+	const char *errptr;
+	char *errmsg = NULL;
+
+	if ((curpx->cap & PR_CAP_DEF) && strlen(curpx->id) == 0) {
+		memprintf(err, "'%s' not allowed in anonymous 'defaults' section.", args[0]);
+		return -1;
 	}
-	else if (strcmp(args[0], "bind-process") == 0) {  /* enable this proxy only on some processes */
-		ha_alert("parsing [%s:%d]: '%s' is not supported anymore.\n", file, linenum, args[0]);
-		err_code |= ERR_ALERT | ERR_FATAL;
+
+	errptr = invalid_char(args[1]);
+	if (errptr) {
+		memprintf(err, "character '%c' is not permitted in acl name '%s'.", *errptr, args[1]);
+		return -1;
 	}
-	else if (strcmp(args[0], "acl") == 0) {  /* add an ACL */
-		if ((curproxy->cap & PR_CAP_DEF) && strlen(curproxy->id) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' not allowed in anonymous 'defaults' section.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
 
-		err = invalid_char(args[1]);
-		if (err) {
-			ha_alert("parsing [%s:%d] : character '%c' is not permitted in acl name '%s'.\n",
-				 file, linenum, *err, args[1]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		if (strcasecmp(args[1], "or") == 0) {
-			ha_alert("parsing [%s:%d] : acl name '%s' will never match. 'or' is used to express a "
-				   "logical disjunction within a condition.\n",
-				   file, linenum, args[1]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		if (parse_acl((const char **)args + 1, &curproxy->acl, &errmsg, &curproxy->conf.args, file, linenum) == NULL) {
-			ha_alert("parsing [%s:%d] : error detected while parsing ACL '%s' : %s.\n",
-				 file, linenum, args[1], errmsg);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
+	if (strcasecmp(args[1], "or") == 0) {
+		memprintf(err, "acl name '%s' will never match. 'or' is used to express a "
+			  "logical disjunction within a condition.", args[1]);
+		return -1;
 	}
-	else if (strcmp(args[0], "dynamic-cookie-key") == 0) { /* Dynamic cookies secret key */
 
-		if (warnifnotcap(curproxy, PR_CAP_BE, file, linenum, args[0], NULL))
-			err_code |= ERR_WARN;
-
-		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' expects <secret_key> as argument.\n",
-				 file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		free(curproxy->dyncookie_key);
-		curproxy->dyncookie_key = strdup(args[1]);
+	if (parse_acl((const char **)args + 1, &curpx->acl, &errmsg, &curpx->conf.args, file, line) == NULL) {
+		memprintf(err, "error detected while parsing ACL '%s' : %s.", args[1], errmsg);
+		free(errmsg);
+		return -1;
 	}
-	else if (strcmp(args[0], "cookie") == 0) {  /* cookie name */
-		int cur_arg;
 
-		if (warnifnotcap(curproxy, PR_CAP_BE, file, linenum, args[0], NULL))
-			err_code |= ERR_WARN;
+	return 0;
+}
 
-		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' expects <cookie_name> as argument.\n",
-				 file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
+/* Parses the monitoring keywords "monitor-uri" and "monitor". Both require the
+ * frontend capability.
+ */
+static int proxy_parse_monitor(char **args, int section_type, struct proxy *curpx,
+                               const struct proxy *defpx, const char *file, int line,
+                               char **err)
+{
+	warnifnotcap(curpx, PR_CAP_FE, file, line, args[0], NULL);
 
-		curproxy->ck_opts = 0;
-		curproxy->cookie_maxidle = curproxy->cookie_maxlife = 0;
-		ha_free(&curproxy->cookie_domain);
-		free(curproxy->cookie_name);
-		curproxy->cookie_name = strdup(args[1]);
-		if (!curproxy->cookie_name)
-			goto alloc_error;
-		curproxy->cookie_len = strlen(curproxy->cookie_name);
-
-		cur_arg = 2;
-		while (*(args[cur_arg])) {
-			if (strcmp(args[cur_arg], "rewrite") == 0) {
-				curproxy->ck_opts |= PR_CK_RW;
-			}
-			else if (strcmp(args[cur_arg], "indirect") == 0) {
-				curproxy->ck_opts |= PR_CK_IND;
-			}
-			else if (strcmp(args[cur_arg], "insert") == 0) {
-				curproxy->ck_opts |= PR_CK_INS;
-			}
-			else if (strcmp(args[cur_arg], "nocache") == 0) {
-				curproxy->ck_opts |= PR_CK_NOC;
-			}
-			else if (strcmp(args[cur_arg], "postonly") == 0) {
-				curproxy->ck_opts |= PR_CK_POST;
-			}
-			else if (strcmp(args[cur_arg], "preserve") == 0) {
-				curproxy->ck_opts |= PR_CK_PSV;
-			}
-			else if (strcmp(args[cur_arg], "prefix") == 0) {
-				curproxy->ck_opts |= PR_CK_PFX;
-			}
-			else if (strcmp(args[cur_arg], "httponly") == 0) {
-				curproxy->ck_opts |= PR_CK_HTTPONLY;
-			}
-			else if (strcmp(args[cur_arg], "secure") == 0) {
-				curproxy->ck_opts |= PR_CK_SECURE;
-			}
-			else if (strcmp(args[cur_arg], "domain") == 0) {
-				if (!*args[cur_arg + 1]) {
-					ha_alert("parsing [%s:%d]: '%s' expects <domain> as argument.\n",
-						 file, linenum, args[cur_arg]);
-					err_code |= ERR_ALERT | ERR_FATAL;
-					goto out;
-				}
-
-				if (!strchr(args[cur_arg + 1], '.')) {
-					/* rfc6265, 5.2.3 The Domain Attribute */
-					ha_warning("parsing [%s:%d]: domain '%s' contains no embedded dot,"
-						   " this configuration may not work properly (see RFC6265#5.2.3).\n",
-						   file, linenum, args[cur_arg + 1]);
-					err_code |= ERR_WARN;
-				}
-
-				err = invalid_domainchar(args[cur_arg + 1]);
-				if (err) {
-					ha_alert("parsing [%s:%d]: character '%c' is not permitted in domain name '%s'.\n",
-						 file, linenum, *err, args[cur_arg + 1]);
-					err_code |= ERR_ALERT | ERR_FATAL;
-					goto out;
-				}
-
-				if (!curproxy->cookie_domain) {
-					curproxy->cookie_domain = strdup(args[cur_arg + 1]);
-				} else {
-					/* one domain was already specified, add another one by
-					 * building the string which will be returned along with
-					 * the cookie.
-					 */
-					memprintf(&curproxy->cookie_domain, "%s; domain=%s", curproxy->cookie_domain, args[cur_arg+1]);
-				}
-
-				if (!curproxy->cookie_domain)
-					goto alloc_error;
-				cur_arg++;
-			}
-			else if (strcmp(args[cur_arg], "maxidle") == 0) {
-				unsigned int maxidle;
-				const char *res;
-
-				if (!*args[cur_arg + 1]) {
-					ha_alert("parsing [%s:%d]: '%s' expects <idletime> in seconds as argument.\n",
-						 file, linenum, args[cur_arg]);
-					err_code |= ERR_ALERT | ERR_FATAL;
-					goto out;
-				}
-
-				res = parse_time_err(args[cur_arg + 1], &maxidle, TIME_UNIT_S);
-				if (res == PARSE_TIME_OVER) {
-					ha_alert("parsing [%s:%d]: timer overflow in argument <%s> to <%s>, maximum value is 2147483647 s (~68 years).\n",
-						 file, linenum, args[cur_arg+1], args[cur_arg]);
-					err_code |= ERR_ALERT | ERR_FATAL;
-					goto out;
-				}
-				else if (res == PARSE_TIME_UNDER) {
-					ha_alert("parsing [%s:%d]: timer underflow in argument <%s> to <%s>, minimum non-null value is 1 s.\n",
-						 file, linenum, args[cur_arg+1], args[cur_arg]);
-					err_code |= ERR_ALERT | ERR_FATAL;
-					goto out;
-				}
-				else if (res) {
-					ha_alert("parsing [%s:%d]: unexpected character '%c' in argument to <%s>.\n",
-						 file, linenum, *res, args[cur_arg]);
-					err_code |= ERR_ALERT | ERR_FATAL;
-					goto out;
-				}
-				curproxy->cookie_maxidle = maxidle;
-				cur_arg++;
-			}
-			else if (strcmp(args[cur_arg], "maxlife") == 0) {
-				unsigned int maxlife;
-				const char *res;
-
-				if (!*args[cur_arg + 1]) {
-					ha_alert("parsing [%s:%d]: '%s' expects <lifetime> in seconds as argument.\n",
-						 file, linenum, args[cur_arg]);
-					err_code |= ERR_ALERT | ERR_FATAL;
-					goto out;
-				}
-
-
-				res = parse_time_err(args[cur_arg + 1], &maxlife, TIME_UNIT_S);
-				if (res == PARSE_TIME_OVER) {
-					ha_alert("parsing [%s:%d]: timer overflow in argument <%s> to <%s>, maximum value is 2147483647 s (~68 years).\n",
-						 file, linenum, args[cur_arg+1], args[cur_arg]);
-					err_code |= ERR_ALERT | ERR_FATAL;
-					goto out;
-				}
-				else if (res == PARSE_TIME_UNDER) {
-					ha_alert("parsing [%s:%d]: timer underflow in argument <%s> to <%s>, minimum non-null value is 1 s.\n",
-						 file, linenum, args[cur_arg+1], args[cur_arg]);
-					err_code |= ERR_ALERT | ERR_FATAL;
-					goto out;
-				}
-				else if (res) {
-					ha_alert("parsing [%s:%d]: unexpected character '%c' in argument to <%s>.\n",
-						 file, linenum, *res, args[cur_arg]);
-					err_code |= ERR_ALERT | ERR_FATAL;
-					goto out;
-				}
-				curproxy->cookie_maxlife = maxlife;
-				cur_arg++;
-			}
-			else if (strcmp(args[cur_arg], "dynamic") == 0) { /* Dynamic persistent cookies secret key */
-
-				if (warnifnotcap(curproxy, PR_CAP_BE, file, linenum, args[cur_arg], NULL))
-					err_code |= ERR_WARN;
-				curproxy->ck_opts |= PR_CK_DYNAMIC;
-			}
-			else if (strcmp(args[cur_arg], "attr") == 0) {
-				char *val;
-				if (!*args[cur_arg + 1]) {
-					ha_alert("parsing [%s:%d]: '%s' expects <value> as argument.\n",
-						 file, linenum, args[cur_arg]);
-					err_code |= ERR_ALERT | ERR_FATAL;
-					goto out;
-				}
-				val = args[cur_arg + 1];
-				while (*val) {
-					if (iscntrl((unsigned char)*val) || *val == ';') {
-						ha_alert("parsing [%s:%d]: character '%%x%02X' is not permitted in attribute value.\n",
-							 file, linenum, *val);
-						err_code |= ERR_ALERT | ERR_FATAL;
-						goto out;
-					}
-					val++;
-				}
-				/* don't add ';' for the first attribute */
-				if (!curproxy->cookie_attrs)
-					curproxy->cookie_attrs = strdup(args[cur_arg + 1]);
-				else
-					memprintf(&curproxy->cookie_attrs, "%s; %s", curproxy->cookie_attrs, args[cur_arg + 1]);
-
-				if (!curproxy->cookie_attrs)
-					goto alloc_error;
-				cur_arg++;
-			}
-
-			else {
-				ha_alert("parsing [%s:%d] : '%s' supports 'rewrite', 'insert', 'prefix', 'indirect', 'nocache', 'postonly', 'domain', 'maxidle', 'dynamic', 'maxlife' and 'attr' options.\n",
-					 file, linenum, args[0]);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			}
-			cur_arg++;
-		}
-		if (!POWEROF2(curproxy->ck_opts & (PR_CK_RW|PR_CK_IND))) {
-			ha_alert("parsing [%s:%d] : cookie 'rewrite' and 'indirect' modes are incompatible.\n",
-				 file, linenum);
-			err_code |= ERR_ALERT | ERR_FATAL;
-		}
-
-		if (!POWEROF2(curproxy->ck_opts & (PR_CK_RW|PR_CK_INS|PR_CK_PFX))) {
-			ha_alert("parsing [%s:%d] : cookie 'rewrite', 'insert' and 'prefix' modes are incompatible.\n",
-				 file, linenum);
-			err_code |= ERR_ALERT | ERR_FATAL;
-		}
-
-		if ((curproxy->ck_opts & (PR_CK_PSV | PR_CK_INS | PR_CK_IND)) == PR_CK_PSV) {
-			ha_alert("parsing [%s:%d] : cookie 'preserve' requires at least 'insert' or 'indirect'.\n",
-				 file, linenum);
-			err_code |= ERR_ALERT | ERR_FATAL;
-		}
-	}/* end else if (!strcmp(args[0], "cookie"))  */
-	else if (strcmp(args[0], "email-alert") == 0) {
-		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d] : missing argument after '%s'.\n",
-				 file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-                }
-
-		if (strcmp(args[1], "from") == 0) {
-			if (*(args[1]) == 0) {
-				ha_alert("parsing [%s:%d] : missing argument after '%s'.\n",
-					 file, linenum, args[1]);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			}
-			free(curproxy->email_alert.from);
-			curproxy->email_alert.from = strdup(args[2]);
-			if (!curproxy->email_alert.from)
-				goto alloc_error;
-		}
-		else if (strcmp(args[1], "mailers") == 0) {
-			if (*(args[1]) == 0) {
-				ha_alert("parsing [%s:%d] : missing argument after '%s'.\n",
-					 file, linenum, args[1]);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			}
-			free(curproxy->email_alert.mailers.name);
-			curproxy->email_alert.mailers.name = strdup(args[2]);
-			if (!curproxy->email_alert.mailers.name)
-				goto alloc_error;
-		}
-		else if (strcmp(args[1], "myhostname") == 0) {
-			if (*(args[1]) == 0) {
-				ha_alert("parsing [%s:%d] : missing argument after '%s'.\n",
-					 file, linenum, args[1]);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			}
-			free(curproxy->email_alert.myhostname);
-			curproxy->email_alert.myhostname = strdup(args[2]);
-			if (!curproxy->email_alert.myhostname)
-				goto alloc_error;
-		}
-		else if (strcmp(args[1], "level") == 0) {
-			curproxy->email_alert.level = get_log_level(args[2]);
-			if (curproxy->email_alert.level < 0) {
-				ha_alert("parsing [%s:%d] : unknown log level '%s' after '%s'\n",
-					 file, linenum, args[1], args[2]);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			}
-		}
-		else if (strcmp(args[1], "to") == 0) {
-			if (*(args[1]) == 0) {
-				ha_alert("parsing [%s:%d] : missing argument after '%s'.\n",
-					 file, linenum, args[1]);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			}
-			free(curproxy->email_alert.to);
-			curproxy->email_alert.to = strdup(args[2]);
-			if (!curproxy->email_alert.to)
-				goto alloc_error;
-		}
-		else {
-			ha_alert("parsing [%s:%d] : email-alert: unknown argument '%s'.\n",
-				 file, linenum, args[1]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		/* Indicate that the email_alert is at least partially configured */
-		curproxy->email_alert.flags |= PR_EMAIL_ALERT_SET;
-	}/* end else if (!strcmp(args[0], "email-alert"))  */
-	else if (strcmp(args[0], "persist") == 0) {  /* persist */
-		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d] : missing persist method.\n",
-				 file, linenum);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-                }
-
-		if (!strncmp(args[1], "rdp-cookie", 10)) {
-			curproxy->options2 |= PR_O2_RDPC_PRST;
-
-	                if (*(args[1] + 10) == '(') { /* cookie name */
-				const char *beg, *end;
-
-				beg = args[1] + 11;
-				end = strchr(beg, ')');
-
-				if (alertif_too_many_args(1, file, linenum, args, &err_code))
-					goto out;
-
-				if (!end || end == beg) {
-					ha_alert("parsing [%s:%d] : persist rdp-cookie(name)' requires an rdp cookie name.\n",
-						 file, linenum);
-					err_code |= ERR_ALERT | ERR_FATAL;
-					goto out;
-				}
-
-				free(curproxy->rdp_cookie_name);
-				curproxy->rdp_cookie_name = my_strndup(beg, end - beg);
-				if (!curproxy->rdp_cookie_name)
-					goto alloc_error;
-				curproxy->rdp_cookie_len = end-beg;
-			}
-			else if (*(args[1] + 10) == '\0') { /* default cookie name 'msts' */
-				free(curproxy->rdp_cookie_name);
-				curproxy->rdp_cookie_name = strdup("msts");
-				if (!curproxy->rdp_cookie_name)
-					goto alloc_error;
-				curproxy->rdp_cookie_len = strlen(curproxy->rdp_cookie_name);
-			}
-			else { /* syntax */
-				ha_alert("parsing [%s:%d] : persist rdp-cookie(name)' requires an rdp cookie name.\n",
-					 file, linenum);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			}
-		}
-		else {
-			ha_alert("parsing [%s:%d] : unknown persist method.\n",
-				 file, linenum);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-	}
-	else if (strcmp(args[0], "appsession") == 0) {  /* cookie name */
-		ha_alert("parsing [%s:%d] : '%s' is not supported anymore since HAProxy 1.6.\n", file, linenum, args[0]);
-		err_code |= ERR_ALERT | ERR_FATAL;
-		goto out;
-	}
-	else if (strcmp(args[0], "load-server-state-from-file") == 0) {
-		if (warnifnotcap(curproxy, PR_CAP_BE, file, linenum, args[0], NULL))
-			err_code |= ERR_WARN;
-		if (strcmp(args[1], "global") == 0) {  /* use the file pointed to by global server-state-file directive */
-			curproxy->load_server_state_from_file = PR_SRV_STATE_FILE_GLOBAL;
-		}
-		else if (strcmp(args[1], "local") == 0) { /* use the server-state-file-name variable to locate the server-state file */
-			curproxy->load_server_state_from_file = PR_SRV_STATE_FILE_LOCAL;
-		}
-		else if (strcmp(args[1], "none") == 0) {  /* don't use server-state-file directive for this backend */
-			curproxy->load_server_state_from_file = PR_SRV_STATE_FILE_NONE;
-		}
-		else {
-			ha_alert("parsing [%s:%d] : '%s' expects 'global', 'local' or 'none'. Got '%s'\n",
-				 file, linenum, args[0], args[1]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-	}
-	else if (strcmp(args[0], "server-state-file-name") == 0) {
-		if (warnifnotcap(curproxy, PR_CAP_BE, file, linenum, args[0], NULL))
-			err_code |= ERR_WARN;
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
-
-		ha_free(&curproxy->server_state_file_name);
-
-		if (*(args[1]) == 0 || strcmp(args[1], "use-backend-name") == 0)
-			curproxy->server_state_file_name = strdup(curproxy->id);
-		else
-			curproxy->server_state_file_name = strdup(args[1]);
-
-		if (!curproxy->server_state_file_name)
-			goto alloc_error;
-	}
-	else if (strcmp(args[0], "max-session-srv-conns") == 0) {
-		if (warnifnotcap(curproxy, PR_CAP_FE, file, linenum, args[0], NULL))
-			err_code |= ERR_WARN;
-		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' expects a number. Got no argument\n",
-			    file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		curproxy->max_out_conns = atoi(args[1]);
-	}
-	else if (strcmp(args[0], "capture") == 0) {
-		if (warnifnotcap(curproxy, PR_CAP_FE, file, linenum, args[0], NULL))
-			err_code |= ERR_WARN;
-
-		if (strcmp(args[1], "cookie") == 0) {  /* name of a cookie to capture */
-			if (curproxy->cap & PR_CAP_DEF) {
-				ha_alert("parsing [%s:%d] : '%s %s' not allowed in 'defaults' section.\n", file, linenum, args[0], args[1]);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			}
-
-			if (alertif_too_many_args_idx(4, 1, file, linenum, args, &err_code))
-				goto out;
-
-			if (*(args[4]) == 0) {
-				ha_alert("parsing [%s:%d] : '%s' expects 'cookie' <cookie_name> 'len' <len>.\n",
-					 file, linenum, args[0]);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			}
-			free(curproxy->capture_name);
-			curproxy->capture_name = strdup(args[2]);
-			if (!curproxy->capture_name)
-				goto alloc_error;
-			curproxy->capture_namelen = strlen(curproxy->capture_name);
-			curproxy->capture_len = atol(args[4]);
-			curproxy->to_log |= LW_COOKIE;
-		}
-		else if (strcmp(args[1], "request") == 0 && strcmp(args[2], "header") == 0) {
-			struct cap_hdr *hdr;
-
-			if (curproxy->cap & PR_CAP_DEF) {
-				ha_alert("parsing [%s:%d] : '%s %s' not allowed in 'defaults' section.\n", file, linenum, args[0], args[1]);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			}
-
-			if (alertif_too_many_args_idx(4, 1, file, linenum, args, &err_code))
-				goto out;
-
-			if (*(args[3]) == 0 || strcmp(args[4], "len") != 0 || *(args[5]) == 0) {
-				ha_alert("parsing [%s:%d] : '%s %s' expects 'header' <header_name> 'len' <len>.\n",
-					 file, linenum, args[0], args[1]);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			}
-
-			hdr = calloc(1, sizeof(*hdr));
-			if (!hdr)
-				goto req_caphdr_alloc_error;
-			hdr->next = curproxy->req_cap;
-			hdr->name = strdup(args[3]);
-			if (!hdr->name)
-				goto req_caphdr_alloc_error;
-			hdr->namelen = strlen(args[3]);
-			hdr->len = atol(args[5]);
-			hdr->pool = create_pool("caphdr", hdr->len + 1, MEM_F_SHARED);
-			if (!hdr->pool) {
-			  req_caphdr_alloc_error:
-				if (hdr)
-					ha_free(&hdr->name);
-				ha_free(&hdr);
-				goto alloc_error;
-			}
-			hdr->index = curproxy->nb_req_cap++;
-			curproxy->req_cap = hdr;
-			curproxy->to_log |= LW_REQHDR;
-		}
-		else if (strcmp(args[1], "response") == 0 && strcmp(args[2], "header") == 0) {
-			struct cap_hdr *hdr;
-
-			if (curproxy->cap & PR_CAP_DEF) {
-				ha_alert("parsing [%s:%d] : '%s %s' not allowed in 'defaults' section.\n", file, linenum, args[0], args[1]);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			}
-
-			if (alertif_too_many_args_idx(4, 1, file, linenum, args, &err_code))
-				goto out;
-
-			if (*(args[3]) == 0 || strcmp(args[4], "len") != 0 || *(args[5]) == 0) {
-				ha_alert("parsing [%s:%d] : '%s %s' expects 'header' <header_name> 'len' <len>.\n",
-					 file, linenum, args[0], args[1]);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			}
-			hdr = calloc(1, sizeof(*hdr));
-			if (!hdr)
-				goto res_caphdr_alloc_error;
-			hdr->next = curproxy->rsp_cap;
-			hdr->name = strdup(args[3]);
-			if (!hdr->name)
-				goto res_caphdr_alloc_error;
-			hdr->namelen = strlen(args[3]);
-			hdr->len = atol(args[5]);
-			hdr->pool = create_pool("caphdr", hdr->len + 1, MEM_F_SHARED);
-			if (!hdr->pool) {
-			  res_caphdr_alloc_error:
-				if (hdr)
-					ha_free(&hdr->name);
-				ha_free(&hdr);
-				goto alloc_error;
-			}
-			hdr->index = curproxy->nb_rsp_cap++;
-			curproxy->rsp_cap = hdr;
-			curproxy->to_log |= LW_RSPHDR;
-		}
-		else {
-			ha_alert("parsing [%s:%d] : '%s' expects 'cookie' or 'request header' or 'response header'.\n",
-				 file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-	}
-	else if (strcmp(args[0], "retries") == 0) {  /* connection retries */
-		if (warnifnotcap(curproxy, PR_CAP_BE, file, linenum, args[0], NULL))
-			err_code |= ERR_WARN;
-
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
-
-		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' expects an integer argument (dispatch counts for one).\n",
-				 file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		curproxy->conn_retries = atol(args[1]);
-	}
-	else if (strcmp(args[0], "http-request") == 0) {	/* request access control: allow/deny/auth */
-		struct act_rule *rule;
-		int where = 0;
-
-		if ((curproxy->cap & PR_CAP_DEF) && strlen(curproxy->id) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' not allowed in anonymous 'defaults' section.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		if (!LIST_ISEMPTY(&curproxy->http_req_rules) &&
-		    !LIST_PREV(&curproxy->http_req_rules, struct act_rule *, list)->cond &&
-		    (LIST_PREV(&curproxy->http_req_rules, struct act_rule *, list)->flags & ACT_FLAG_FINAL)) {
-			ha_warning("parsing [%s:%d]: previous '%s' action is final and has no condition attached, further entries are NOOP.\n",
-				   file, linenum, args[0]);
-			err_code |= ERR_WARN;
-		}
-
-		rule = parse_http_req_cond((const char **)args + 1, file, linenum, curproxy);
-
-		if (!rule) {
-			err_code |= ERR_ALERT | ERR_ABORT;
-			goto out;
-		}
-
-		if (warnif_misplaced_http_req(curproxy, file, linenum, args[0], NULL))
-			err_code |= ERR_WARN;
-
-		if (curproxy->cap & PR_CAP_FE)
-			where |= SMP_VAL_FE_HRQ_HDR;
-		if (curproxy->cap & PR_CAP_BE)
-			where |= SMP_VAL_BE_HRQ_HDR;
-		err_code |= warnif_cond_conflicts(rule->cond, where, &errmsg);
-		if (errmsg)
-			ha_warning("parsing [%s:%d] : '%s.\n'", file, linenum, errmsg);
-
-		LIST_APPEND(&curproxy->http_req_rules, &rule->list);
-	}
-	else if (strcmp(args[0], "http-response") == 0) {	/* response access control */
-		struct act_rule *rule;
-		int where = 0;
-
-		if ((curproxy->cap & PR_CAP_DEF) && strlen(curproxy->id) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' not allowed in anonymous 'defaults' section.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		if (!LIST_ISEMPTY(&curproxy->http_res_rules) &&
-		    !LIST_PREV(&curproxy->http_res_rules, struct act_rule *, list)->cond &&
-		    (LIST_PREV(&curproxy->http_res_rules, struct act_rule *, list)->flags & ACT_FLAG_FINAL)) {
-			ha_warning("parsing [%s:%d]: previous '%s' action is final and has no condition attached, further entries are NOOP.\n",
-				   file, linenum, args[0]);
-			err_code |= ERR_WARN;
-		}
-
-		rule = parse_http_res_cond((const char **)args + 1, file, linenum, curproxy);
-
-		if (!rule) {
-			err_code |= ERR_ALERT | ERR_ABORT;
-			goto out;
-		}
-
-		if (curproxy->cap & PR_CAP_FE)
-			where |= SMP_VAL_FE_HRS_HDR;
-		if (curproxy->cap & PR_CAP_BE)
-			where |= SMP_VAL_BE_HRS_HDR;
-		err_code |= warnif_cond_conflicts(rule->cond, where, &errmsg);
-		if (errmsg)
-			ha_warning("parsing [%s:%d] : '%s.\n'", file, linenum, errmsg);
-
-		LIST_APPEND(&curproxy->http_res_rules, &rule->list);
-	}
-	else if (strcmp(args[0], "http-after-response") == 0) {
-		struct act_rule *rule;
-		int where = 0;
-		if ((curproxy->cap & PR_CAP_DEF) && strlen(curproxy->id) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' not allowed in anonymous 'defaults' section.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		if (!LIST_ISEMPTY(&curproxy->http_after_res_rules) &&
-		    !LIST_PREV(&curproxy->http_after_res_rules, struct act_rule *, list)->cond &&
-		    (LIST_PREV(&curproxy->http_after_res_rules, struct act_rule *, list)->flags & ACT_FLAG_FINAL)) {
-			ha_warning("parsing [%s:%d]: previous '%s' action is final and has no condition attached, further entries are NOOP.\n",
-				   file, linenum, args[0]);
-			err_code |= ERR_WARN;
-		}
-
-		rule = parse_http_after_res_cond((const char **)args + 1, file, linenum, curproxy);
-
-		if (!rule) {
-			err_code |= ERR_ALERT | ERR_ABORT;
-			goto out;
-		}
-
-		if (curproxy->cap & PR_CAP_FE)
-			where |= SMP_VAL_FE_HRS_HDR;
-		if (curproxy->cap & PR_CAP_BE)
-			where |= SMP_VAL_BE_HRS_HDR;
-		err_code |= warnif_cond_conflicts(rule->cond, where, &errmsg);
-		if (errmsg)
-			ha_warning("parsing [%s:%d] : '%s.\n'", file, linenum, errmsg);
-
-		LIST_APPEND(&curproxy->http_after_res_rules, &rule->list);
-	}
-	else if (strcmp(args[0], "http-send-name-header") == 0) { /* send server name in request header */
-		/* set the header name and length into the proxy structure */
-		if (warnifnotcap(curproxy, PR_CAP_BE, file, linenum, args[0], NULL))
-			err_code |= ERR_WARN;
+	if (strcmp(args[0], "monitor-uri") == 0) {  /* set the URI to intercept */
+		if (too_many_args(1, args, err, NULL))
+			return -1;
 
 		if (!*args[1]) {
-			ha_alert("parsing [%s:%d] : '%s' requires a header string.\n",
-				 file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		if (strcasecmp(args[1], "host") == 0 ||
-		    strcasecmp(args[1], "content-length") == 0 ||
-		    strcasecmp(args[1], "transfer-encoding") == 0 ||
-		    strcasecmp(args[1], "connection") == 0) {
-			ha_alert("parsing [%s:%d] : '%s' cannot be used as header name for '%s' directive.\n",
-				 file, linenum, args[1], args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
+			memprintf(err, "'%s' expects an URI.", args[0]);
+			return -1;
 		}
 
-		/* set the desired header name, in lower case */
-		istfree(&curproxy->server_id_hdr_name);
-		curproxy->server_id_hdr_name = istdup(ist(args[1]));
-		if (!isttest(curproxy->server_id_hdr_name))
-			goto alloc_error;
-		ist2bin_lc(istptr(curproxy->server_id_hdr_name), curproxy->server_id_hdr_name);
+		istfree(&curpx->monitor_uri);
+		curpx->monitor_uri = istdup(ist(args[1]));
+		if (!isttest(curpx->monitor_uri)) {
+			memprintf(err, "out of memory.");
+			return -1;
+		}
 	}
-	else if (strcmp(args[0], "block") == 0) {
-		ha_alert("parsing [%s:%d] : The '%s' directive is not supported anymore since HAProxy 2.1. Use 'http-request deny' which uses the exact same syntax.\n", file, linenum, args[0]);
+	else if (strcmp(args[0], "monitor") == 0) {
+		struct acl_cond *cond;
+		char *errmsg = NULL;
 
-		err_code |= ERR_ALERT | ERR_FATAL;
-		goto out;
-	}
-	else if (strcmp(args[0], "redirect") == 0) {
-		struct redirect_rule *rule;
-		int where = 0;
-
-		if (curproxy->cap & PR_CAP_DEF) {
-			ha_alert("parsing [%s:%d] : '%s' not allowed in 'defaults' section.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
+		if (curpx->cap & PR_CAP_DEF) {
+			memprintf(err, "'%s' not allowed in 'defaults' section.", args[0]);
+			return -1;
 		}
 
-		if ((rule = http_parse_redirect_rule(file, linenum, curproxy, (const char **)args + 1, &errmsg, 0, 0)) == NULL) {
-			ha_alert("parsing [%s:%d] : error detected in %s '%s' while parsing redirect rule : %s.\n",
-				 file, linenum, proxy_type_str(curproxy), curproxy->id, errmsg);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		LIST_APPEND(&curproxy->redirect_rules, &rule->list);
-		if (warnif_misplaced_redirect(curproxy, file, linenum, args[0], NULL))
-			err_code |= ERR_WARN;
-
-		if (curproxy->cap & PR_CAP_FE)
-			where |= SMP_VAL_FE_HRQ_HDR;
-		if (curproxy->cap & PR_CAP_BE)
-			where |= SMP_VAL_BE_HRQ_HDR;
-		err_code |= warnif_cond_conflicts(rule->cond, where, &errmsg);
-		if (errmsg)
-			ha_warning("parsing [%s:%d] : '%s.\n'", file, linenum, errmsg);
-	}
-	else if (strcmp(args[0], "use_backend") == 0) {
-		struct switching_rule *rule;
-
-		if (curproxy->cap & PR_CAP_DEF) {
-			ha_alert("parsing [%s:%d] : '%s' not allowed in 'defaults' section.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		if (warnifnotcap(curproxy, PR_CAP_FE, file, linenum, args[0], NULL))
-			err_code |= ERR_WARN;
-
-		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' expects a backend name.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		if (strcmp(args[2], "if") == 0 || strcmp(args[2], "unless") == 0) {
-			if ((cond = build_acl_cond(file, linenum, &curproxy->acl, curproxy, (const char **)args + 2, &errmsg)) == NULL) {
-				ha_alert("parsing [%s:%d] : error detected while parsing switching rule : %s.\n",
-					 file, linenum, errmsg);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
+		if (strcmp(args[1], "fail") == 0) {
+			/* add a condition to fail monitor requests */
+			if (strcmp(args[2], "if") != 0 && strcmp(args[2], "unless") != 0) {
+				memprintf(err, "'%s %s' requires either 'if' or 'unless' followed by a condition.",
+				          args[0], args[1]);
+				return -1;
 			}
 
-			err_code |= warnif_cond_conflicts(cond, SMP_VAL_FE_SET_BCK, &errmsg);
-			if (errmsg)
-				ha_warning("parsing [%s:%d] : '%s.\n'", file, linenum, errmsg);
-		}
-		else if (*args[2]) {
-			ha_alert("parsing [%s:%d] : unexpected keyword '%s' after switching rule, only 'if' and 'unless' are allowed.\n",
-				 file, linenum, args[2]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
+			warnif_misplaced_monitor(curpx, file, line, args[0], args[1]);
 
-		rule = calloc(1, sizeof(*rule));
-		if (!rule)
-			goto use_backend_alloc_error;
-		rule->cond = cond;
-		rule->be.name = strdup(args[1]);
-		if (!rule->be.name)
-			goto use_backend_alloc_error;
-		rule->line = linenum;
-		rule->file = strdup(file);
-		if (!rule->file) {
-		  use_backend_alloc_error:
-			free_acl_cond(cond);
-			if (rule)
-				ha_free(&(rule->be.name));
-			ha_free(&rule);
-			goto alloc_error;
+			cond = build_acl_cond(file, line, &curpx->acl, curpx, (const char **)args + 2, &errmsg);
+			if (!cond) {
+				memprintf(err, "error detected while parsing a '%s %s' condition : %s.",
+				          args[0], args[1], errmsg);
+				free(errmsg);
+				return -1;
+			}
+			LIST_APPEND(&curpx->mon_fail_cond, &cond->list);
 		}
-		LIST_INIT(&rule->list);
-		LIST_APPEND(&curproxy->switching_rules, &rule->list);
+		else {
+			memprintf(err, "'%s' only supports 'fail'.", args[0]);
+			return -1;
+		}
 	}
-	else if (strcmp(args[0], "use-server") == 0) {
-		struct server_rule *rule;
+	else {
+		BUG_ON(1, "unhandled keyword in proxy_parse_monitor().");
+		return -1;
+	}
 
-		if (curproxy->cap & PR_CAP_DEF) {
-			ha_alert("parsing [%s:%d] : '%s' not allowed in 'defaults' section.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
+	return 0;
+}
 
-		if (warnifnotcap(curproxy, PR_CAP_BE, file, linenum, args[0], NULL))
-			err_code |= ERR_WARN;
+/* Parses the persistence keywords "persist", "force-persist" and
+ * "ignore-persist".
+ */
+static int proxy_parse_persist(char **args, int section_type, struct proxy *curpx,
+                               const struct proxy *defpx, const char *file, int line,
+                               char **err)
+{
+	if (strcmp(args[0], "persist") == 0) {  /* persist */
+		if (too_many_args(1, args, err, NULL))
+			return -1;
 
 		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' expects a server name.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
+			memprintf(err, "missing persist method.");
+			return -1;
 		}
 
-		if (strcmp(args[2], "if") != 0 && strcmp(args[2], "unless") != 0) {
-			ha_alert("parsing [%s:%d] : '%s' requires either 'if' or 'unless' followed by a condition.\n",
-				 file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
+		if (strncmp(args[1], "rdp-cookie", 10) != 0) {
+			memprintf(err, "unknown persist method.");
+			return -1;
 		}
 
-		if ((cond = build_acl_cond(file, linenum, &curproxy->acl, curproxy, (const char **)args + 2, &errmsg)) == NULL) {
-			ha_alert("parsing [%s:%d] : error detected while parsing switching rule : %s.\n",
-				 file, linenum, errmsg);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
+		curpx->options2 |= PR_O2_RDPC_PRST;
 
-		err_code |= warnif_cond_conflicts(cond, SMP_VAL_BE_SET_SRV, &errmsg);
-		if (errmsg)
-			ha_warning("parsing [%s:%d] : '%s.\n'", file, linenum, errmsg);
+		if (*(args[1] + 10) == '(') { /* cookie name */
+			const char *beg, *end;
+			char *name;
 
-		rule = calloc(1, sizeof(*rule));
-		if (!rule)
-			goto use_server_alloc_error;
-		rule->cond = cond;
-		rule->srv.name = strdup(args[1]);
-		if (!rule->srv.name)
-			goto use_server_alloc_error;
-		rule->line = linenum;
-		rule->file = strdup(file);
-		if (!rule->file) {
-		  use_server_alloc_error:
-			free_acl_cond(cond);
-			if (rule)
-				ha_free(&(rule->srv.name));
-			ha_free(&rule);
-			goto alloc_error;
+			beg = args[1] + 11;
+			end = strchr(beg, ')');
+
+			if (!end || end == beg) {
+				memprintf(err, "persist rdp-cookie(name)' requires an rdp cookie name.");
+				return -1;
+			}
+
+			name = my_strndup(beg, end - beg);
+			if (!name)
+				goto alloc_error;
+
+			free(curpx->rdp_cookie_name);
+			curpx->rdp_cookie_name = name;
+			curpx->rdp_cookie_len = end - beg;
 		}
-		LIST_INIT(&rule->list);
-		LIST_APPEND(&curproxy->server_rules, &rule->list);
-		curproxy->be_req_ana |= AN_REQ_SRV_RULES;
+		else if (*(args[1] + 10) == '\0') { /* default cookie name 'msts' */
+			char *name = strdup("msts");
+
+			if (!name)
+				goto alloc_error;
+
+			free(curpx->rdp_cookie_name);
+			curpx->rdp_cookie_name = name;
+			curpx->rdp_cookie_len = strlen(name);
+		}
+		else { /* syntax */
+			memprintf(err, "persist rdp-cookie(name)' requires an rdp cookie name.");
+			return -1;
+		}
 	}
-	else if ((strcmp(args[0], "force-persist") == 0) ||
-		 (strcmp(args[0], "ignore-persist") == 0)) {
+	else if (strcmp(args[0], "force-persist") == 0 ||
+		 strcmp(args[0], "ignore-persist") == 0) {
 		struct persist_rule *rule;
+		struct acl_cond *cond;
+		char *errmsg = NULL;
 
-		if (curproxy->cap & PR_CAP_DEF) {
-			ha_alert("parsing [%s:%d] : '%s' not allowed in 'defaults' section.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
+		if (curpx->cap & PR_CAP_DEF) {
+			memprintf(err, "'%s' not allowed in 'defaults' section.", args[0]);
+			return -1;
 		}
 
-		if (warnifnotcap(curproxy, PR_CAP_BE, file, linenum, args[0], NULL))
-			err_code |= ERR_WARN;
+		warnifnotcap(curpx, PR_CAP_BE, file, line, args[0], NULL);
 
 		if (strcmp(args[1], "if") != 0 && strcmp(args[1], "unless") != 0) {
-			ha_alert("parsing [%s:%d] : '%s' requires either 'if' or 'unless' followed by a condition.\n",
-				 file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
+			memprintf(err, "'%s' requires either 'if' or 'unless' followed by a condition.", args[0]);
+			return -1;
 		}
 
-		if ((cond = build_acl_cond(file, linenum, &curproxy->acl, curproxy, (const char **)args + 1, &errmsg)) == NULL) {
-			ha_alert("parsing [%s:%d] : error detected while parsing a '%s' rule : %s.\n",
-				 file, linenum, args[0], errmsg);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
+		cond = build_acl_cond(file, line, &curpx->acl, curpx, (const char **)args + 1, &errmsg);
+		if (!cond) {
+			memprintf(err, "error detected while parsing a '%s' rule : %s.", args[0], errmsg);
+			free(errmsg);
+			return -1;
 		}
 
 		/* note: BE_REQ_CNT is the first one after FE_SET_BCK, which is
 		 * where force-persist is applied.
 		 */
-		err_code |= warnif_cond_conflicts(cond, SMP_VAL_BE_REQ_CNT, &errmsg);
-		if (errmsg)
-			ha_warning("parsing [%s:%d] : '%s.\n'", file, linenum, errmsg);
+		if (warnif_cond_conflicts(cond, SMP_VAL_BE_REQ_CNT, &errmsg))
+			ha_warning("parsing [%s:%d] : '%s'.\n", file, line, errmsg);
+		free(errmsg);
 
 		rule = calloc(1, sizeof(*rule));
 		if (!rule) {
 			free_acl_cond(cond);
 			goto alloc_error;
 		}
+
 		rule->cond = cond;
-		if (strcmp(args[0], "force-persist") == 0) {
-			rule->type = PERSIST_TYPE_FORCE;
-		} else {
-			rule->type = PERSIST_TYPE_IGNORE;
-		}
+		rule->type = (args[0][0] == 'f') ? PERSIST_TYPE_FORCE : PERSIST_TYPE_IGNORE;
 		LIST_INIT(&rule->list);
-		LIST_APPEND(&curproxy->persist_rules, &rule->list);
+		LIST_APPEND(&curpx->persist_rules, &rule->list);
 	}
-	else if (strcmp(args[0], "stick-table") == 0) {
-		struct stktable *other;
-
-		if (curproxy->cap & PR_CAP_DEF) {
-			ha_alert("parsing [%s:%d] : 'stick-table' is not supported in 'defaults' section.\n",
-				 file, linenum);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		other = stktable_find_by_name(curproxy->id);
-		if (other) {
-			ha_alert("parsing [%s:%d] : stick-table name '%s' conflicts with table declared in %s '%s' at %s:%d.\n",
-				 file, linenum, curproxy->id,
-				 other->proxy ? proxy_cap_str(other->proxy->cap) : "peers",
-				 other->proxy ? other->id : other->peers.p->id,
-				 other->conf.file, other->conf.line);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		curproxy->table = calloc(1, sizeof *curproxy->table);
-		if (!curproxy->table) {
-			ha_alert("parsing [%s:%d]: '%s %s' : memory allocation failed\n",
-			         file, linenum, args[0], args[1]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		err_code |= parse_stick_table(file, linenum, args, curproxy->table,
-		                              curproxy->id, curproxy->id, NULL);
-		if (err_code & ERR_FATAL) {
-			ha_free(&curproxy->table);
-			goto out;
-		}
-
-		/* Store the proxy in the stick-table. */
-		curproxy->table->proxy = curproxy;
-
-		stktable_store_name(curproxy->table);
-		curproxy->table->next = stktables_list;
-		stktables_list = curproxy->table;
-
-		/* Add this proxy to the list of proxies which refer to its stick-table. */
-		if (curproxy->table->proxies_list != curproxy) {
-			curproxy->next_stkt_ref = curproxy->table->proxies_list;
-			curproxy->table->proxies_list = curproxy;
-		}
+	else {
+		BUG_ON(1, "unhandled keyword in proxy_parse_persist().");
+		return -1;
 	}
-	else if (strcmp(args[0], "stick") == 0) {
-		struct sticking_rule *rule;
-		struct sample_expr *expr;
-		int myidx = 0;
-		const char *name = NULL;
-		int flags;
 
-		if (curproxy->cap & PR_CAP_DEF) {
-			ha_alert("parsing [%s:%d] : '%s' not allowed in 'defaults' section.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
+	return 0;
 
-		if (warnifnotcap(curproxy, PR_CAP_BE, file, linenum, args[0], NULL)) {
-			err_code |= ERR_WARN;
-			goto out;
-		}
+ alloc_error:
+	memprintf(err, "out of memory.");
+	return -1;
+}
 
-		myidx++;
-		if ((strcmp(args[myidx], "store") == 0) ||
-		    (strcmp(args[myidx], "store-request") == 0)) {
-			myidx++;
-			flags = STK_IS_STORE;
-		}
-		else if (strcmp(args[myidx], "store-response") == 0) {
-			myidx++;
-			flags = STK_IS_STORE | STK_ON_RSP;
-		}
-		else if (strcmp(args[myidx], "match") == 0) {
-			myidx++;
-			flags = STK_IS_MATCH;
-		}
-		else if (strcmp(args[myidx], "on") == 0) {
-			myidx++;
-			flags = STK_IS_MATCH | STK_IS_STORE;
-		}
-		else {
-			ha_alert("parsing [%s:%d] : '%s' expects 'on', 'match', or 'store'.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
+/* Parses the "capture" keyword, which captures a cookie or a request or
+ * response header for the logs.
+ */
+static int proxy_parse_capture(char **args, int section_type, struct proxy *curpx,
+                               const struct proxy *defpx, const char *file, int line,
+                               char **err)
+{
+	struct cap_hdr *hdr;
+	long len;
 
-		if (*(args[myidx]) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' expects a fetch method.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
+	warnifnotcap(curpx, PR_CAP_FE, file, line, args[0], NULL);
 
-		curproxy->conf.args.ctx = ARGC_STK;
-		expr = sample_parse_expr(args, &myidx, file, linenum, &errmsg, &curproxy->conf.args, NULL);
-		if (!expr) {
-			ha_alert("parsing [%s:%d] : '%s': %s\n", file, linenum, args[0], errmsg);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		if (flags & STK_ON_RSP) {
-			if (!(expr->fetch->val & SMP_VAL_BE_STO_RUL)) {
-				ha_alert("parsing [%s:%d] : '%s': fetch method '%s' extracts information from '%s', none of which is available for 'store-response'.\n",
-					 file, linenum, args[0], expr->fetch->kw, sample_src_names(expr->fetch->use));
-		                err_code |= ERR_ALERT | ERR_FATAL;
-				free(expr);
-			        goto out;
-			}
-		} else {
-			if (!(expr->fetch->val & SMP_VAL_BE_SET_SRV)) {
-				ha_alert("parsing [%s:%d] : '%s': fetch method '%s' extracts information from '%s', none of which is available during request.\n",
-					 file, linenum, args[0], expr->fetch->kw, sample_src_names(expr->fetch->use));
-				err_code |= ERR_ALERT | ERR_FATAL;
-				free(expr);
-				goto out;
-			}
-		}
-
-		/* check if we need to allocate an http_txn struct for HTTP parsing */
-		curproxy->http_needed |= !!(expr->fetch->use & SMP_USE_HTTP_ANY);
-
-		if (strcmp(args[myidx], "table") == 0) {
-			myidx++;
-			name = args[myidx++];
-		}
-
-		if (strcmp(args[myidx], "if") == 0 || strcmp(args[myidx], "unless") == 0) {
-			if ((cond = build_acl_cond(file, linenum, &curproxy->acl, curproxy, (const char **)args + myidx, &errmsg)) == NULL) {
-				ha_alert("parsing [%s:%d] : '%s': error detected while parsing sticking condition : %s.\n",
-					 file, linenum, args[0], errmsg);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				free(expr);
-				goto out;
-			}
-		}
-		else if (*(args[myidx])) {
-			ha_alert("parsing [%s:%d] : '%s': unknown keyword '%s'.\n",
-				 file, linenum, args[0], args[myidx]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			free(expr);
-			goto out;
-		}
-		if (flags & STK_ON_RSP)
-			err_code |= warnif_cond_conflicts(cond, SMP_VAL_BE_STO_RUL, &errmsg);
-		else
-			err_code |= warnif_cond_conflicts(cond, SMP_VAL_BE_SET_SRV, &errmsg);
-		if (errmsg)
-			ha_warning("parsing [%s:%d] : '%s.\n'", file, linenum, errmsg);
-
-		rule = calloc(1, sizeof(*rule));
-		if (!rule) {
-			free_acl_cond(cond);
-			goto alloc_error;
-		}
-		rule->cond = cond;
-		rule->expr = expr;
-		rule->flags = flags;
-		rule->table.name = name ? strdup(name) : NULL;
-		LIST_INIT(&rule->list);
-		if (flags & STK_ON_RSP)
-			LIST_APPEND(&curproxy->storersp_rules, &rule->list);
-		else
-			LIST_APPEND(&curproxy->sticking_rules, &rule->list);
+	if (curpx->cap & PR_CAP_DEF) {
+		memprintf(err, "'%s %s' not allowed in 'defaults' section.", args[0], args[1]);
+		return -1;
 	}
-	else if (strcmp(args[0], "stats") == 0) {
-		if (!(curproxy->cap & PR_CAP_DEF) && curproxy->uri_auth == curr_defproxy->uri_auth) {
-			/* we must detach from the default config */
-			stats_uri_auth_drop(curproxy->uri_auth);
-			curproxy->uri_auth = NULL;
+
+	if (too_many_args_idx(4, 1, args, err, NULL))
+		return -1;
+
+	if (strcmp(args[1], "cookie") == 0) {  /* name of a cookie to capture */
+		char *name;
+
+		if (*(args[4]) == 0) {
+			memprintf(err, "'%s' expects 'cookie' <cookie_name> 'len' <len>.", args[0]);
+			return -1;
 		}
 
-		if (!*args[1]) {
-			goto stats_error_parsing;
-		} else if (strcmp(args[1], "admin") == 0) {
-			struct stats_admin_rule *rule;
-			int where = 0;
-
-			if (curproxy->cap & PR_CAP_DEF) {
-				ha_alert("parsing [%s:%d]: '%s %s' not allowed in 'defaults' section.\n", file, linenum, args[0], args[1]);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			}
-
-			if (!stats_check_init_uri_auth(&curproxy->uri_auth))
-				goto alloc_error;
-
-			if (strcmp(args[2], "if") != 0 && strcmp(args[2], "unless") != 0) {
-				ha_alert("parsing [%s:%d] : '%s %s' requires either 'if' or 'unless' followed by a condition.\n",
-					 file, linenum, args[0], args[1]);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			}
-			if ((cond = build_acl_cond(file, linenum, &curproxy->acl, curproxy, (const char **)args + 2, &errmsg)) == NULL) {
-				ha_alert("parsing [%s:%d] : error detected while parsing a '%s %s' rule : %s.\n",
-					 file, linenum, args[0], args[1], errmsg);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			}
-
-			if (curproxy->cap & PR_CAP_FE)
-				where |= SMP_VAL_FE_HRQ_HDR;
-			if (curproxy->cap & PR_CAP_BE)
-				where |= SMP_VAL_BE_HRQ_HDR;
-			err_code |= warnif_cond_conflicts(cond, where, &errmsg);
-			if (errmsg)
-				ha_warning("parsing [%s:%d] : '%s.\n'", file, linenum, errmsg);
-
-			rule = calloc(1, sizeof(*rule));
-			if (!rule) {
-				free_acl_cond(cond);
-				goto alloc_error;
-			}
-			rule->cond = cond;
-			LIST_INIT(&rule->list);
-			LIST_APPEND(&curproxy->uri_auth->admin_rules, &rule->list);
-		} else if (strcmp(args[1], "uri") == 0) {
-			if (*(args[2]) == 0) {
-				ha_alert("parsing [%s:%d] : 'uri' needs an URI prefix.\n", file, linenum);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			} else if (!stats_set_uri(&curproxy->uri_auth, args[2]))
-				goto alloc_error;
-		} else if (strcmp(args[1], "realm") == 0) {
-			if (*(args[2]) == 0) {
-				ha_alert("parsing [%s:%d] : 'realm' needs an realm name.\n", file, linenum);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			} else if (!stats_set_realm(&curproxy->uri_auth, args[2]))
-				goto alloc_error;
-		} else if (strcmp(args[1], "refresh") == 0) {
-			unsigned interval;
-
-			err = parse_time_err(args[2], &interval, TIME_UNIT_S);
-			if (err == PARSE_TIME_OVER) {
-				ha_alert("parsing [%s:%d]: timer overflow in argument <%s> to stats refresh interval, maximum value is 2147483647 s (~68 years).\n",
-					 file, linenum, args[2]);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			}
-			else if (err == PARSE_TIME_UNDER) {
-				ha_alert("parsing [%s:%d]: timer underflow in argument <%s> to stats refresh interval, minimum non-null value is 1 s.\n",
-					 file, linenum, args[2]);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			}
-			else if (err) {
-				ha_alert("parsing [%s:%d]: unexpected character '%c' in argument to stats refresh interval.\n",
-					 file, linenum, *err);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			} else if (!stats_set_refresh(&curproxy->uri_auth, interval))
-				goto alloc_error;
-		} else if (strcmp(args[1], "http-request") == 0) {    /* request access control: allow/deny/auth */
-			struct act_rule *rule;
-			int where = 0;
-
-			if (curproxy->cap & PR_CAP_DEF) {
-				ha_alert("parsing [%s:%d]: '%s' not allowed in 'defaults' section.\n", file, linenum, args[0]);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			}
-
-			if (!stats_check_init_uri_auth(&curproxy->uri_auth))
-				goto alloc_error;
-
-			if (!LIST_ISEMPTY(&curproxy->uri_auth->http_req_rules) &&
-			    !LIST_PREV(&curproxy->uri_auth->http_req_rules, struct act_rule *, list)->cond) {
-				ha_warning("parsing [%s:%d]: previous '%s' action has no condition attached, further entries are NOOP.\n",
-					   file, linenum, args[0]);
-				err_code |= ERR_WARN;
-			}
-
-			rule = parse_http_req_cond((const char **)args + 2, file, linenum, curproxy);
-
-			if (!rule) {
-				err_code |= ERR_ALERT | ERR_ABORT;
-				goto out;
-			}
-
-			if (curproxy->cap & PR_CAP_FE)
-				where |= SMP_VAL_FE_HRQ_HDR;
-			if (curproxy->cap & PR_CAP_BE)
-				where |= SMP_VAL_BE_HRQ_HDR;
-			err_code |= warnif_cond_conflicts(rule->cond, where, &errmsg);
-			if (errmsg)
-				ha_warning("parsing [%s:%d] : '%s.\n'", file, linenum, errmsg);
-			LIST_APPEND(&curproxy->uri_auth->http_req_rules, &rule->list);
-
-		} else if (strcmp(args[1], "auth") == 0) {
-			if (*(args[2]) == 0) {
-				ha_alert("parsing [%s:%d] : 'auth' needs a user:password account.\n", file, linenum);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			} else if (!stats_add_auth(&curproxy->uri_auth, args[2]))
-				goto alloc_error;
-		} else if (strcmp(args[1], "scope") == 0) {
-			if (*(args[2]) == 0) {
-				ha_alert("parsing [%s:%d] : 'scope' needs a proxy name.\n", file, linenum);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			} else if (!stats_add_scope(&curproxy->uri_auth, args[2]))
-				goto alloc_error;
-		} else if (strcmp(args[1], "enable") == 0) {
-			if (!stats_check_init_uri_auth(&curproxy->uri_auth))
-				goto alloc_error;
-		} else if (strcmp(args[1], "hide-version") == 0) {
-			if (curproxy->uri_auth)
-				curproxy->uri_auth->flags &= ~STAT_F_SHOWVER;
-		} else if (strcmp(args[1], "show-version") == 0) {
-			if (!stats_set_flag(&curproxy->uri_auth, STAT_F_SHOWVER))
-				goto alloc_error;
-		} else if (strcmp(args[1], "show-legends") == 0) {
-			if (!stats_set_flag(&curproxy->uri_auth, STAT_F_SHLGNDS))
-				goto alloc_error;
-		} else if (strcmp(args[1], "show-modules") == 0) {
-			if (!stats_set_flag(&curproxy->uri_auth, STAT_F_SHMODULES))
-				goto alloc_error;
-		} else if (strcmp(args[1], "show-node") == 0) {
-
-			if (*args[2]) {
-				int i;
-				char c;
-
-				for (i=0; args[2][i]; i++) {
-					c = args[2][i];
-					if (!isupper((unsigned char)c) && !islower((unsigned char)c) &&
-					    !isdigit((unsigned char)c) && c != '_' && c != '-' && c != '.')
-						break;
-				}
-
-				if (!i || args[2][i]) {
-					ha_alert("parsing [%s:%d]: '%s %s' invalid node name - should be a string"
-						 "with digits(0-9), letters(A-Z, a-z), hyphen(-) or underscode(_).\n",
-						 file, linenum, args[0], args[1]);
-					err_code |= ERR_ALERT | ERR_FATAL;
-					goto out;
-				}
-			}
-
-			if (!stats_set_node(&curproxy->uri_auth, args[2]))
-				goto alloc_error;
-		} else if (strcmp(args[1], "show-desc") == 0) {
-			char *desc = NULL;
-
-			if (*args[2]) {
-				int i, len=0;
-				char *d;
-
-				for (i = 2; *args[i]; i++)
-					len += strlen(args[i]) + 1;
-
-				desc = d = calloc(1, len);
-				if (unlikely(!d)) {
-					ha_alert("parsing [%s:%d]: '%s %s' : memory allocation failed\n",
-							 file, linenum, args[0], args[1]);
-					err_code |= ERR_ALERT | ERR_FATAL;
-					goto out;
-				}
-
-				d += snprintf(d, desc + len - d, "%s", args[2]);
-				for (i = 3; *args[i]; i++)
-					d += snprintf(d, desc + len - d, " %s", args[i]);
-			}
-
-			if (!*args[2] && !global.desc)
-				ha_warning("parsing [%s:%d]: '%s' requires a parameter or 'desc' to be set in the global section.\n",
-					   file, linenum, args[1]);
-			else {
-				if (!stats_set_desc(&curproxy->uri_auth, desc)) {
-					free(desc);
-					goto alloc_error;
-				}
-				free(desc);
-			}
-		} else {
-stats_error_parsing:
-			ha_alert("parsing [%s:%d]: %s '%s', expects 'admin', 'uri', 'realm', 'auth', 'scope', 'enable', 'hide-version', 'show-node', 'show-desc' , 'show-legends' or 'show-version'.\n",
-				 file, linenum, *args[1]?"unknown stats parameter":"missing keyword in", args[*args[1]?1:0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-	}
-	else if (strcmp(args[0], "option") == 0) {
-		if (*(args[1]) == '\0') {
-			ha_alert("parsing [%s:%d]: '%s' expects an option name.\n",
-				 file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
+		len = atol(args[4]);
+		if (len < 0 || len > INT_MAX) {
+			memprintf(err, "'%s %s': invalid length '%s'.", args[0], args[1], args[4]);
+			return -1;
 		}
 
-		/* try to match option within cfg_opts */
-		if (cfg_parse_listen_match_option(file, linenum, kwm, cfg_opts, &err_code, args,
-		                                  PR_MODES, PR_CAP_NONE,
-		                                  &curproxy->options, &curproxy->no_options)) {
-			if (strcmp(args[1], "transparent") == 0) {
-				if (!deprecated_directives_allowed) {
-					ha_warning("parsing [%s:%d]: option '%s' is deprecated in 3.3 and will be removed in 3.5. "
-					           "The modern way to do the same is to create a server with address 0.0.0.0. It is "
-					           "still possible to silence this warning by setting 'expose-deprecated-directives' "
-					           "in the 'global' section, but do not wait to fix your configuration!\n",
-					           file, linenum, args[1]);
-					err_code |= ERR_WARN;
-				}
-			}
-			goto out;
-		}
-		if (err_code & ERR_CODE)
-			goto out;
-
-		/* try to match option within cfg_opts2 */
-		if (cfg_parse_listen_match_option(file, linenum, kwm, cfg_opts2, &err_code, args,
-		                                  PR_MODES, PR_CAP_NONE,
-		                                  &curproxy->options2, &curproxy->no_options2))
-			goto out;
-		if (err_code & ERR_CODE)
-			goto out;
-
-		/* try to match option within cfg_opts3 */
-		if (cfg_parse_listen_match_option(file, linenum, kwm, cfg_opts3, &err_code, args,
-		                                  PR_MODES, PR_CAP_NONE,
-		                                  &curproxy->options3, &curproxy->no_options3))
-			goto out;
-		if (err_code & ERR_CODE)
-			goto out;
-
-		/* HTTP options override each other. They can be cancelled using
-		 * "no option xxx" which only switches to default mode if the mode
-		 * was this one (useful for cancelling options set in defaults
-		 * sections).
-		 */
-		if (strcmp(args[1], "forceclose") == 0) {
-			ha_alert("parsing [%s:%d]: option '%s' is not supported any more since HAProxy 2.0, please just remove it, or use 'option httpclose' if absolutely needed.\n",
-				   file, linenum, args[1]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		else if (strcmp(args[1], "httpclose") == 0) {
-			if (alertif_too_many_args_idx(0, 1, file, linenum, args, &err_code))
-				goto out;
-			if (kwm == KWM_STD) {
-				curproxy->options &= ~PR_O_HTTP_MODE;
-				curproxy->options |= PR_O_HTTP_CLO;
-				goto out;
-			}
-			else if (kwm == KWM_NO) {
-				if ((curproxy->options & PR_O_HTTP_MODE) == PR_O_HTTP_CLO)
-					curproxy->options &= ~PR_O_HTTP_MODE;
-				goto out;
-			}
-		}
-		else if (strcmp(args[1], "http-server-close") == 0) {
-			if (alertif_too_many_args_idx(0, 1, file, linenum, args, &err_code))
-				goto out;
-			if (kwm == KWM_STD) {
-				curproxy->options &= ~PR_O_HTTP_MODE;
-				curproxy->options |= PR_O_HTTP_SCL;
-				goto out;
-			}
-			else if (kwm == KWM_NO) {
-				if ((curproxy->options & PR_O_HTTP_MODE) == PR_O_HTTP_SCL)
-					curproxy->options &= ~PR_O_HTTP_MODE;
-				goto out;
-			}
-		}
-		else if (strcmp(args[1], "http-keep-alive") == 0) {
-			if (alertif_too_many_args_idx(0, 1, file, linenum, args, &err_code))
-				goto out;
-			if (kwm == KWM_STD) {
-				curproxy->options &= ~PR_O_HTTP_MODE;
-				curproxy->options |= PR_O_HTTP_KAL;
-				goto out;
-			}
-			else if (kwm == KWM_NO) {
-				if ((curproxy->options & PR_O_HTTP_MODE) == PR_O_HTTP_KAL)
-					curproxy->options &= ~PR_O_HTTP_MODE;
-				goto out;
-			}
-		}
-		else if (strcmp(args[1], "http-tunnel") == 0) {
-			ha_alert("parsing [%s:%d]: option '%s' is not supported any more since HAProxy 2.1, please just remove it, it shouldn't be needed.\n",
-				 file, linenum, args[1]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		else if (strcmp(args[1], "forwarded") == 0) {
-			if (kwm == KWM_STD) {
-				err_code |= proxy_http_parse_7239(args, 0, curproxy, curr_defproxy, file, linenum);
-				goto out;
-			}
-			else if (kwm == KWM_NO) {
-				if (curproxy->http_ext)
-					http_ext_7239_clean(curproxy);
-				goto out;
-			}
-		}
-
-		/* Redispatch can take an integer argument that control when the
-		 * resispatch occurs. All values are relative to the retries option.
-		 * This can be cancelled using "no option xxx".
-		 */
-		if (strcmp(args[1], "redispatch") == 0) {
-			if (warnifnotcap(curproxy, PR_CAP_BE, file, linenum, args[1], NULL)) {
-				err_code |= ERR_WARN;
-				goto out;
-			}
-
-			curproxy->no_options &= ~PR_O_REDISP;
-			curproxy->options &= ~PR_O_REDISP;
-
-			switch (kwm) {
-			case KWM_STD:
-				curproxy->options |= PR_O_REDISP;
-				curproxy->redispatch_after = -1;
-				if (*args[2]) {
-					curproxy->redispatch_after = atol(args[2]);
-					if (!curproxy->redispatch_after)
-						curproxy->options &= ~PR_O_REDISP;
-				}
-				break;
-			case KWM_NO:
-				curproxy->no_options |= PR_O_REDISP;
-				curproxy->redispatch_after = 0;
-				break;
-			case KWM_DEF: /* already cleared */
-				break;
-			}
-			goto out;
-		}
-
-		if (strcmp(args[1], "http_proxy") == 0) {
-			ha_alert("parsing [%s:%d]: option '%s' is not supported any more since HAProxy 2.5. This option stopped working in HAProxy 1.9 and usually had nasty side effects. It can be more reliably implemented with combinations of 'http-request set-dst' and 'http-request set-uri', and even 'http-request do-resolve' if DNS resolution is desired.\n",
-				   file, linenum, args[1]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		else if (strcmp(args[1], "use-small-buffers") == 0) {
-			unsigned int flags = PR_O2_USE_SBUF_ALL;
-
-			if (warnifnotcap(curproxy, PR_CAP_BE, file, linenum, args[1], NULL)) {
-				err_code |= ERR_WARN;
-				goto out;
-			}
-
-			if (*(args[2])) {
-				int cur_arg;
-
-				flags = 0;
-				for (cur_arg = 2; *(args[cur_arg]); cur_arg++) {
-					if (strcmp(args[cur_arg], "queue") == 0)
-						flags |= PR_O2_USE_SBUF_QUEUE;
-					else if (strcmp(args[cur_arg], "l7-retries") == 0)
-						flags |= PR_O2_USE_SBUF_L7_RETRY;
-					else if (strcmp(args[cur_arg], "check") == 0)
-						flags |= PR_O2_USE_SBUF_CHECK;
-					else {
-						ha_alert("parsing [%s:%d] : invalid parameter '%s'. option '%s' expects 'queue', 'l7-retries' or 'check' value.\n",
-							 file, linenum, args[cur_arg], args[1]);
-						err_code |= ERR_ALERT | ERR_FATAL;
-						goto out;
-					}
-				}
-			}
-			if (kwm == KWM_STD) {
-				curproxy->options2 &= ~PR_O2_USE_SBUF_ALL;
-				curproxy->options2 |= flags;
-			}
-			else if (kwm == KWM_NO) {
-				curproxy->options2 &= ~flags;
-			}
-			goto out;
-		}
-
-		if (kwm != KWM_STD) {
-			ha_alert("parsing [%s:%d]: negation/default is not supported for option '%s'.\n",
-				 file, linenum, args[1]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		if (strcmp(args[1], "httplog") == 0) {
-			char *logformat;
-
-			/* generate a complete HTTP log */
-			logformat = default_http_log_format;
-			if (*(args[2]) != '\0') {
-				if (strcmp(args[2], "clf") == 0) {
-					curproxy->options2 |= PR_O2_CLFLOG;
-					logformat = clf_http_log_format;
-				} else {
-					ha_alert("parsing [%s:%d] : keyword '%s' only supports option 'clf'.\n", file, linenum, args[1]);
-					err_code |= ERR_ALERT | ERR_FATAL;
-					goto out;
-				}
-				if (alertif_too_many_args_idx(1, 1, file, linenum, args, &err_code))
-					goto out;
-			}
-			if (curproxy->logformat.str && curproxy->cap & PR_CAP_DEF) {
-				char *oldlogformat = "log-format";
-				char *clflogformat = "";
-
-				if (curproxy->logformat.str == default_http_log_format)
-					oldlogformat = "option httplog";
-				else if (curproxy->logformat.str == default_tcp_log_format)
-					oldlogformat = "option tcplog";
-				else if (curproxy->logformat.str == clf_tcp_log_format)
-				    oldlogformat = "option tcplog clf";
-				else if (curproxy->logformat.str == clf_http_log_format)
-					oldlogformat = "option httplog clf";
-				else if (curproxy->logformat.str == default_https_log_format)
-					oldlogformat = "option httpslog";
-				if (logformat == clf_http_log_format)
-					clflogformat = " clf";
-				ha_warning("parsing [%s:%d]: 'option httplog%s' overrides previous '%s' in 'defaults' section.\n",
-					   file, linenum, clflogformat, oldlogformat);
-			}
-			lf_expr_deinit(&curproxy->logformat);
-			curproxy->logformat.str = logformat;
-			curproxy->logformat.conf.file = strdup(curproxy->conf.args.file);
-			curproxy->logformat.conf.line = curproxy->conf.args.line;
-
-			if (!(curproxy->cap & PR_CAP_DEF) && !(curproxy->cap & PR_CAP_FE)) {
-				ha_warning("parsing [%s:%d] : backend '%s' : 'option httplog' directive is ignored in backends.\n",
-					file, linenum, curproxy->id);
-				err_code |= ERR_WARN;
-			}
-		}
-		else if (strcmp(args[1], "tcplog") == 0) {
-			char *logformat;
-
-			/* generate a detailed TCP log */
-			logformat = default_tcp_log_format;
-			if (*(args[2]) != '\0') {
-				if (strcmp(args[2], "clf") == 0) {
-					logformat = clf_tcp_log_format;
-				} else {
-					ha_alert("parsing [%s:%d] : keyword '%s' only supports option 'clf'.\n", file, linenum, args[1]);
-					err_code |= ERR_ALERT | ERR_FATAL;
-					goto out;
-				}
-				if (alertif_too_many_args_idx(1, 1, file, linenum, args, &err_code))
-					goto out;
-			}
-			if (curproxy->logformat.str && curproxy->cap & PR_CAP_DEF) {
-				char *oldlogformat = "log-format";
-				char *clflogformat = "";
-
-				if (curproxy->logformat.str == default_http_log_format)
-					oldlogformat = "option httplog";
-				else if (curproxy->logformat.str == default_tcp_log_format)
-					oldlogformat = "option tcplog";
-				else if (curproxy->logformat.str == clf_tcp_log_format)
-				    oldlogformat = "option tcplog clf";
-				else if (curproxy->logformat.str == clf_http_log_format)
-					oldlogformat = "option httplog clf";
-				else if (curproxy->logformat.str == default_https_log_format)
-					oldlogformat = "option httpslog";
-				if (logformat == clf_tcp_log_format)
-					clflogformat = " clf";
-				ha_warning("parsing [%s:%d]: 'option tcplog%s' overrides previous '%s' in 'defaults' section.\n",
-					   file, linenum, clflogformat, oldlogformat);
-			}
-			/* generate a detailed TCP log */
-			lf_expr_deinit(&curproxy->logformat);
-			curproxy->logformat.str = logformat;
-			curproxy->logformat.conf.file = strdup(curproxy->conf.args.file);
-			curproxy->logformat.conf.line = curproxy->conf.args.line;
-
-
-			if (!(curproxy->cap & PR_CAP_DEF) && !(curproxy->cap & PR_CAP_FE)) {
-				ha_warning("parsing [%s:%d] : backend '%s' : 'option tcplog' directive is ignored in backends.\n",
-					file, linenum, curproxy->id);
-				err_code |= ERR_WARN;
-			}
-		}
-		else if (strcmp(args[1], "httpslog") == 0) {
-			char *logformat;
-
-			/* generate a complete HTTP log */
-			logformat = default_https_log_format;
-			if (curproxy->logformat.str && curproxy->cap & PR_CAP_DEF) {
-				char *oldlogformat = "log-format";
-
-				if (curproxy->logformat.str == default_http_log_format)
-					oldlogformat = "option httplog";
-				else if (curproxy->logformat.str == default_tcp_log_format)
-					oldlogformat = "option tcplog";
-				else if (curproxy->logformat.str == clf_tcp_log_format)
-					oldlogformat = "option tcplog clf";
-				else if (curproxy->logformat.str == clf_http_log_format)
-					oldlogformat = "option httplog clf";
-				else if (curproxy->logformat.str == default_https_log_format)
-					oldlogformat = "option httpslog";
-				ha_warning("parsing [%s:%d]: 'option httpslog' overrides previous '%s' in 'defaults' section.\n",
-					   file, linenum, oldlogformat);
-			}
-			lf_expr_deinit(&curproxy->logformat);
-			curproxy->logformat.str = logformat;
-			curproxy->logformat.conf.file = strdup(curproxy->conf.args.file);
-			curproxy->logformat.conf.line = curproxy->conf.args.line;
-
-			if (!(curproxy->cap & PR_CAP_DEF) && !(curproxy->cap & PR_CAP_FE)) {
-				ha_warning("parsing [%s:%d] : backend '%s' : 'option httpslog' directive is ignored in backends.\n",
-					file, linenum, curproxy->id);
-				err_code |= ERR_WARN;
-			}
-		}
-		else if (strcmp(args[1], "tcpka") == 0) {
-			/* enable TCP keep-alives on client and server streams */
-			if (warnifnotcap(curproxy, PR_CAP_BE | PR_CAP_FE, file, linenum, args[1], NULL))
-				err_code |= ERR_WARN;
-
-			if (alertif_too_many_args_idx(0, 1, file, linenum, args, &err_code))
-				goto out;
-
-			if (curproxy->cap & PR_CAP_FE)
-				curproxy->options |= PR_O_TCP_CLI_KA;
-			if (curproxy->cap & PR_CAP_BE)
-				curproxy->options |= PR_O_TCP_SRV_KA;
-		}
-		else if (strcmp(args[1], "httpchk") == 0) {
-			err_code |= proxy_parse_httpchk_opt(args, 0, curproxy, curr_defproxy, file, linenum);
-			if (err_code & ERR_FATAL)
-				goto out;
-		}
-		else if (strcmp(args[1], "ssl-hello-chk") == 0) {
-			err_code |= proxy_parse_ssl_hello_chk_opt(args, 0, curproxy, curr_defproxy, file, linenum);
-			if (err_code & ERR_FATAL)
-				goto out;
-		}
-		else if (strcmp(args[1], "smtpchk") == 0) {
-			err_code |= proxy_parse_smtpchk_opt(args, 0, curproxy, curr_defproxy, file, linenum);
-			if (err_code & ERR_FATAL)
-				goto out;
-		}
-		else if (strcmp(args[1], "pgsql-check") == 0) {
-			err_code |= proxy_parse_pgsql_check_opt(args, 0, curproxy, curr_defproxy, file, linenum);
-			if (err_code & ERR_FATAL)
-				goto out;
-		}
-		else if (strcmp(args[1], "redis-check") == 0) {
-			err_code |= proxy_parse_redis_check_opt(args, 0, curproxy, curr_defproxy, file, linenum);
-			if (err_code & ERR_FATAL)
-				goto out;
-		}
-		else if (strcmp(args[1], "mysql-check") == 0) {
-			err_code |= proxy_parse_mysql_check_opt(args, 0, curproxy, curr_defproxy, file, linenum);
-			if (err_code & ERR_FATAL)
-				goto out;
-		}
-		else if (strcmp(args[1], "ldap-check") == 0) {
-			err_code |= proxy_parse_ldap_check_opt(args, 0, curproxy, curr_defproxy, file, linenum);
-			if (err_code & ERR_FATAL)
-				goto out;
-		}
-		else if (strcmp(args[1], "spop-check") == 0) {
-			err_code |= proxy_parse_spop_check_opt(args, 0, curproxy, curr_defproxy, file, linenum);
-			if (err_code & ERR_FATAL)
-				goto out;
-		}
-		else if (strcmp(args[1], "tcp-check") == 0) {
-			err_code |= proxy_parse_tcp_check_opt(args, 0, curproxy, curr_defproxy, file, linenum);
-			if (err_code & ERR_FATAL)
-				goto out;
-		}
-		else if (strcmp(args[1], "external-check") == 0) {
-			err_code |= proxy_parse_external_check_opt(args, 0, curproxy, curr_defproxy, file, linenum);
-			if (err_code & ERR_FATAL)
-				goto out;
-		}
-		else if (strcmp(args[1], "forwardfor") == 0) {
-			err_code |= proxy_http_parse_xff(args, 0, curproxy, curr_defproxy, file, linenum);
-			if (err_code & ERR_FATAL)
-				goto out;
-		}
-		else if (strcmp(args[1], "originalto") == 0) {
-			err_code |= proxy_http_parse_xot(args, 0, curproxy, curr_defproxy, file, linenum);
-			if (err_code & ERR_FATAL)
-				goto out;
-		}
-		else if (strcmp(args[1], "http-restrict-req-hdr-names") == 0) {
-			if (alertif_too_many_args(2, file, linenum, args, &err_code))
-				goto out;
-
-			if (*(args[2]) == 0) {
-				ha_alert("parsing [%s:%d] : missing parameter. option '%s' expects 'preserve', 'reject' or 'delete' option.\n",
-					 file, linenum, args[1]);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			}
-
-			curproxy->options2 &= ~PR_O2_RSTRICT_REQ_HDR_NAMES_MASK;
-			if (strcmp(args[2], "preserve") == 0)
-				curproxy->options2 |= PR_O2_RSTRICT_REQ_HDR_NAMES_NOOP;
-			else if (strcmp(args[2], "reject") == 0)
-				curproxy->options2 |= PR_O2_RSTRICT_REQ_HDR_NAMES_BLK;
-			else if (strcmp(args[2], "delete") == 0)
-				curproxy->options2 |= PR_O2_RSTRICT_REQ_HDR_NAMES_DEL;
-			else {
-				ha_alert("parsing [%s:%d] : invalid parameter '%s'. option '%s' expects 'preserve', 'reject' or 'delete' option.\n",
-					 file, linenum, args[2], args[1]);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			}
-		}
-		else if (strcmp(args[1], "accept-invalid-http-request") == 0 ||
-			 strcmp(args[1], "accept-invalid-http-response") == 0) {
-			unsigned int val;
-
-			if (alertif_too_many_args_idx(0, 1, file, linenum, args, &err_code))
-				goto out;
-
-			if (args[1][22] == 'q') {
-                            if (warnifnotcap(curproxy, PR_CAP_FE, file, linenum, args[1], NULL)) {
-                                err_code |= ERR_WARN;
-                                goto out;
-                            }
-                            ha_warning("parsing [%s:%d]: option '%s' is deprecated. please use 'option accept-unsafe-violations-in-http-request' if absolutely needed.\n",
-                                       file, linenum, args[1]);
-                            val = PR_O2_REQBUG_OK;
-			}
-			else {
-                            if (warnifnotcap(curproxy, PR_CAP_BE, file, linenum, args[1], NULL)) {
-                                err_code |= ERR_WARN;
-                                goto out;
-                            }
-                            ha_warning("parsing [%s:%d]: option '%s' is deprecated. please use 'option accept-unsafe-violations-in-http-response' if absolutely needed.\n",
-                                       file, linenum, args[1]);
-                            val = PR_O2_RSPBUG_OK;
-			}
-
-			curproxy->no_options2 &= ~val;
-			curproxy->options2    |= val;
-
-			err_code |= ERR_WARN;
-			goto out;
-		}
-		else {
-			const char *best = proxy_find_best_option(args[1], common_options);
-
-			if (best)
-				ha_alert("parsing [%s:%d] : unknown option '%s'; did you mean '%s' maybe ?\n", file, linenum, args[1], best);
-			else
-				ha_alert("parsing [%s:%d] : unknown option '%s'.\n", file, linenum, args[1]);
-
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		goto out;
-	}
-	else if (strcmp(args[0], "default_backend") == 0) {
-		if (warnifnotcap(curproxy, PR_CAP_FE, file, linenum, args[0], NULL))
-			err_code |= ERR_WARN;
-
-		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' expects a backend name.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		free(curproxy->defbe.name);
-		curproxy->defbe.name = strdup(args[1]);
-		if (!curproxy->defbe.name)
+		name = strdup(args[2]);
+		if (!name)
 			goto alloc_error;
 
-		if (alertif_too_many_args_idx(1, 0, file, linenum, args, &err_code))
-			goto out;
+		free(curpx->capture_name);
+		curpx->capture_name = name;
+		curpx->capture_namelen = strlen(name);
+		curpx->capture_len = len;
+		curpx->to_log |= LW_COOKIE;
+		return 0;
 	}
-	else if (strcmp(args[0], "redispatch") == 0 || strcmp(args[0], "redisp") == 0) {
-		ha_alert("parsing [%s:%d] : keyword '%s' directive is not supported anymore since HAProxy 2.1. Use 'option redispatch'.\n", file, linenum, args[0]);
 
-		err_code |= ERR_ALERT | ERR_FATAL;
-		goto out;
+	if ((strcmp(args[1], "request") != 0 && strcmp(args[1], "response") != 0) ||
+	    strcmp(args[2], "header") != 0) {
+		memprintf(err, "'%s' expects 'cookie' or 'request header' or 'response header'.", args[0]);
+		return -1;
 	}
-	else if (strcmp(args[0], "http-reuse") == 0) {
-		if (warnifnotcap(curproxy, PR_CAP_BE, file, linenum, args[0], NULL))
-			err_code |= ERR_WARN;
 
-		if (strcmp(args[1], "never") == 0) {
-			/* enable a graceful server shutdown on an HTTP 404 response */
-			curproxy->options &= ~PR_O_REUSE_MASK;
-			curproxy->options |= PR_O_REUSE_NEVR;
-			if (alertif_too_many_args_idx(0, 1, file, linenum, args, &err_code))
-				goto out;
-		}
-		else if (strcmp(args[1], "safe") == 0) {
-			/* enable a graceful server shutdown on an HTTP 404 response */
-			curproxy->options &= ~PR_O_REUSE_MASK;
-			curproxy->options |= PR_O_REUSE_SAFE;
-			if (alertif_too_many_args_idx(0, 1, file, linenum, args, &err_code))
-				goto out;
-		}
-		else if (strcmp(args[1], "aggressive") == 0) {
-			curproxy->options &= ~PR_O_REUSE_MASK;
-			curproxy->options |= PR_O_REUSE_AGGR;
-			if (alertif_too_many_args_idx(0, 1, file, linenum, args, &err_code))
-				goto out;
-		}
-		else if (strcmp(args[1], "always") == 0) {
-			/* enable a graceful server shutdown on an HTTP 404 response */
-			curproxy->options &= ~PR_O_REUSE_MASK;
-			curproxy->options |= PR_O_REUSE_ALWS;
-			if (alertif_too_many_args_idx(0, 1, file, linenum, args, &err_code))
-				goto out;
-		}
-		else {
-			ha_alert("parsing [%s:%d] : '%s' only supports 'never', 'safe', 'aggressive', 'always'.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
+	if (*(args[3]) == 0 || strcmp(args[4], "len") != 0 || *(args[5]) == 0) {
+		memprintf(err, "'%s %s' expects 'header' <header_name> 'len' <len>.", args[0], args[1]);
+		return -1;
+	}
+
+	len = atol(args[5]);
+	if (len < 0 || len >= INT_MAX) {
+		memprintf(err, "'%s %s %s': invalid length '%s'.", args[0], args[1], args[2], args[5]);
+		return -1;
+	}
+
+	hdr = calloc(1, sizeof(*hdr));
+	if (!hdr)
+		goto alloc_error;
+
+	hdr->name = strdup(args[3]);
+	if (!hdr->name)
+		goto alloc_err_free_hdr;
+
+	hdr->namelen = strlen(args[3]);
+	hdr->len = len;
+	hdr->pool = create_pool("caphdr", hdr->len + 1, MEM_F_SHARED);
+	if (!hdr->pool)
+		goto alloc_err_free_name;
+
+	if (strcmp(args[1], "request") == 0) {
+		hdr->next = curpx->req_cap;
+		hdr->index = curpx->nb_req_cap++;
+		curpx->req_cap = hdr;
+		curpx->to_log |= LW_REQHDR;
+	}
+	else {
+		hdr->next = curpx->rsp_cap;
+		hdr->index = curpx->nb_rsp_cap++;
+		curpx->rsp_cap = hdr;
+		curpx->to_log |= LW_RSPHDR;
+	}
+	return 0;
+
+ alloc_err_free_name:
+	free(hdr->name);
+ alloc_err_free_hdr:
+	free(hdr);
+ alloc_error:
+	memprintf(err, "out of memory.");
+	return -1;
+}
+
+/* Parses the keywords which assign a log format expression to the proxy:
+ * "log-format", "log-format-sd", "error-log-format" and "unique-id-format".
+ */
+static int proxy_parse_logformat(char **args, int section_type, struct proxy *curpx,
+                                 const struct proxy *defpx, const char *file, int line,
+                                 char **err)
+{
+	struct lf_expr *lf;
+	char *str, *cfgfile;
+
+	if (!*(args[1])) {
+		memprintf(err, "%s expects an argument.", args[0]);
+		return -1;
+	}
+
+	if (*(args[2])) {
+		memprintf(err, "%s expects only one argument, don't forget to escape spaces!", args[0]);
+		return -1;
+	}
+
+	if (strcmp(args[0], "unique-id-format") == 0)
+		lf = &curpx->format_unique_id;
+	else if (strcmp(args[0], "log-format") == 0)
+		lf = &curpx->logformat;
+	else if (strcmp(args[0], "log-format-sd") == 0)
+		lf = &curpx->logformat_sd;
+	else if (strcmp(args[0], "error-log-format") == 0)
+		lf = &curpx->logformat_error;
+	else {
+		BUG_ON(1, "unhandled keyword in proxy_parse_logformat().");
+		return -1;
+	}
+
+	/* in a defaults section, warn about the format we're overriding, which
+	 * may have been set by an "option {tcp,http,https}log".
+	 */
+	if (lf->str && (curpx->cap & PR_CAP_DEF)) {
+		if (lf == &curpx->logformat)
+			ha_warning("parsing [%s:%d]: 'log-format' overrides previous '%s' in 'defaults' section.\n",
+				   file, line, proxy_logformat_origin(curpx));
+		else if (lf == &curpx->logformat_error)
+			ha_warning("parsing [%s:%d]: 'error-log-format' overrides previous 'error-log-format' in 'defaults' section.\n",
+				   file, line);
+	}
+
+	str = strdup(args[1]);
+	cfgfile = strdup(curpx->conf.args.file);
+	if (!str || !cfgfile) {
+		free(str);
+		free(cfgfile);
+		memprintf(err, "out of memory.");
+		return -1;
+	}
+
+	lf_expr_deinit(lf);
+	lf->str = str;
+	lf->conf.file = cfgfile;
+	lf->conf.line = curpx->conf.args.line;
+
+	/* all of them but "unique-id-format" are ignored in backends. Warn
+	 * about it here since we can still report the correct line number.
+	 */
+	if (lf != &curpx->format_unique_id &&
+	    !(curpx->cap & PR_CAP_DEF) && !(curpx->cap & PR_CAP_FE))
+		ha_warning("parsing [%s:%d] : backend '%s' : '%s' directive is ignored in backends.\n",
+			   file, line, curpx->id, args[0]);
+
+	return 0;
+}
+
+/* Parses the logging keywords "log", "log-tag" and "unique-id-header". */
+static int proxy_parse_log_opts(char **args, int section_type, struct proxy *curpx,
+                                const struct proxy *defpx, const char *file, int line,
+                                char **err)
+{
+	char *errmsg = NULL;
+
+	if (strcmp(args[0], "log") == 0) { /* "no log" or "log ..." */
+
+		if (!parse_logger(args, &curpx->loggers, (cfg_curr_kwm == KWM_NO), file, line, &errmsg)) {
+			memprintf(err, "%s : %s", args[0], errmsg);
+			goto fail;
 		}
 	}
-	else if (strcmp(args[0], "monitor") == 0) {
-		if (curproxy->cap & PR_CAP_DEF) {
-			ha_alert("parsing [%s:%d] : '%s' not allowed in 'defaults' section.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		if (warnifnotcap(curproxy, PR_CAP_FE, file, linenum, args[0], NULL))
-			err_code |= ERR_WARN;
-
-		if (strcmp(args[1], "fail") == 0) {
-			/* add a condition to fail monitor requests */
-			if (strcmp(args[2], "if") != 0 && strcmp(args[2], "unless") != 0) {
-				ha_alert("parsing [%s:%d] : '%s %s' requires either 'if' or 'unless' followed by a condition.\n",
-					 file, linenum, args[0], args[1]);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			}
-
-			if (warnif_misplaced_monitor(curproxy, file, linenum, args[0], args[1]))
-				err_code |= ERR_WARN;
-			if ((cond = build_acl_cond(file, linenum, &curproxy->acl, curproxy, (const char **)args + 2, &errmsg)) == NULL) {
-				ha_alert("parsing [%s:%d] : error detected while parsing a '%s %s' condition : %s.\n",
-					 file, linenum, args[0], args[1], errmsg);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			}
-			LIST_APPEND(&curproxy->mon_fail_cond, &cond->list);
-		}
-		else {
-			ha_alert("parsing [%s:%d] : '%s' only supports 'fail'.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-	}
-#ifdef USE_TPROXY
-	else if (strcmp(args[0], "transparent") == 0) {
-		/* enable transparent proxy connections */
-		curproxy->options |= PR_O_TRANSP;
-		if (alertif_too_many_args(0, file, linenum, args, &err_code))
-			goto out;
-		if (!deprecated_directives_allowed) {
-			ha_warning("parsing [%s:%d]: '%s' is deprecated in 3.3 and will be removed in 3.5. "
-			           "The modern way to do the same is to create a server with address 0.0.0.0. It is "
-			           "still possible to silence this warning by setting 'expose-deprecated-directives' "
-			           "in the 'global' section, but do not wait to fix your configuration!\n",
-			           file, linenum, args[0]);
-			err_code |= ERR_WARN;
-		}
-	}
-#endif
-	else if (strcmp(args[0], "maxconn") == 0) {  /* maxconn */
-		if (warnifnotcap(curproxy, PR_CAP_FE, file, linenum, args[0], " Maybe you want 'fullconn' instead ?"))
-			err_code |= ERR_WARN;
-
+	else if (strcmp(args[0], "log-tag") == 0) {  /* tag to report to syslog */
 		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' expects an integer argument.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
+			memprintf(err, "'%s' expects a tag for use in syslog.", args[0]);
+			goto fail;
 		}
-		curproxy->maxconn = atol(args[1]);
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
+
+		chunk_destroy(&curpx->log_tag);
+		chunk_initlen(&curpx->log_tag, strdup(args[1]), strlen(args[1]), strlen(args[1]));
+		if (b_orig(&curpx->log_tag) == NULL) {
+			chunk_destroy(&curpx->log_tag);
+			memprintf(err, "cannot allocate memory for '%s'.", args[0]);
+			goto fail;
+		}
 	}
-	else if (strcmp(args[0], "backlog") == 0) {  /* backlog */
-		if (warnifnotcap(curproxy, PR_CAP_FE, file, linenum, args[0], NULL))
-			err_code |= ERR_WARN;
+	else if (strcmp(args[0], "unique-id-header") == 0) {
+		char *name;
 
-		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' expects an integer argument.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
+		if (!*(args[1])) {
+			memprintf(err, "%s expects an argument.", args[0]);
+			goto fail;
 		}
-		curproxy->backlog = atol(args[1]);
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
+
+		name = strdup(args[1]);
+		if (!name) {
+			memprintf(err, "failed to allocate memory for '%s'.", args[0]);
+			goto fail;
+		}
+
+		istfree(&curpx->header_unique_id);
+		curpx->header_unique_id = ist(name);
 	}
-	else if (strcmp(args[0], "fullconn") == 0) {  /* fullconn */
-		if (warnifnotcap(curproxy, PR_CAP_BE, file, linenum, args[0], " Maybe you want 'maxconn' instead ?"))
-			err_code |= ERR_WARN;
-
-		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' expects an integer argument.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		curproxy->fullconn = atol(args[1]);
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
+	else {
+		BUG_ON(1, "unhandled keyword in proxy_parse_log_opts().");
+		goto fail;
 	}
-	else if (strcmp(args[0], "grace") == 0) {  /* grace time (ms) */
-		ha_alert("parsing [%s:%d]: the '%s' keyword is not supported any more since HAProxy version 2.5.\n",
-			   file, linenum, args[0]);
-		err_code |= ERR_ALERT | ERR_FATAL;
-		goto out;
-	}
-	else if (strcmp(args[0], "dispatch") == 0) {  /* dispatch address */
-		struct sockaddr_storage *sk;
-		int port1, port2;
 
-		if (curproxy->cap & PR_CAP_DEF) {
-			ha_alert("parsing [%s:%d] : '%s' not allowed in 'defaults' section.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		else if (warnifnotcap(curproxy, PR_CAP_BE, file, linenum, args[0], NULL))
-			err_code |= ERR_WARN;
+	return 0;
+ fail:
+	free(errmsg);
+	return -1;
+}
 
-		sk = str2sa_range(args[1], NULL, &port1, &port2, NULL, NULL, NULL,
-		                  &errmsg, NULL, NULL, NULL,
-		                  PA_O_RESOLVE | PA_O_PORT_OK | PA_O_PORT_MAND | PA_O_STREAM | PA_O_XPRT | PA_O_CONNECT);
-		if (!sk) {
-			ha_alert("parsing [%s:%d] : '%s' : %s\n", file, linenum, args[0], errmsg);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
+/* Parses the load-balancing keywords "balance", "hash-type" and
+ * "hash-balance-factor", which all require the backend capability.
+ */
+static int proxy_parse_balance(char **args, int section_type, struct proxy *curpx,
+                               const struct proxy *defpx, const char *file, int line,
+                               char **err)
+{
+	warnifnotcap(curpx, PR_CAP_BE, file, line, args[0], NULL);
 
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
+	if (strcmp(args[0], "balance") == 0) {  /* set balancing with optional algorithm */
+		char *errmsg = NULL;
 
-		if (!deprecated_directives_allowed) {
-			ha_warning("parsing [%s:%d]: '%s' is deprecated in 3.3 and will be removed in 3.5. "
-			           "The modern way to do the same is to create a server with the same address, and "
-				   "possibly to assign any extra server a weight of zero if any:\n"
-				   "    server dispatch %s\n"
-				   "Note that it is still possible to silence this warning by setting "
-				   "'expose-deprecated-directives' in the 'global' section, but do not wait to fix "
-				   "your configuration!\n",
-			           file, linenum, args[0], args[1]);
-			err_code |= ERR_WARN;
-		}
-
-		curproxy->dispatch_addr = *sk;
-		curproxy->options |= PR_O_DISPATCH;
-	}
-	else if (strcmp(args[0], "balance") == 0) {  /* set balancing with optional algorithm */
-		if (warnifnotcap(curproxy, PR_CAP_BE, file, linenum, args[0], NULL))
-			err_code |= ERR_WARN;
-
-		if (backend_parse_balance((const char **)args + 1, &errmsg, curproxy) < 0) {
-			ha_alert("parsing [%s:%d] : %s %s\n", file, linenum, args[0], errmsg);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
+		if (backend_parse_balance((const char **)args + 1, &errmsg, curpx) < 0) {
+			memprintf(err, "%s %s", args[0], errmsg);
+			free(errmsg);
+			return -1;
 		}
 	}
 	else if (strcmp(args[0], "hash-type") == 0) { /* set hashing method */
-		/**
+		/*
 		 * The syntax for hash-type config element is
 		 * hash-type {map-based|consistent} [[<algo>] avalanche]
 		 *
 		 * The default hash function is sdbm for map-based and sdbm+avalanche for consistent.
 		 */
-		curproxy->lbprm.algo &= ~(BE_LB_HASH_TYPE | BE_LB_HASH_FUNC | BE_LB_HASH_MOD);
-
-		if (warnifnotcap(curproxy, PR_CAP_BE, file, linenum, args[0], NULL))
-			err_code |= ERR_WARN;
+		curpx->lbprm.algo &= ~(BE_LB_HASH_TYPE | BE_LB_HASH_FUNC | BE_LB_HASH_MOD);
 
 		if (strcmp(args[1], "consistent") == 0) {	/* use consistent hashing */
-			curproxy->lbprm.algo |= BE_LB_HASH_CONS;
+			curpx->lbprm.algo |= BE_LB_HASH_CONS;
 		}
 		else if (strcmp(args[1], "map-based") == 0) {	/* use map-based hashing */
-			curproxy->lbprm.algo |= BE_LB_HASH_MAP;
+			curpx->lbprm.algo |= BE_LB_HASH_MAP;
 		}
 		else if (strcmp(args[1], "avalanche") == 0) {
-			ha_alert("parsing [%s:%d] : experimental feature '%s %s' is not supported anymore, please use '%s map-based sdbm avalanche' instead.\n", file, linenum, args[0], args[1], args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
+			memprintf(err, "experimental feature '%s %s' is not supported anymore, "
+				  "please use '%s map-based sdbm avalanche' instead.",
+				  args[0], args[1], args[0]);
+			return -1;
 		}
 		else {
-			ha_alert("parsing [%s:%d] : '%s' only supports 'consistent' and 'map-based'.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
+			memprintf(err, "'%s' only supports 'consistent' and 'map-based'.", args[0]);
+			return -1;
 		}
 
 		/* set the hash function to use */
 		if (!*args[2]) {
 			/* the default algo is sdbm */
-			curproxy->lbprm.algo |= BE_LB_HFCN_SDBM;
+			curpx->lbprm.algo |= BE_LB_HFCN_SDBM;
 
 			/* if consistent with no argument, then avalanche modifier is also applied */
-			if ((curproxy->lbprm.algo & BE_LB_HASH_TYPE) == BE_LB_HASH_CONS)
-				curproxy->lbprm.algo |= BE_LB_HMOD_AVAL;
+			if ((curpx->lbprm.algo & BE_LB_HASH_TYPE) == BE_LB_HASH_CONS)
+				curpx->lbprm.algo |= BE_LB_HMOD_AVAL;
 		} else {
 			/* set the hash function */
-			if (strcmp(args[2], "sdbm") == 0) {
-				curproxy->lbprm.algo |= BE_LB_HFCN_SDBM;
-			}
-			else if (strcmp(args[2], "djb2") == 0) {
-				curproxy->lbprm.algo |= BE_LB_HFCN_DJB2;
-			}
-			else if (strcmp(args[2], "wt6") == 0) {
-				curproxy->lbprm.algo |= BE_LB_HFCN_WT6;
-			}
-			else if (strcmp(args[2], "crc32") == 0) {
-				curproxy->lbprm.algo |= BE_LB_HFCN_CRC32;
-			}
-			else if (strcmp(args[2], "none") == 0) {
-				curproxy->lbprm.algo |= BE_LB_HFCN_NONE;
-			}
+			if (strcmp(args[2], "sdbm") == 0)
+				curpx->lbprm.algo |= BE_LB_HFCN_SDBM;
+			else if (strcmp(args[2], "djb2") == 0)
+				curpx->lbprm.algo |= BE_LB_HFCN_DJB2;
+			else if (strcmp(args[2], "wt6") == 0)
+				curpx->lbprm.algo |= BE_LB_HFCN_WT6;
+			else if (strcmp(args[2], "crc32") == 0)
+				curpx->lbprm.algo |= BE_LB_HFCN_CRC32;
+			else if (strcmp(args[2], "none") == 0)
+				curpx->lbprm.algo |= BE_LB_HFCN_NONE;
 			else {
-				ha_alert("parsing [%s:%d] : '%s' only supports 'sdbm', 'djb2', 'crc32', or 'wt6' hash functions.\n", file, linenum, args[0]);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
+				memprintf(err, "'%s' only supports 'sdbm', 'djb2', 'crc32', or 'wt6' hash functions.", args[0]);
+				return -1;
 			}
 
 			/* set the hash modifier */
-			if (strcmp(args[3], "avalanche") == 0) {
-				curproxy->lbprm.algo |= BE_LB_HMOD_AVAL;
-			}
+			if (strcmp(args[3], "avalanche") == 0)
+				curpx->lbprm.algo |= BE_LB_HMOD_AVAL;
 			else if (*args[3]) {
-				ha_alert("parsing [%s:%d] : '%s' only supports 'avalanche' as a modifier for hash functions.\n", file, linenum, args[0]);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
+				memprintf(err, "'%s' only supports 'avalanche' as a modifier for hash functions.", args[0]);
+				return -1;
 			}
 		}
 	}
 	else if (strcmp(args[0], "hash-balance-factor") == 0) {
 		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' expects an integer argument.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		curproxy->lbprm.hash_balance_factor = atol(args[1]);
-		if (curproxy->lbprm.hash_balance_factor != 0 && curproxy->lbprm.hash_balance_factor <= 100) {
-			ha_alert("parsing [%s:%d] : '%s' must be 0 or greater than 100.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-	}
-	else if (strcmp(args[0], "unique-id-format") == 0) {
-		if (!*(args[1])) {
-			ha_alert("parsing [%s:%d] : %s expects an argument.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		if (*(args[2])) {
-			ha_alert("parsing [%s:%d] : %s expects only one argument, don't forget to escape spaces!\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		lf_expr_deinit(&curproxy->format_unique_id);
-		curproxy->format_unique_id.str = strdup(args[1]);
-		if (!curproxy->format_unique_id.str)
-			goto alloc_error;
-		curproxy->format_unique_id.conf.file = strdup(curproxy->conf.args.file);
-		curproxy->format_unique_id.conf.line = curproxy->conf.args.line;
-	}
-
-	else if (strcmp(args[0], "unique-id-header") == 0) {
-		char *copy;
-		if (!*(args[1])) {
-			ha_alert("parsing [%s:%d] : %s expects an argument.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		copy = strdup(args[1]);
-		if (copy == NULL) {
-			ha_alert("parsing [%s:%d] : failed to allocate memory for unique-id-header\n", file, linenum);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
+			memprintf(err, "'%s' expects an integer argument.", args[0]);
+			return -1;
 		}
 
-		istfree(&curproxy->header_unique_id);
-		curproxy->header_unique_id = ist(copy);
-	}
-
-	else if (strcmp(args[0], "log-format") == 0) {
-		if (!*(args[1])) {
-			ha_alert("parsing [%s:%d] : %s expects an argument.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
+		curpx->lbprm.hash_balance_factor = atol(args[1]);
+		if (curpx->lbprm.hash_balance_factor != 0 && curpx->lbprm.hash_balance_factor <= 100) {
+			memprintf(err, "'%s' must be 0 or greater than 100.", args[0]);
+			return -1;
 		}
-		if (*(args[2])) {
-			ha_alert("parsing [%s:%d] : %s expects only one argument, don't forget to escape spaces!\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		if (curproxy->logformat.str && curproxy->cap & PR_CAP_DEF) {
-			char *oldlogformat = "log-format";
-
-			if (curproxy->logformat.str == default_http_log_format)
-				oldlogformat = "option httplog";
-			else if (curproxy->logformat.str == default_tcp_log_format)
-				oldlogformat = "option tcplog";
-			else if (curproxy->logformat.str == clf_tcp_log_format)
-				oldlogformat = "option tcplog clf";
-			else if (curproxy->logformat.str == clf_http_log_format)
-				oldlogformat = "option httplog clf";
-			else if (curproxy->logformat.str == default_https_log_format)
-				oldlogformat = "option httpslog";
-			ha_warning("parsing [%s:%d]: 'log-format' overrides previous '%s' in 'defaults' section.\n",
-				   file, linenum, oldlogformat);
-		}
-		lf_expr_deinit(&curproxy->logformat);
-		curproxy->logformat.str = strdup(args[1]);
-		if (!curproxy->logformat.str)
-			goto alloc_error;
-		curproxy->logformat.conf.file = strdup(curproxy->conf.args.file);
-		curproxy->logformat.conf.line = curproxy->conf.args.line;
-
-		/* get a chance to improve log-format error reporting by
-		 * reporting the correct line-number when possible.
-		 */
-		if (!(curproxy->cap & PR_CAP_DEF) && !(curproxy->cap & PR_CAP_FE)) {
-			ha_warning("parsing [%s:%d] : backend '%s' : 'log-format' directive is ignored in backends.\n",
-				   file, linenum, curproxy->id);
-			err_code |= ERR_WARN;
-		}
-	}
-	else if (strcmp(args[0], "log-format-sd") == 0) {
-		if (!*(args[1])) {
-			ha_alert("parsing [%s:%d] : %s expects an argument.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		if (*(args[2])) {
-			ha_alert("parsing [%s:%d] : %s expects only one argument, don't forget to escape spaces!\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		lf_expr_deinit(&curproxy->logformat_sd);
-		curproxy->logformat_sd.str = strdup(args[1]);
-		if (!curproxy->logformat_sd.str)
-			goto alloc_error;
-		curproxy->logformat_sd.conf.file = strdup(curproxy->conf.args.file);
-		curproxy->logformat_sd.conf.line = curproxy->conf.args.line;
-
-		/* get a chance to improve log-format-sd error reporting by
-		 * reporting the correct line-number when possible.
-		 */
-		if (!(curproxy->cap & PR_CAP_DEF) && !(curproxy->cap & PR_CAP_FE)) {
-			ha_warning("parsing [%s:%d] : backend '%s' : 'log-format-sd' directive is ignored in backends.\n",
-				   file, linenum, curproxy->id);
-			err_code |= ERR_WARN;
-		}
-	}
-	else if (strcmp(args[0], "error-log-format") == 0) {
-		if (!*(args[1])) {
-			ha_alert("parsing [%s:%d] : %s expects an argument.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		if (*(args[2])) {
-			ha_alert("parsing [%s:%d] : %s expects only one argument, don't forget to escape spaces!\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		if (curproxy->logformat_error.str && curproxy->cap & PR_CAP_DEF) {
-			ha_warning("parsing [%s:%d]: 'error-log-format' overrides previous 'error-log-format' in 'defaults' section.\n",
-				   file, linenum);
-		}
-		lf_expr_deinit(&curproxy->logformat_error);
-		curproxy->logformat_error.str = strdup(args[1]);
-		if (!curproxy->logformat_error.str)
-			goto alloc_error;
-
-		curproxy->logformat_error.conf.file = strdup(curproxy->conf.args.file);
-		curproxy->logformat_error.conf.line = curproxy->conf.args.line;;
-
-		/* get a chance to improve log-format error reporting by
-		 * reporting the correct line-number when possible.
-		 */
-		if (!(curproxy->cap & PR_CAP_DEF) && !(curproxy->cap & PR_CAP_FE)) {
-			ha_warning("parsing [%s:%d] : backend '%s' : 'error-log-format' directive is ignored in backends.\n",
-				   file, linenum, curproxy->id);
-			err_code |= ERR_WARN;
-		}
-	}
-	else if (strcmp(args[0], "log-tag") == 0) {  /* tag to report to syslog */
-		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' expects a tag for use in syslog.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		chunk_destroy(&curproxy->log_tag);
-		chunk_initlen(&curproxy->log_tag, strdup(args[1]), strlen(args[1]), strlen(args[1]));
-		if (b_orig(&curproxy->log_tag) == NULL) {
-			chunk_destroy(&curproxy->log_tag);
-			ha_alert("parsing [%s:%d]: cannot allocate memory for '%s'.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-	}
-	else if (strcmp(args[0], "log") == 0) { /* "no log" or "log ..." */
-		if (!parse_logger(args, &curproxy->loggers, (kwm == KWM_NO), file, linenum, &errmsg)) {
-			ha_alert("parsing [%s:%d] : %s : %s\n", file, linenum, args[0], errmsg);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-	}
-	else if (strcmp(args[0], "source") == 0) {  /* address to which we bind when connecting */
-		int cur_arg;
-		int port1, port2;
-		struct sockaddr_storage *sk;
-
-		if (warnifnotcap(curproxy, PR_CAP_BE, file, linenum, args[0], NULL))
-			err_code |= ERR_WARN;
-
-		if (!*args[1]) {
-			ha_alert("parsing [%s:%d] : '%s' expects <addr>[:<port>], and optionally '%s' <addr>, and '%s' <name>.\n",
-				 file, linenum, "source", "usesrc", "interface");
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		/* we must first clear any optional default setting */
-		curproxy->conn_src.opts &= ~CO_SRC_TPROXY_MASK;
-		ha_free(&curproxy->conn_src.iface_name);
-		curproxy->conn_src.iface_len = 0;
-
-		sk = str2sa_range(args[1], NULL, &port1, &port2, NULL, NULL, NULL,
-		                  &errmsg, NULL, NULL, NULL,
-		                  PA_O_RESOLVE | PA_O_PORT_OK | PA_O_STREAM | PA_O_CONNECT);
-		if (!sk) {
-			ha_alert("parsing [%s:%d] : '%s %s' : %s\n",
-				 file, linenum, args[0], args[1], errmsg);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		curproxy->conn_src.source_addr = *sk;
-		curproxy->conn_src.opts |= CO_SRC_BIND;
-
-		cur_arg = 2;
-		while (*(args[cur_arg])) {
-			if (strcmp(args[cur_arg], "usesrc") == 0) {  /* address to use outside */
-#if defined(CONFIG_HAP_TRANSPARENT)
-				if (!*args[cur_arg + 1]) {
-					ha_alert("parsing [%s:%d] : '%s' expects <addr>[:<port>], 'client', or 'clientip' as argument.\n",
-						 file, linenum, "usesrc");
-					err_code |= ERR_ALERT | ERR_FATAL;
-					goto out;
-				}
-
-				if (strcmp(args[cur_arg + 1], "client") == 0) {
-					curproxy->conn_src.opts &= ~CO_SRC_TPROXY_MASK;
-					curproxy->conn_src.opts |= CO_SRC_TPROXY_CLI;
-				} else if (strcmp(args[cur_arg + 1], "clientip") == 0) {
-					curproxy->conn_src.opts &= ~CO_SRC_TPROXY_MASK;
-					curproxy->conn_src.opts |= CO_SRC_TPROXY_CIP;
-				} else if (!strncmp(args[cur_arg + 1], "hdr_ip(", 7)) {
-					char *name, *end;
-
-					name = args[cur_arg+1] + 7;
-					while (isspace((unsigned char)*name))
-						name++;
-
-					end = name;
-					while (*end && !isspace((unsigned char)*end) && *end != ',' && *end != ')')
-						end++;
-
-					curproxy->conn_src.opts &= ~CO_SRC_TPROXY_MASK;
-					curproxy->conn_src.opts |= CO_SRC_TPROXY_DYN;
-					free(curproxy->conn_src.bind_hdr_name);
-					curproxy->conn_src.bind_hdr_name = calloc(1, end - name + 1);
-					if (!curproxy->conn_src.bind_hdr_name)
-						goto alloc_error;
-					curproxy->conn_src.bind_hdr_len = end - name;
-					memcpy(curproxy->conn_src.bind_hdr_name, name, end - name);
-					curproxy->conn_src.bind_hdr_name[end-name] = '\0';
-					curproxy->conn_src.bind_hdr_occ = -1;
-
-					/* now look for an occurrence number */
-					while (isspace((unsigned char)*end))
-						end++;
-					if (*end == ',') {
-						end++;
-						name = end;
-						if (*end == '-')
-							end++;
-						while (isdigit((unsigned char)*end))
-							end++;
-						curproxy->conn_src.bind_hdr_occ = strl2ic(name, end-name);
-					}
-
-					if (curproxy->conn_src.bind_hdr_occ < -MAX_HDR_HISTORY) {
-						ha_alert("parsing [%s:%d] : usesrc hdr_ip(name,num) does not support negative"
-							 " occurrences values smaller than %d.\n",
-							 file, linenum, MAX_HDR_HISTORY);
-						err_code |= ERR_ALERT | ERR_FATAL;
-						goto out;
-					}
-				} else {
-					struct sockaddr_storage *sk;
-
-					sk = str2sa_range(args[cur_arg + 1], NULL, &port1, &port2, NULL, NULL, NULL,
-					                  &errmsg, NULL, NULL, NULL,
-					                  PA_O_RESOLVE | PA_O_PORT_OK | PA_O_STREAM | PA_O_CONNECT);
-					if (!sk) {
-						ha_alert("parsing [%s:%d] : '%s %s' : %s\n",
-							 file, linenum, args[cur_arg], args[cur_arg+1], errmsg);
-						err_code |= ERR_ALERT | ERR_FATAL;
-						goto out;
-					}
-
-					curproxy->conn_src.tproxy_addr = *sk;
-					curproxy->conn_src.opts |= CO_SRC_TPROXY_ADDR;
-				}
-				global.last_checks |= LSTCHK_NETADM;
-#else	/* no TPROXY support */
-				ha_alert("parsing [%s:%d] : '%s' not allowed here because support for TPROXY was not compiled in.\n",
-					 file, linenum, "usesrc");
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-#endif
-				cur_arg += 2;
-				continue;
-			}
-
-			if (strcmp(args[cur_arg], "interface") == 0) { /* specifically bind to this interface */
-#ifdef SO_BINDTODEVICE
-				if (!*args[cur_arg + 1]) {
-					ha_alert("parsing [%s:%d] : '%s' : missing interface name.\n",
-						 file, linenum, args[0]);
-					err_code |= ERR_ALERT | ERR_FATAL;
-					goto out;
-				}
-				free(curproxy->conn_src.iface_name);
-				curproxy->conn_src.iface_name = strdup(args[cur_arg + 1]);
-				if (!curproxy->conn_src.iface_name)
-					goto alloc_error;
-				curproxy->conn_src.iface_len  = strlen(curproxy->conn_src.iface_name);
-				global.last_checks |= LSTCHK_NETADM;
-#else
-				ha_alert("parsing [%s:%d] : '%s' : '%s' option not implemented.\n",
-					 file, linenum, args[0], args[cur_arg]);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-#endif
-				cur_arg += 2;
-				continue;
-			}
-			ha_alert("parsing [%s:%d] : '%s' only supports optional keywords '%s' and '%s'.\n",
-				 file, linenum, args[0], "interface", "usesrc");
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-	}
-	else if (strcmp(args[0], "usesrc") == 0) {  /* address to use outside: needs "source" first */
-		ha_alert("parsing [%s:%d] : '%s' only allowed after a '%s' statement.\n",
-			 file, linenum, "usesrc", "source");
-		err_code |= ERR_ALERT | ERR_FATAL;
-		goto out;
-	}
-	else if (strcmp(args[0], "cliexp") == 0 || strcmp(args[0], "reqrep") == 0) {  /* replace request header from a regex */
-		ha_alert("parsing [%s:%d] : The '%s' directive is not supported anymore since HAProxy 2.1. "
-			 "Use 'http-request replace-path', 'http-request replace-uri' or 'http-request replace-header' instead.\n",
-			 file, linenum, args[0]);
-		err_code |= ERR_ALERT | ERR_FATAL;
-		goto out;
-	}
-	else if (strcmp(args[0], "reqdel") == 0) {  /* delete request header from a regex */
-		ha_alert("parsing [%s:%d] : The '%s' directive is not supported anymore since HAProxy 2.1. "
-			 "Use 'http-request del-header' instead.\n", file, linenum, args[0]);
-		err_code |= ERR_ALERT | ERR_FATAL;
-		goto out;
-	}
-	else if (strcmp(args[0], "reqdeny") == 0) {  /* deny a request if a header matches this regex */
-		ha_alert("parsing [%s:%d] : The '%s' not supported anymore since HAProxy 2.1. "
-			 "Use 'http-request deny' instead.\n", file, linenum, args[0]);
-		err_code |= ERR_ALERT | ERR_FATAL;
-		goto out;
-	}
-	else if (strcmp(args[0], "reqpass") == 0) {  /* pass this header without allowing or denying the request */
-		ha_alert("parsing [%s:%d] : The '%s' not supported anymore since HAProxy 2.1.\n", file, linenum, args[0]);
-		err_code |= ERR_ALERT | ERR_FATAL;
-		goto out;
-	}
-	else if (strcmp(args[0], "reqallow") == 0) {  /* allow a request if a header matches this regex */
-		ha_alert("parsing [%s:%d] : The '%s' directive is not supported anymore since HAProxy 2.1. "
-			 "Use 'http-request allow' instead.\n", file, linenum, args[0]);
-		err_code |= ERR_ALERT | ERR_FATAL;
-		goto out;
-	}
-	else if (strcmp(args[0], "reqtarpit") == 0) {  /* tarpit a request if a header matches this regex */
-		ha_alert("parsing [%s:%d] : The '%s' directive is not supported anymore since HAProxy 2.1. "
-			 "Use 'http-request tarpit' instead.\n", file, linenum, args[0]);
-		err_code |= ERR_ALERT | ERR_FATAL;
-		goto out;
-	}
-	else if (strcmp(args[0], "reqirep") == 0) {  /* replace request header from a regex, ignoring case */
-		ha_alert("parsing [%s:%d] : The '%s' directive is not supported anymore since HAProxy 2.1. "
-			 "Use 'http-request replace-header' instead.\n", file, linenum, args[0]);
-		err_code |= ERR_ALERT | ERR_FATAL;
-		goto out;
-	}
-	else if (strcmp(args[0], "reqidel") == 0) {  /* delete request header from a regex ignoring case */
-		ha_alert("parsing [%s:%d] : The '%s' directive is not supported anymore since HAProxy 2.1. "
-			 "Use 'http-request del-header' instead.\n", file, linenum, args[0]);
-		err_code |= ERR_ALERT | ERR_FATAL;
-		goto out;
-	}
-	else if (strcmp(args[0], "reqideny") == 0) {  /* deny a request if a header matches this regex ignoring case */
-		ha_alert("parsing [%s:%d] : The '%s' directive is not supported anymore since HAProxy 2.1. "
-			 "Use 'http-request deny' instead.\n", file, linenum, args[0]);
-		err_code |= ERR_ALERT | ERR_FATAL;
-		goto out;
-	}
-	else if (strcmp(args[0], "reqipass") == 0) {  /* pass this header without allowing or denying the request */
-		ha_alert("parsing [%s:%d] : The '%s' directive is not supported anymore since HAProxy 2.1.\n", file, linenum, args[0]);
-		err_code |= ERR_ALERT | ERR_FATAL;
-		goto out;
-	}
-	else if (strcmp(args[0], "reqiallow") == 0) {  /* allow a request if a header matches this regex ignoring case */
-		ha_alert("parsing [%s:%d] : The '%s' directive is not supported anymore since HAProxy 2.1. "
-			 "Use 'http-request allow' instead.\n", file, linenum, args[0]);
-		err_code |= ERR_ALERT | ERR_FATAL;
-		goto out;
-	}
-	else if (strcmp(args[0], "reqitarpit") == 0) {  /* tarpit a request if a header matches this regex ignoring case */
-		ha_alert("parsing [%s:%d] : The '%s' directive is not supported anymore since HAProxy 2.1. "
-			 "Use 'http-request tarpit' instead.\n", file, linenum, args[0]);
-		err_code |= ERR_ALERT | ERR_FATAL;
-		goto out;
-	}
-	else if (strcmp(args[0], "reqadd") == 0) {  /* add request header */
-	       ha_alert("parsing [%s:%d] : The '%s' directive is not supported anymore since HAProxy 2.1. "
-			"Use 'http-request add-header' instead.\n", file, linenum, args[0]);
-		err_code |= ERR_ALERT | ERR_FATAL;
-		goto out;
-	}
-	else if (strcmp(args[0], "srvexp") == 0 || strcmp(args[0], "rsprep") == 0) {  /* replace response header from a regex */
-	       ha_alert("parsing [%s:%d] : The '%s' directive is not supported anymore since HAProxy 2.1. "
-			"Use 'http-response replace-header' instead.\n", file, linenum, args[0]);
-		err_code |= ERR_ALERT | ERR_FATAL;
-		goto out;
-	}
-	else if (strcmp(args[0], "rspdel") == 0) {  /* delete response header from a regex */
-	       ha_alert("parsing [%s:%d] : The '%s' directive is not supported anymore since HAProxy 2.1. "
-			"Use 'http-response del-header' .\n", file, linenum, args[0]);
-		err_code |= ERR_ALERT | ERR_FATAL;
-		goto out;
-	}
-	else if (strcmp(args[0], "rspdeny") == 0) {  /* block response header from a regex */
-	       ha_alert("parsing [%s:%d] : The '%s' directive is not supported anymore since HAProxy 2.1. "
-			"Use 'http-response deny' instead.\n", file, linenum, args[0]);
-		err_code |= ERR_ALERT | ERR_FATAL;
-		goto out;
-	}
-	else if (strcmp(args[0], "rspirep") == 0) {  /* replace response header from a regex ignoring case */
-	       ha_alert("parsing [%s:%d] : The '%s' directive is not supported anymore since HAProxy 2.1. "
-			"Use 'http-response replace-header' instead.\n", file, linenum, args[0]);
-		err_code |= ERR_ALERT | ERR_FATAL;
-		goto out;
-	}
-	else if (strcmp(args[0], "rspidel") == 0) {  /* delete response header from a regex ignoring case */
-	       ha_alert("parsing [%s:%d] : The '%s' directive is not supported anymore since HAProxy 2.1. "
-			"Use 'http-response del-header' instead.\n", file, linenum, args[0]);
-		err_code |= ERR_ALERT | ERR_FATAL;
-		goto out;
-	}
-	else if (strcmp(args[0], "rspideny") == 0) {  /* block response header from a regex ignoring case */
-	       ha_alert("parsing [%s:%d] : The '%s' directive is not supported anymore since HAProxy 2.1. "
-			"Use 'http-response deny' instead.\n", file, linenum, args[0]);
-		err_code |= ERR_ALERT | ERR_FATAL;
-		goto out;
-	}
-	else if (strcmp(args[0], "rspadd") == 0) {  /* add response header */
-	       ha_alert("parsing [%s:%d] : The '%s' directive is not supported anymore since HAProxy 2.1. "
-			"Use 'http-response add-header' instead.\n", file, linenum, args[0]);
-		err_code |= ERR_ALERT | ERR_FATAL;
-		goto out;
 	}
 	else {
-		struct cfg_kw_list *kwl;
-		const char *best;
-		int index;
+		BUG_ON(1, "unhandled keyword in proxy_parse_balance().");
+		return -1;
+	}
 
-		list_for_each_entry(kwl, &cfg_keywords.list, list) {
-			for (index = 0; kwl->kw[index].kw != NULL; index++) {
-				if (kwl->kw[index].section != CFG_LISTEN)
-					continue;
-				if (strcmp(kwl->kw[index].kw, args[0]) == 0) {
-					if (check_kw_experimental(&kwl->kw[index], file, linenum, &errmsg)) {
-						ha_alert("%s\n", errmsg);
-						err_code |= ERR_ALERT | ERR_FATAL;
-						goto out;
-					}
+	return 0;
+}
 
-					/* prepare error message just in case */
-					rc = kwl->kw[index].parse(args, CFG_LISTEN, curproxy, curr_defproxy, file, linenum, &errmsg);
-					if (rc < 0) {
-						if (errmsg)
-							ha_alert("parsing [%s:%d] : %s\n", file, linenum, errmsg);
-						err_code |= ERR_ALERT | ERR_FATAL;
-						goto out;
-					}
-					else if (rc > 0) {
-						if (errmsg)
-							ha_warning("parsing [%s:%d] : %s\n", file, linenum, errmsg);
-						err_code |= ERR_WARN;
-						goto out;
-					}
-					goto out;
+/* Parses the "source" keyword, which sets the address to bind to when
+ * connecting to a server, as well as the "usesrc" keyword which is only valid
+ * as an argument to the former.
+ */
+static int proxy_parse_source(char **args, int section_type, struct proxy *curpx,
+                              const struct proxy *defpx, const char *file, int line,
+                              char **err)
+{
+	struct sockaddr_storage *sk;
+	char *errmsg = NULL;
+	int port1, port2;
+	int cur_arg;
+
+	if (strcmp(args[0], "usesrc") == 0) {  /* address to use outside: needs "source" first */
+		memprintf(err, "'%s' only allowed after a '%s' statement.", "usesrc", "source");
+		goto fail;
+	}
+
+	warnifnotcap(curpx, PR_CAP_BE, file, line, args[0], NULL);
+
+	if (!*args[1]) {
+		memprintf(err, "'%s' expects <addr>[:<port>], and optionally '%s' <addr>, and '%s' <name>.",
+			  "source", "usesrc", "interface");
+		goto fail;
+	}
+
+	/* we must first clear any optional default setting */
+	curpx->conn_src.opts &= ~CO_SRC_TPROXY_MASK;
+	ha_free(&curpx->conn_src.iface_name);
+	curpx->conn_src.iface_len = 0;
+
+	sk = str2sa_range(args[1], NULL, &port1, &port2, NULL, NULL, NULL,
+			  &errmsg, NULL, NULL, NULL,
+			  PA_O_RESOLVE | PA_O_PORT_OK | PA_O_STREAM | PA_O_CONNECT);
+	if (!sk) {
+		memprintf(err, "'%s %s' : %s", args[0], args[1], errmsg);
+		goto fail;
+	}
+
+	curpx->conn_src.source_addr = *sk;
+	curpx->conn_src.opts |= CO_SRC_BIND;
+
+	for (cur_arg = 2; *(args[cur_arg]); cur_arg += 2) {
+		if (strcmp(args[cur_arg], "usesrc") == 0) {  /* address to use outside */
+#if defined(CONFIG_HAP_TRANSPARENT)
+			if (!*args[cur_arg + 1]) {
+				memprintf(err, "'%s' expects <addr>[:<port>], 'client', or 'clientip' as argument.", "usesrc");
+				goto fail;
+			}
+
+			if (strcmp(args[cur_arg + 1], "client") == 0) {
+				curpx->conn_src.opts &= ~CO_SRC_TPROXY_MASK;
+				curpx->conn_src.opts |= CO_SRC_TPROXY_CLI;
+			} else if (strcmp(args[cur_arg + 1], "clientip") == 0) {
+				curpx->conn_src.opts &= ~CO_SRC_TPROXY_MASK;
+				curpx->conn_src.opts |= CO_SRC_TPROXY_CIP;
+			} else if (!strncmp(args[cur_arg + 1], "hdr_ip(", 7)) {
+				char *name, *end;
+				char *hdr_name;
+
+				name = args[cur_arg+1] + 7;
+				while (isspace((unsigned char)*name))
+					name++;
+
+				end = name;
+				while (*end && !isspace((unsigned char)*end) && *end != ',' && *end != ')')
+					end++;
+
+				hdr_name = calloc(1, end - name + 1);
+				if (!hdr_name) {
+					memprintf(err, "out of memory.");
+					goto fail;
+				}
+
+				curpx->conn_src.opts &= ~CO_SRC_TPROXY_MASK;
+				curpx->conn_src.opts |= CO_SRC_TPROXY_DYN;
+				free(curpx->conn_src.bind_hdr_name);
+				curpx->conn_src.bind_hdr_name = hdr_name;
+				curpx->conn_src.bind_hdr_len = end - name;
+				memcpy(hdr_name, name, end - name);
+				hdr_name[end - name] = '\0';
+				curpx->conn_src.bind_hdr_occ = -1;
+
+				/* now look for an occurrence number */
+				while (isspace((unsigned char)*end))
+					end++;
+				if (*end == ',') {
+					end++;
+					name = end;
+					if (*end == '-')
+						end++;
+					while (isdigit((unsigned char)*end))
+						end++;
+					curpx->conn_src.bind_hdr_occ = strl2ic(name, end-name);
+				}
+
+				if (curpx->conn_src.bind_hdr_occ < -MAX_HDR_HISTORY) {
+					memprintf(err, "usesrc hdr_ip(name,num) does not support negative"
+						  " occurrences values smaller than %d.", MAX_HDR_HISTORY);
+					goto fail;
+				}
+			} else {
+				sk = str2sa_range(args[cur_arg + 1], NULL, &port1, &port2, NULL, NULL, NULL,
+						  &errmsg, NULL, NULL, NULL,
+						  PA_O_RESOLVE | PA_O_PORT_OK | PA_O_STREAM | PA_O_CONNECT);
+				if (!sk) {
+					memprintf(err, "'%s %s' : %s", args[cur_arg], args[cur_arg+1], errmsg);
+					goto fail;
+				}
+
+				curpx->conn_src.tproxy_addr = *sk;
+				curpx->conn_src.opts |= CO_SRC_TPROXY_ADDR;
+			}
+			global.last_checks |= LSTCHK_NETADM;
+#else	/* no TPROXY support */
+			memprintf(err, "'%s' not allowed here because support for TPROXY was not compiled in.", "usesrc");
+			goto fail;
+#endif
+		}
+		else if (strcmp(args[cur_arg], "interface") == 0) { /* specifically bind to this interface */
+#ifdef SO_BINDTODEVICE
+			char *name;
+
+			if (!*args[cur_arg + 1]) {
+				memprintf(err, "'%s' : missing interface name.", args[0]);
+				goto fail;
+			}
+
+			name = strdup(args[cur_arg + 1]);
+			if (!name) {
+				memprintf(err, "out of memory.");
+				goto fail;
+			}
+
+			free(curpx->conn_src.iface_name);
+			curpx->conn_src.iface_name = name;
+			curpx->conn_src.iface_len  = strlen(name);
+			global.last_checks |= LSTCHK_NETADM;
+#else
+			memprintf(err, "'%s' : '%s' option not implemented.", args[0], args[cur_arg]);
+			goto fail;
+#endif
+		}
+		else {
+			memprintf(err, "'%s' only supports optional keywords '%s' and '%s'.",
+				  args[0], "interface", "usesrc");
+			goto fail;
+		}
+	}
+
+	return 0;
+ fail:
+	free(errmsg);
+	return -1;
+}
+
+/* Parses the backend and server selection keywords "default_backend",
+ * "use_backend" and "use-server".
+ */
+static int proxy_parse_use_backend(char **args, int section_type, struct proxy *curpx,
+                                   const struct proxy *defpx, const char *file, int line,
+                                   char **err)
+{
+	struct acl_cond *cond = NULL;
+	char *errmsg = NULL;
+	char *name = NULL;
+	char *cfgfile = NULL;
+
+	if (strcmp(args[0], "default_backend") == 0) {
+		warnifnotcap(curpx, PR_CAP_FE, file, line, args[0], NULL);
+
+		if (too_many_args_idx(1, 0, args, err, NULL))
+			goto fail;
+
+		if (*(args[1]) == 0) {
+			memprintf(err, "'%s' expects a backend name.", args[0]);
+			goto fail;
+		}
+
+		name = strdup(args[1]);
+		if (!name)
+			goto alloc_error;
+
+		free(curpx->defbe.name);
+		curpx->defbe.name = name;
+
+		return 0;
+	}
+
+	if (curpx->cap & PR_CAP_DEF) {
+		memprintf(err, "'%s' not allowed in 'defaults' section.", args[0]);
+		goto fail;
+	}
+
+	if (strcmp(args[0], "use_backend") == 0) {
+		struct switching_rule *rule;
+
+		warnifnotcap(curpx, PR_CAP_FE, file, line, args[0], NULL);
+
+		if (*(args[1]) == 0) {
+			memprintf(err, "'%s' expects a backend name.", args[0]);
+			goto fail;
+		}
+
+		if (strcmp(args[2], "if") == 0 || strcmp(args[2], "unless") == 0) {
+			cond = build_acl_cond(file, line, &curpx->acl, curpx, (const char **)args + 2, &errmsg);
+			if (!cond) {
+				memprintf(err, "error detected while parsing switching rule : %s.", errmsg);
+				goto fail;
+			}
+
+			if (warnif_cond_conflicts(cond, SMP_VAL_FE_SET_BCK, &errmsg))
+				ha_warning("parsing [%s:%d] : '%s'.\n", file, line, errmsg);
+			ha_free(&errmsg);
+		}
+		else if (*args[2]) {
+			memprintf(err, "unexpected keyword '%s' after switching rule, only 'if' and 'unless' are allowed.",
+				  args[2]);
+			goto fail;
+		}
+
+		name = strdup(args[1]);
+		cfgfile = strdup(file);
+		rule = calloc(1, sizeof(*rule));
+		if (!name || !cfgfile || !rule) {
+			free(rule);
+			goto alloc_error;
+		}
+
+		rule->cond = cond;
+		rule->be.name = name;
+		rule->file = cfgfile;
+		rule->line = line;
+		LIST_INIT(&rule->list);
+		LIST_APPEND(&curpx->switching_rules, &rule->list);
+	}
+	else if (strcmp(args[0], "use-server") == 0) {
+		struct server_rule *rule;
+
+		warnifnotcap(curpx, PR_CAP_BE, file, line, args[0], NULL);
+
+		if (*(args[1]) == 0) {
+			memprintf(err, "'%s' expects a server name.", args[0]);
+			goto fail;
+		}
+
+		if (strcmp(args[2], "if") != 0 && strcmp(args[2], "unless") != 0) {
+			memprintf(err, "'%s' requires either 'if' or 'unless' followed by a condition.", args[0]);
+			goto fail;
+		}
+
+		cond = build_acl_cond(file, line, &curpx->acl, curpx, (const char **)args + 2, &errmsg);
+		if (!cond) {
+			memprintf(err, "error detected while parsing switching rule : %s.", errmsg);
+			goto fail;
+		}
+
+		if (warnif_cond_conflicts(cond, SMP_VAL_BE_SET_SRV, &errmsg))
+			ha_warning("parsing [%s:%d] : '%s'.\n", file, line, errmsg);
+		ha_free(&errmsg);
+
+		name = strdup(args[1]);
+		cfgfile = strdup(file);
+		rule = calloc(1, sizeof(*rule));
+		if (!name || !cfgfile || !rule) {
+			free(rule);
+			goto alloc_error;
+		}
+
+		rule->cond = cond;
+		rule->srv.name = name;
+		rule->file = cfgfile;
+		rule->line = line;
+		LIST_INIT(&rule->list);
+		LIST_APPEND(&curpx->server_rules, &rule->list);
+		curpx->be_req_ana |= AN_REQ_SRV_RULES;
+	}
+	else {
+		BUG_ON(1, "unhandled keyword in proxy_parse_use_backend().");
+		goto fail;
+	}
+
+	return 0;
+
+ alloc_error:
+	free_acl_cond(cond);
+	free(name);
+	free(cfgfile);
+	memprintf(err, "out of memory.");
+ fail:
+	free(errmsg);
+	return -1;
+}
+
+/* Parses the HTTP rule sets "http-request", "http-response" and
+ * "http-after-response".
+ */
+static int proxy_parse_http_rules(char **args, int section_type, struct proxy *curpx,
+                                  const struct proxy *defpx, const char *file, int line,
+                                  char **err)
+{
+	struct act_rule *(*parse_cond)(const char **args, const char *file, int linenum, struct proxy *px);
+	struct list *rules;
+	struct act_rule *rule;
+	char *errmsg = NULL;
+	int fe_where, be_where;
+	int where = 0;
+
+	if (strcmp(args[0], "http-request") == 0) {
+		rules      = &curpx->http_req_rules;
+		parse_cond = parse_http_req_cond;
+		fe_where   = SMP_VAL_FE_HRQ_HDR;
+		be_where   = SMP_VAL_BE_HRQ_HDR;
+	}
+	else if (strcmp(args[0], "http-response") == 0) {
+		rules      = &curpx->http_res_rules;
+		parse_cond = parse_http_res_cond;
+		fe_where   = SMP_VAL_FE_HRS_HDR;
+		be_where   = SMP_VAL_BE_HRS_HDR;
+	}
+	else if (strcmp(args[0], "http-after-response") == 0) {
+		rules      = &curpx->http_after_res_rules;
+		parse_cond = parse_http_after_res_cond;
+		fe_where   = SMP_VAL_FE_HRS_HDR;
+		be_where   = SMP_VAL_BE_HRS_HDR;
+	}
+	else {
+		BUG_ON(1, "unhandled keyword in proxy_parse_http_rules().");
+		goto fail;
+	}
+
+	if ((curpx->cap & PR_CAP_DEF) && strlen(curpx->id) == 0) {
+		memprintf(err, "'%s' not allowed in anonymous 'defaults' section.", args[0]);
+		goto fail;
+	}
+
+	if (!LIST_ISEMPTY(rules) &&
+	    !LIST_PREV(rules, struct act_rule *, list)->cond &&
+	    (LIST_PREV(rules, struct act_rule *, list)->flags & ACT_FLAG_FINAL))
+		ha_warning("parsing [%s:%d]: previous '%s' action is final and has no condition attached, further entries are NOOP.\n",
+		           file, line, args[0]);
+
+	rule = parse_cond((const char **)args + 1, file, line, curpx);
+	if (!rule) {
+		/* the error was already reported by the action parser */
+		goto fail;
+	}
+
+	if (rules == &curpx->http_req_rules)
+		warnif_misplaced_http_req(curpx, file, line, args[0], NULL);
+
+	if (curpx->cap & PR_CAP_FE)
+		where |= fe_where;
+	if (curpx->cap & PR_CAP_BE)
+		where |= be_where;
+
+	if (warnif_cond_conflicts(rule->cond, where, &errmsg))
+		ha_warning("parsing [%s:%d] : '%s'.\n", file, line, errmsg);
+	ha_free(&errmsg);
+
+	LIST_APPEND(rules, &rule->list);
+
+	return 0;
+ fail:
+	ha_free(&errmsg);
+	return -1;
+}
+
+/* Parses the "redirect" keyword, which adds a redirect rule. */
+static int proxy_parse_redirect(char **args, int section_type, struct proxy *curpx,
+                                const struct proxy *defpx, const char *file, int line,
+                                char **err)
+{
+	struct redirect_rule *rule;
+	char *errmsg = NULL;
+	int where = 0;
+
+	if (curpx->cap & PR_CAP_DEF) {
+		memprintf(err, "'%s' not allowed in 'defaults' section.", args[0]);
+		goto fail;
+	}
+
+	rule = http_parse_redirect_rule(file, line, curpx, (const char **)args + 1, &errmsg, 0, 0);
+	if (!rule) {
+		memprintf(err, "error detected in %s '%s' while parsing redirect rule : %s.",
+			  proxy_type_str(curpx), curpx->id, errmsg);
+		goto fail;
+	}
+
+	LIST_APPEND(&curpx->redirect_rules, &rule->list);
+	warnif_misplaced_redirect(curpx, file, line, args[0], NULL);
+
+	if (curpx->cap & PR_CAP_FE)
+		where |= SMP_VAL_FE_HRQ_HDR;
+	if (curpx->cap & PR_CAP_BE)
+		where |= SMP_VAL_BE_HRQ_HDR;
+
+	if (warnif_cond_conflicts(rule->cond, where, &errmsg))
+		ha_warning("parsing [%s:%d] : '%s'.\n", file, line, errmsg);
+	ha_free(&errmsg);
+
+	return 0;
+ fail:
+	ha_free(&errmsg);
+	return -1;
+}
+
+/* Parses "stick-table" */
+static int proxy_parse_stick_table(char **args, int section_type, struct proxy *curpx,
+                                   const struct proxy *defpx, const char *file, int line,
+                                   char **err)
+{
+	struct stktable *other;
+	int ret;
+
+	if (curpx->cap & PR_CAP_DEF) {
+		memprintf(err, "'%s' is not supported in 'defaults' section.", args[0]);
+		goto fail;
+	}
+
+	other = stktable_find_by_name(curpx->id);
+	if (other) {
+		memprintf(err, "stick-table name '%s' conflicts with table declared in %s '%s' at %s:%d.",
+			  curpx->id,
+			  other->proxy ? proxy_cap_str(other->proxy->cap) : "peers",
+			  other->proxy ? other->id : other->peers.p->id,
+			  other->conf.file, other->conf.line);
+		goto fail;
+	}
+
+	curpx->table = calloc(1, sizeof *curpx->table);
+	if (!curpx->table) {
+		memprintf(err, "'%s %s' : memory allocation failed", args[0], args[1]);
+		goto fail;
+	}
+
+	/* the messages are emitted by parse_stick_table() itself */
+	ret = parse_stick_table(file, line, args, curpx->table, curpx->id, curpx->id, NULL);
+	if (ret & ERR_FATAL) {
+		ha_free(&curpx->table);
+		goto fail;
+	}
+
+	/* Store the proxy in the stick-table. */
+	curpx->table->proxy = curpx;
+
+	stktable_store_name(curpx->table);
+	curpx->table->next = stktables_list;
+	stktables_list = curpx->table;
+
+	/* Add this proxy to the list of proxies which refer to its stick-table. */
+	if (curpx->table->proxies_list != curpx) {
+		curpx->next_stkt_ref = curpx->table->proxies_list;
+		curpx->table->proxies_list = curpx;
+	}
+	return 0;
+ fail:
+	return -1;
+}
+
+/* Parses "stick" rules */
+static int proxy_parse_stick(char **args, int section_type, struct proxy *curpx,
+                             const struct proxy *defpx, const char *file, int line,
+                             char **err)
+{
+	struct sample_expr *expr = NULL;
+	struct acl_cond *cond = NULL;
+	struct sticking_rule *rule;
+	const char *name = NULL;
+	char *errmsg = NULL;
+	int myidx = 0;
+	int flags;
+
+	if (curpx->cap & PR_CAP_DEF) {
+		memprintf(err, "'%s' is not supported in 'defaults' section.", args[0]);
+		goto fail;
+	}
+
+	if (warnifnotcap(curpx, PR_CAP_BE, file, line, args[0], NULL))
+		return 0;
+
+	myidx++;
+	if ((strcmp(args[myidx], "store") == 0) ||
+	    (strcmp(args[myidx], "store-request") == 0)) {
+		myidx++;
+		flags = STK_IS_STORE;
+	}
+	else if (strcmp(args[myidx], "store-response") == 0) {
+		myidx++;
+		flags = STK_IS_STORE | STK_ON_RSP;
+	}
+	else if (strcmp(args[myidx], "match") == 0) {
+		myidx++;
+		flags = STK_IS_MATCH;
+	}
+	else if (strcmp(args[myidx], "on") == 0) {
+		myidx++;
+		flags = STK_IS_MATCH | STK_IS_STORE;
+	}
+	else {
+		memprintf(err, "'%s' expects 'on', 'match', or 'store'.", args[0]);
+		goto fail;
+	}
+
+	if (*(args[myidx]) == 0) {
+		memprintf(err, "'%s' expects a fetch method.", args[0]);
+		goto fail;
+	}
+
+	curpx->conf.args.ctx = ARGC_STK;
+	expr = sample_parse_expr(args, &myidx, file, line, &errmsg, &curpx->conf.args, NULL);
+	if (!expr) {
+		memprintf(err, "'%s': %s", args[0], errmsg);
+		goto fail;
+	}
+
+	if (flags & STK_ON_RSP) {
+		if (!(expr->fetch->val & SMP_VAL_BE_STO_RUL)) {
+			memprintf(err, "'%s': fetch method '%s' extracts information from '%s', none of which is available for 'store-response'.",
+				  args[0], expr->fetch->kw, sample_src_names(expr->fetch->use));
+			goto fail;
+		}
+	} else {
+		if (!(expr->fetch->val & SMP_VAL_BE_SET_SRV)) {
+			memprintf(err, "'%s': fetch method '%s' extracts information from '%s', none of which is available during request.",
+				  args[0], expr->fetch->kw, sample_src_names(expr->fetch->use));
+			goto fail;
+		}
+	}
+
+	/* check if we need to allocate an http_txn struct for HTTP parsing */
+	curpx->http_needed |= !!(expr->fetch->use & SMP_USE_HTTP_ANY);
+
+	if (strcmp(args[myidx], "table") == 0) {
+		myidx++;
+		name = args[myidx++];
+	}
+
+	if (strcmp(args[myidx], "if") == 0 || strcmp(args[myidx], "unless") == 0) {
+		cond = build_acl_cond(file, line, &curpx->acl, curpx, (const char **)args + myidx, &errmsg);
+		if (!cond) {
+			memprintf(err, "'%s': error detected while parsing sticking condition : %s.",
+				  args[0], errmsg);
+			goto fail;
+		}
+	}
+	else if (*(args[myidx])) {
+		memprintf(err, "'%s': unknown keyword '%s'.", args[0], args[myidx]);
+		goto fail;
+	}
+
+	if (warnif_cond_conflicts(cond, (flags & STK_ON_RSP) ? SMP_VAL_BE_STO_RUL : SMP_VAL_BE_SET_SRV, &errmsg))
+		ha_warning("parsing [%s:%d] : '%s'.\n", file, line, errmsg);
+	ha_free(&errmsg);
+
+	rule = calloc(1, sizeof(*rule));
+	if (!rule) {
+		memprintf(err, "out of memory.");
+		goto fail;
+	}
+
+	rule->cond = cond;
+	rule->expr = expr;
+	rule->flags = flags;
+	rule->table.name = name ? strdup(name) : NULL;
+	LIST_INIT(&rule->list);
+	if (flags & STK_ON_RSP)
+		LIST_APPEND(&curpx->storersp_rules, &rule->list);
+	else
+		LIST_APPEND(&curpx->sticking_rules, &rule->list);
+
+	return 0;
+ fail:
+	free(errmsg);
+	free_acl_cond(cond);
+	free(expr);
+	return -1;
+}
+
+/* Parses the "cookie" keyword, which configures the cookie-based
+ * persistence.
+ */
+static int proxy_parse_cookie(char **args, int section_type, struct proxy *curpx,
+                              const struct proxy *defpx, const char *file, int line,
+                              char **err)
+{
+	const char *errptr;
+	char *name;
+	int cur_arg;
+
+	warnifnotcap(curpx, PR_CAP_BE, file, line, args[0], NULL);
+
+	if (*(args[1]) == 0) {
+		memprintf(err, "'%s' expects <cookie_name> as argument.", args[0]);
+		goto fail;
+	}
+
+	name = strdup(args[1]);
+	if (!name)
+		goto alloc_error;
+
+	curpx->ck_opts = 0;
+	curpx->cookie_maxidle = curpx->cookie_maxlife = 0;
+	ha_free(&curpx->cookie_domain);
+	free(curpx->cookie_name);
+	curpx->cookie_name = name;
+	curpx->cookie_len = strlen(name);
+
+	for (cur_arg = 2; *(args[cur_arg]); cur_arg++) {
+		if (strcmp(args[cur_arg], "rewrite") == 0) {
+			curpx->ck_opts |= PR_CK_RW;
+		}
+		else if (strcmp(args[cur_arg], "indirect") == 0) {
+			curpx->ck_opts |= PR_CK_IND;
+		}
+		else if (strcmp(args[cur_arg], "insert") == 0) {
+			curpx->ck_opts |= PR_CK_INS;
+		}
+		else if (strcmp(args[cur_arg], "nocache") == 0) {
+			curpx->ck_opts |= PR_CK_NOC;
+		}
+		else if (strcmp(args[cur_arg], "postonly") == 0) {
+			curpx->ck_opts |= PR_CK_POST;
+		}
+		else if (strcmp(args[cur_arg], "preserve") == 0) {
+			curpx->ck_opts |= PR_CK_PSV;
+		}
+		else if (strcmp(args[cur_arg], "prefix") == 0) {
+			curpx->ck_opts |= PR_CK_PFX;
+		}
+		else if (strcmp(args[cur_arg], "httponly") == 0) {
+			curpx->ck_opts |= PR_CK_HTTPONLY;
+		}
+		else if (strcmp(args[cur_arg], "secure") == 0) {
+			curpx->ck_opts |= PR_CK_SECURE;
+		}
+		else if (strcmp(args[cur_arg], "dynamic") == 0) { /* Dynamic persistent cookies secret key */
+			curpx->ck_opts |= PR_CK_DYNAMIC;
+		}
+		else if (strcmp(args[cur_arg], "domain") == 0) {
+			if (!*args[cur_arg + 1]) {
+				memprintf(err, "'%s' expects <domain> as argument.", args[cur_arg]);
+				goto fail;
+			}
+
+			if (!strchr(args[cur_arg + 1], '.')) {
+				/* rfc6265, 5.2.3 The Domain Attribute */
+				ha_warning("parsing [%s:%d]: domain '%s' contains no embedded dot,"
+					   " this configuration may not work properly (see RFC6265#5.2.3).\n",
+					   file, line, args[cur_arg + 1]);
+			}
+
+			errptr = invalid_domainchar(args[cur_arg + 1]);
+			if (errptr) {
+				memprintf(err, "character '%c' is not permitted in domain name '%s'.",
+					  *errptr, args[cur_arg + 1]);
+				goto fail;
+			}
+
+			if (!curpx->cookie_domain)
+				curpx->cookie_domain = strdup(args[cur_arg + 1]);
+			else {
+				/* one domain was already specified, add another one by
+				 * building the string which will be returned along with
+				 * the cookie.
+				 */
+				memprintf(&curpx->cookie_domain, "%s; domain=%s", curpx->cookie_domain, args[cur_arg+1]);
+			}
+
+			if (!curpx->cookie_domain)
+				goto alloc_error;
+			cur_arg++;
+		}
+		else if (strcmp(args[cur_arg], "maxidle") == 0 ||
+			 strcmp(args[cur_arg], "maxlife") == 0) {
+			unsigned int delay;
+			const char *res;
+
+			if (!*args[cur_arg + 1]) {
+				memprintf(err, "'%s' expects <%s> in seconds as argument.", args[cur_arg],
+					  (args[cur_arg][3] == 'i') ? "idletime" : "lifetime");
+				goto fail;
+			}
+
+			res = parse_time_err(args[cur_arg + 1], &delay, TIME_UNIT_S);
+			if (res == PARSE_TIME_OVER) {
+				memprintf(err, "timer overflow in argument <%s> to <%s>, maximum value is 2147483647 s (~68 years).",
+					  args[cur_arg+1], args[cur_arg]);
+				goto fail;
+			}
+			else if (res == PARSE_TIME_UNDER) {
+				memprintf(err, "timer underflow in argument <%s> to <%s>, minimum non-null value is 1 s.",
+					  args[cur_arg+1], args[cur_arg]);
+				goto fail;
+			}
+			else if (res) {
+				memprintf(err, "unexpected character '%c' in argument to <%s>.", *res, args[cur_arg]);
+				goto fail;
+			}
+
+			if (args[cur_arg][3] == 'i') // idle
+				curpx->cookie_maxidle = delay;
+			else
+				curpx->cookie_maxlife = delay;
+			cur_arg++;
+		}
+		else if (strcmp(args[cur_arg], "attr") == 0) {
+			char *val;
+
+			if (!*args[cur_arg + 1]) {
+				memprintf(err, "'%s' expects <value> as argument.", args[cur_arg]);
+				goto fail;
+			}
+
+			val = args[cur_arg + 1];
+			while (*val) {
+				if (iscntrl((unsigned char)*val) || *val == ';') {
+					memprintf(err, "character '%%x%02X' is not permitted in attribute value.", *val);
+					goto fail;
+				}
+				val++;
+			}
+
+			/* don't add ';' for the first attribute */
+			if (!curpx->cookie_attrs)
+				curpx->cookie_attrs = strdup(args[cur_arg + 1]);
+			else
+				memprintf(&curpx->cookie_attrs, "%s; %s", curpx->cookie_attrs, args[cur_arg + 1]);
+
+			if (!curpx->cookie_attrs)
+				goto alloc_error;
+			cur_arg++;
+		}
+		else {
+			memprintf(err, "'%s' supports 'rewrite', 'insert', 'prefix', 'indirect', 'nocache', "
+				  "'postonly', 'domain', 'maxidle', 'dynamic', 'maxlife' and 'attr' options.", args[0]);
+			goto fail;
+		}
+	}
+
+	if (!POWEROF2(curpx->ck_opts & (PR_CK_RW|PR_CK_IND))) {
+		memprintf(err, "cookie 'rewrite' and 'indirect' modes are incompatible.");
+		goto fail;
+	}
+
+	if (!POWEROF2(curpx->ck_opts & (PR_CK_RW|PR_CK_INS|PR_CK_PFX))) {
+		memprintf(err, "cookie 'rewrite', 'insert' and 'prefix' modes are incompatible.");
+		goto fail;
+	}
+
+	if ((curpx->ck_opts & (PR_CK_PSV | PR_CK_INS | PR_CK_IND)) == PR_CK_PSV) {
+		memprintf(err, "cookie 'preserve' requires at least 'insert' or 'indirect'.");
+		goto fail;
+	}
+
+	return 0;
+
+ alloc_error:
+	memprintf(err, "out of memory.");
+ fail:
+	return -1;
+}
+
+/* Parses the "email-alert" keyword, which configures the email alerts. */
+static int proxy_parse_email_alert(char **args, int section_type, struct proxy *curpx,
+                                   const struct proxy *defpx, const char *file, int line,
+                                   char **err)
+{
+	char **dst = NULL;
+
+	if (*(args[1]) == 0) {
+		memprintf(err, "missing argument after '%s'.", args[0]);
+		return -1;
+	}
+
+	if (strcmp(args[1], "from") == 0)
+		dst = &curpx->email_alert.from;
+	else if (strcmp(args[1], "mailers") == 0)
+		dst = &curpx->email_alert.mailers.name;
+	else if (strcmp(args[1], "myhostname") == 0)
+		dst = &curpx->email_alert.myhostname;
+	else if (strcmp(args[1], "to") == 0)
+		dst = &curpx->email_alert.to;
+	else if (strcmp(args[1], "level") != 0) {
+		memprintf(err, "email-alert: unknown argument '%s'.", args[1]);
+		goto fail;
+	}
+
+	if (*(args[2]) == 0) {
+		memprintf(err, "missing argument after '%s'.", args[1]);
+		goto fail;
+	}
+
+	if (dst) {
+		char *val = strdup(args[2]);
+
+		if (!val) {
+			memprintf(err, "out of memory.");
+			goto fail;
+		}
+
+		free(*dst);
+		*dst = val;
+	}
+	else {
+		curpx->email_alert.level = get_log_level(args[2]);
+		if (curpx->email_alert.level < 0) {
+			memprintf(err, "unknown log level '%s' after '%s'", args[2], args[1]);
+			goto fail;
+		}
+	}
+
+	/* Indicate that the email_alert is at least partially configured */
+	curpx->email_alert.flags |= PR_EMAIL_ALERT_SET;
+
+	return 0;
+ fail:
+	return -1;
+}
+
+/* Parses the "stats" keyword, which configures the HTML stats page of this
+ * proxy.
+ */
+static int proxy_parse_stats(char **args, int section_type, struct proxy *curpx,
+                             const struct proxy *defpx, const char *file, int line,
+                             char **err)
+{
+	char *errmsg = NULL;
+
+	if (!(curpx->cap & PR_CAP_DEF) && curpx->uri_auth == defpx->uri_auth) {
+		/* we must detach from the default config */
+		stats_uri_auth_drop(curpx->uri_auth);
+		curpx->uri_auth = NULL;
+	}
+
+	if (!*args[1])
+		goto error_parsing;
+
+	if (strcmp(args[1], "admin") == 0) {
+		struct stats_admin_rule *rule;
+		struct acl_cond *cond;
+		int where = 0;
+
+		if (curpx->cap & PR_CAP_DEF) {
+			memprintf(err, "'%s %s' not allowed in 'defaults' section.", args[0], args[1]);
+			goto fail;
+		}
+
+		if (!stats_check_init_uri_auth(&curpx->uri_auth))
+			goto alloc_error;
+
+		if (strcmp(args[2], "if") != 0 && strcmp(args[2], "unless") != 0) {
+			memprintf(err, "'%s %s' requires either 'if' or 'unless' followed by a condition.",
+				  args[0], args[1]);
+			goto fail;
+		}
+
+		cond = build_acl_cond(file, line, &curpx->acl, curpx, (const char **)args + 2, &errmsg);
+		if (!cond) {
+			memprintf(err, "error detected while parsing a '%s %s' rule : %s.",
+				  args[0], args[1], errmsg);
+			goto fail;
+		}
+
+		if (curpx->cap & PR_CAP_FE)
+			where |= SMP_VAL_FE_HRQ_HDR;
+		if (curpx->cap & PR_CAP_BE)
+			where |= SMP_VAL_BE_HRQ_HDR;
+
+		if (warnif_cond_conflicts(cond, where, &errmsg))
+			ha_warning("parsing [%s:%d] : '%s'.\n", file, line, errmsg);
+		ha_free(&errmsg);
+
+		rule = calloc(1, sizeof(*rule));
+		if (!rule) {
+			free_acl_cond(cond);
+			goto fail;
+		}
+
+		rule->cond = cond;
+		LIST_INIT(&rule->list);
+		LIST_APPEND(&curpx->uri_auth->admin_rules, &rule->list);
+	}
+	else if (strcmp(args[1], "uri") == 0) {
+		if (*(args[2]) == 0) {
+			memprintf(err, "'uri' needs an URI prefix.");
+			goto fail;
+		}
+		if (!stats_set_uri(&curpx->uri_auth, args[2]))
+			goto alloc_error;
+	}
+	else if (strcmp(args[1], "realm") == 0) {
+		if (*(args[2]) == 0) {
+			memprintf(err, "'realm' needs an realm name.");
+			goto fail;
+		}
+		if (!stats_set_realm(&curpx->uri_auth, args[2]))
+			goto alloc_error;
+	}
+	else if (strcmp(args[1], "refresh") == 0) {
+		unsigned interval;
+		const char *res;
+
+		res = parse_time_err(args[2], &interval, TIME_UNIT_S);
+		if (res == PARSE_TIME_OVER) {
+			memprintf(err, "timer overflow in argument <%s> to stats refresh interval, maximum value is 2147483647 s (~68 years).",
+				  args[2]);
+			goto fail;
+		}
+		else if (res == PARSE_TIME_UNDER) {
+			memprintf(err, "timer underflow in argument <%s> to stats refresh interval, minimum non-null value is 1 s.",
+				  args[2]);
+			goto fail;
+		}
+		else if (res) {
+			memprintf(err, "unexpected character '%c' in argument to stats refresh interval.", *res);
+			goto fail;
+		}
+		if (!stats_set_refresh(&curpx->uri_auth, interval))
+			goto alloc_error;
+	}
+	else if (strcmp(args[1], "http-request") == 0) {    /* request access control: allow/deny/auth */
+		struct act_rule *rule;
+		int where = 0;
+
+		if (curpx->cap & PR_CAP_DEF) {
+			memprintf(err, "'%s' not allowed in 'defaults' section.", args[0]);
+			goto fail;
+		}
+
+		if (!stats_check_init_uri_auth(&curpx->uri_auth))
+			goto alloc_error;
+
+		if (!LIST_ISEMPTY(&curpx->uri_auth->http_req_rules) &&
+		    !LIST_PREV(&curpx->uri_auth->http_req_rules, struct act_rule *, list)->cond)
+			ha_warning("parsing [%s:%d]: previous '%s' action has no condition attached, further entries are NOOP.\n",
+				   file, line, args[0]);
+
+		rule = parse_http_req_cond((const char **)args + 2, file, line, curpx);
+		if (!rule) {
+			/* the error was already reported by the action parser */
+			goto fail;
+		}
+
+		if (curpx->cap & PR_CAP_FE)
+			where |= SMP_VAL_FE_HRQ_HDR;
+		if (curpx->cap & PR_CAP_BE)
+			where |= SMP_VAL_BE_HRQ_HDR;
+
+		if (warnif_cond_conflicts(rule->cond, where, &errmsg))
+			ha_warning("parsing [%s:%d] : '%s'.\n", file, line, errmsg);
+		free(errmsg);
+
+		LIST_APPEND(&curpx->uri_auth->http_req_rules, &rule->list);
+	}
+	else if (strcmp(args[1], "auth") == 0) {
+		if (*(args[2]) == 0) {
+			memprintf(err, "'auth' needs a user:password account.");
+			goto fail;
+		}
+		if (!stats_add_auth(&curpx->uri_auth, args[2]))
+			goto alloc_error;
+	}
+	else if (strcmp(args[1], "scope") == 0) {
+		if (*(args[2]) == 0) {
+			memprintf(err, "'scope' needs a proxy name.");
+			goto fail;
+		}
+		if (!stats_add_scope(&curpx->uri_auth, args[2]))
+			goto alloc_error;
+	}
+	else if (strcmp(args[1], "enable") == 0) {
+		if (!stats_check_init_uri_auth(&curpx->uri_auth))
+			goto alloc_error;
+	}
+	else if (strcmp(args[1], "hide-version") == 0) {
+		if (curpx->uri_auth)
+			curpx->uri_auth->flags &= ~STAT_F_SHOWVER;
+	}
+	else if (strcmp(args[1], "show-version") == 0) {
+		if (!stats_set_flag(&curpx->uri_auth, STAT_F_SHOWVER))
+			goto alloc_error;
+	}
+	else if (strcmp(args[1], "show-legends") == 0) {
+		if (!stats_set_flag(&curpx->uri_auth, STAT_F_SHLGNDS))
+			goto alloc_error;
+	}
+	else if (strcmp(args[1], "show-modules") == 0) {
+		if (!stats_set_flag(&curpx->uri_auth, STAT_F_SHMODULES))
+			goto alloc_error;
+	}
+	else if (strcmp(args[1], "show-node") == 0) {
+		if (*args[2]) {
+			int i;
+			char c;
+
+			for (i = 0; args[2][i]; i++) {
+				c = args[2][i];
+				if (!isupper((unsigned char)c) && !islower((unsigned char)c) &&
+				    !isdigit((unsigned char)c) && c != '_' && c != '-' && c != '.')
+					break;
+			}
+
+			if (!i || args[2][i]) {
+				memprintf(err, "'%s %s' invalid node name - should be a string"
+					  "with digits(0-9), letters(A-Z, a-z), hyphen(-) or underscode(_).",
+					  args[0], args[1]);
+				goto fail;
+			}
+		}
+
+		if (!stats_set_node(&curpx->uri_auth, args[2]))
+			goto alloc_error;
+	}
+	else if (strcmp(args[1], "show-desc") == 0) {
+		char *desc = NULL;
+
+		if (*args[2]) {
+			int i, len = 0;
+			char *d;
+
+			for (i = 2; *args[i]; i++)
+				len += strlen(args[i]) + 1;
+
+			desc = d = calloc(1, len);
+			if (unlikely(!d)) {
+				memprintf(err, "'%s %s' : memory allocation failed", args[0], args[1]);
+				goto fail;
+			}
+
+			d += snprintf(d, desc + len - d, "%s", args[2]);
+			for (i = 3; *args[i]; i++)
+				d += snprintf(d, desc + len - d, " %s", args[i]);
+		}
+
+		if (!*args[2] && !global.desc)
+			ha_warning("parsing [%s:%d]: '%s' requires a parameter or 'desc' to be set in the global section.\n",
+				   file, line, args[1]);
+		else {
+			if (!stats_set_desc(&curpx->uri_auth, desc)) {
+				free(desc);
+				goto fail;
+			}
+		}
+		free(desc);
+	}
+	else
+		goto error_parsing;
+
+	return 0;
+
+ error_parsing:
+	memprintf(err, "%s '%s', expects 'admin', 'uri', 'realm', 'auth', 'scope', 'enable', "
+		  "'hide-version', 'show-node', 'show-desc' , 'show-legends' or 'show-version'.",
+		  *args[1] ? "unknown stats parameter" : "missing keyword in",
+		  args[*args[1] ? 1 : 0]);
+	return -1;
+
+ alloc_error:
+	memprintf(err, "out of memory.");
+ fail:
+	free(errmsg);
+	return -1;
+}
+
+/* Parses the "server", "default-server" and "server-template" keywords */
+static int proxy_parse_server(char **args, int section_type, struct proxy *curpx,
+                              const struct proxy *defpx, const char *file, int line,
+                              char **err)
+{
+	int flags;
+	int ret;
+
+	if (strcmp(args[0], "server") == 0)
+		flags = SRV_PARSE_PARSE_ADDR;
+	else if (strcmp(args[0], "default-server") == 0)
+		flags = SRV_PARSE_DEFAULT_SERVER;
+	else if (strcmp(args[0], "server-template") == 0)
+		flags = SRV_PARSE_TEMPLATE | SRV_PARSE_PARSE_ADDR;
+	else {
+		BUG_ON(1, "unhandled keyword in proxy_parse_server().");
+		return -1;
+	}
+
+	/* the messages are emitted by parse_server() itself */
+	ret = parse_server(file, line, args, curpx, (struct proxy *)defpx, flags);
+
+	return (ret & ERR_FATAL) ? -1 : 0;
+}
+
+/* Parses the "bind" keyword, which declares new listening addresses. */
+static int proxy_parse_bind(char **args, int section_type, struct proxy *curpx,
+                            const struct proxy *defpx, const char *file, int line,
+                            char **err)
+{
+	struct bind_conf *bind_conf;
+	struct listener *l;
+	char *errmsg = NULL;
+	int ret = ERR_FATAL; // assume errors for early returns
+
+	if (curpx->cap & PR_CAP_DEF) {
+		memprintf(err, "'%s' not allowed in 'defaults' section.", args[0]);
+		goto fail;
+	}
+
+	warnifnotcap(curpx, PR_CAP_FE, file, line, args[0], NULL);
+
+	if (!*(args[1])) {
+		memprintf(err, "'%s' expects {<path>|[addr1]:port1[-end1]}{,[addr]:port[-end]}... as arguments.",
+		          args[0]);
+		goto fail;
+	}
+
+	bind_conf = bind_conf_alloc(curpx, file, line, args[1], xprt_get(XPRT_RAW));
+	if (!bind_conf) {
+		memprintf(err, "out of memory.");
+		goto fail;
+	}
+
+	/* use default settings for unix sockets */
+	bind_conf->settings.ux.uid  = global.unix_bind.ux.uid;
+	bind_conf->settings.ux.gid  = global.unix_bind.ux.gid;
+	bind_conf->settings.ux.mode = global.unix_bind.ux.mode;
+
+	/* NOTE: the following line might create several listeners if there
+	 * are comma-separated IPs or port ranges. So all further processing
+	 * will have to be applied to all listeners created after last_listen.
+	 */
+	if (!str2listener(args[1], curpx, bind_conf, file, line, &errmsg)) {
+		if (errmsg) {
+			indent_msg(&errmsg, 2);
+			memprintf(err, "'%s' : %s", args[0], errmsg);
+		}
+		else
+			memprintf(err, "'%s' : error encountered while parsing listening address '%s'.",
+			          args[0], args[1]);
+		goto fail;
+	}
+
+	list_for_each_entry(l, &bind_conf->listeners, by_bind) {
+		/* Set default global rights and owner for unix bind  */
+		global.maxsock++;
+	}
+
+	/* the messages are emitted by bind_parse_args_list() itself */
+	ret = bind_parse_args_list(bind_conf, args, 2, cursection, file, line);
+ fail:
+	ha_free(&errmsg);
+	return (ret & ERR_FATAL) ? -1 : 0;
+}
+
+/* Parses a proxy "option" keyword. Most of the options only set a flag in one
+ * of the proxy's option sets and are listed in the cfg_opts* arrays; the ones
+ * which need a dedicated processing generally take an argument or are not
+ * supported anymore are handled below. Please update common_options[] at the
+ * top of this file when adding an entry here, it is what allows a mistyped
+ * option to be suggested. Returns <0 for fatal error, >0 on warning, otherwise
+ * zero.
+ */
+static int proxy_parse_option(char **args, int section_type, struct proxy *curpx,
+                              const struct proxy *defpx, const char *file, int line,
+                              char **err)
+{
+	int kwm = cfg_curr_kwm;
+	int ret = 0; // assume success
+
+	if (*(args[1]) == '\0') {
+		memprintf(err, "'%s' expects an option name.", args[0]);
+		ret |= ERR_FATAL;
+		goto done;
+	}
+
+	/* the functions below already emit a message if needed */
+
+	/* try to match option within cfg_opts */
+	if (cfg_parse_listen_match_option(file, line, kwm, cfg_opts, &ret, args,
+	                                  PR_MODES, PR_CAP_NONE,
+	                                  &curpx->options, &curpx->no_options))
+		goto done;
+
+	if (ret & ERR_CODE)
+		goto done;
+
+	if (cfg_parse_listen_match_option(file, line, kwm, cfg_opts, &ret, args,
+	                                  PR_MODES, PR_CAP_NONE,
+	                                  &curpx->options, &curpx->no_options))
+		goto done;
+
+	if (ret & ERR_CODE)
+		goto done;
+
+	/* try to match option within cfg_opts2 */
+	if (cfg_parse_listen_match_option(file, line, kwm, cfg_opts2, &ret, args,
+	                                  PR_MODES, PR_CAP_NONE,
+	                                  &curpx->options2, &curpx->no_options2))
+		goto done;
+
+	if (ret & ERR_CODE)
+		goto done;
+
+	/* try to match option within cfg_opts3 */
+	if (cfg_parse_listen_match_option(file, line, kwm, cfg_opts3, &ret, args,
+	                                  PR_MODES, PR_CAP_NONE,
+	                                  &curpx->options3, &curpx->no_options3))
+		goto done;
+
+	if (ret & ERR_CODE)
+		goto done;
+
+	/* HTTP options override each other. They can be cancelled using
+	 * "no option xxx" which only switches to default mode if the mode
+	 * was this one (useful for cancelling options set in defaults
+	 * sections).
+	 */
+	if (strcmp(args[1], "forceclose") == 0) {
+		memprintf(err, "option '%s' is not supported any more since HAProxy 2.0, please just remove it, "
+		          "or use 'option httpclose' if absolutely needed.", args[1]);
+		ret |= ERR_FATAL;
+		goto done;
+	}
+	else if (strcmp(args[1], "httpclose") == 0 ||
+		 strcmp(args[1], "http-server-close") == 0 ||
+		 strcmp(args[1], "http-keep-alive") == 0) {
+		int mode;
+
+		if (too_many_args_idx(0, 1, args, err, NULL)) {
+			ret |= ERR_FATAL;
+			goto done;
+		}
+
+		if (strcmp(args[1], "httpclose") == 0)
+			mode = PR_O_HTTP_CLO;
+		else if (strcmp(args[1], "http-server-close") == 0)
+			mode = PR_O_HTTP_SCL;
+		else
+			mode = PR_O_HTTP_KAL;
+
+		if (kwm == KWM_STD) {
+			curpx->options &= ~PR_O_HTTP_MODE;
+			curpx->options |= mode;
+			goto done;
+		}
+		else if (kwm == KWM_NO) {
+			if ((curpx->options & PR_O_HTTP_MODE) == mode)
+				curpx->options &= ~PR_O_HTTP_MODE;
+			goto done;
+		}
+	}
+	else if (strcmp(args[1], "http-tunnel") == 0) {
+		memprintf(err, "option '%s' is not supported any more since HAProxy 2.1, please just remove it, "
+		          "it shouldn't be needed.", args[1]);
+		ret |= ERR_FATAL;
+		goto done;
+	}
+	else if (strcmp(args[1], "forwarded") == 0) {
+		if (kwm == KWM_STD) {
+			ret = proxy_http_parse_7239(args, 0, curpx, defpx, file, line);
+			goto done;
+		}
+		else if (kwm == KWM_NO) {
+			if (curpx->http_ext)
+				http_ext_7239_clean(curpx);
+			goto done;
+		}
+	}
+
+	/* Redispatch can take an integer argument that control when the
+	 * redispatch occurs. All values are relative to the retries option.
+	 * This can be cancelled using "no option xxx".
+	 */
+	if (strcmp(args[1], "redispatch") == 0) {
+		if (warnifnotcap(curpx, PR_CAP_BE, file, line, args[1], NULL)) {
+			ret |= ERR_WARN;
+			goto done;
+		}
+
+		curpx->no_options &= ~PR_O_REDISP;
+		curpx->options &= ~PR_O_REDISP;
+
+		switch (kwm) {
+		case KWM_STD:
+			curpx->options |= PR_O_REDISP;
+			curpx->redispatch_after = -1;
+			if (*args[2]) {
+				curpx->redispatch_after = atol(args[2]);
+				if (!curpx->redispatch_after)
+					curpx->options &= ~PR_O_REDISP;
+			}
+			break;
+		case KWM_NO:
+			curpx->no_options |= PR_O_REDISP;
+			curpx->redispatch_after = 0;
+			break;
+		case KWM_DEF: /* already cleared */
+			break;
+		}
+		goto done;
+	}
+
+	if (strcmp(args[1], "http_proxy") == 0) {
+		memprintf(err, "option '%s' is not supported any more since HAProxy 2.5. This option stopped "
+			  "working in HAProxy 1.9 and usually had nasty side effects. It can be more reliably "
+			  "implemented with combinations of 'http-request set-dst' and 'http-request set-uri', "
+			  "and even 'http-request do-resolve' if DNS resolution is desired.", args[1]);
+		ret |= ERR_FATAL;
+		goto done;
+	}
+	else if (strcmp(args[1], "use-small-buffers") == 0) {
+		unsigned int flags = PR_O2_USE_SBUF_ALL;
+
+		if (warnifnotcap(curpx, PR_CAP_BE, file, line, args[1], NULL)) {
+			ret |= ERR_WARN;
+			goto done;
+		}
+
+		if (*(args[2])) {
+			int cur_arg;
+
+			flags = 0;
+			for (cur_arg = 2; *(args[cur_arg]); cur_arg++) {
+				if (strcmp(args[cur_arg], "queue") == 0)
+					flags |= PR_O2_USE_SBUF_QUEUE;
+				else if (strcmp(args[cur_arg], "l7-retries") == 0)
+					flags |= PR_O2_USE_SBUF_L7_RETRY;
+				else if (strcmp(args[cur_arg], "check") == 0)
+					flags |= PR_O2_USE_SBUF_CHECK;
+				else {
+					memprintf(err, "invalid parameter '%s'. option '%s' expects 'queue', "
+						  "'l7-retries' or 'check' value.", args[cur_arg], args[1]);
+					ret |= ERR_FATAL;
+					goto done;
 				}
 			}
 		}
 
-		best = cfg_find_best_match(args[0], &cfg_keywords.list, CFG_LISTEN, common_kw_list);
-		if (best)
-			ha_alert("parsing [%s:%d] : unknown keyword '%s' in '%s' section; did you mean '%s' maybe ?\n", file, linenum, args[0], cursection, best);
-		else
-			ha_alert("parsing [%s:%d] : unknown keyword '%s' in '%s' section\n", file, linenum, args[0], cursection);
-		err_code |= ERR_ALERT | ERR_FATAL;
-		goto out;
+		if (kwm == KWM_STD) {
+			curpx->options2 &= ~PR_O2_USE_SBUF_ALL;
+			curpx->options2 |= flags;
+		}
+		else if (kwm == KWM_NO)
+			curpx->options2 &= ~flags;
+		goto done;
 	}
- out:
-	free(errmsg);
-	return err_code;
 
- alloc_error:
-	ha_alert("parsing [%s:%d]: out of memory.\n", file, linenum);
-	err_code |= ERR_ALERT | ERR_ABORT;
-	goto out;
+	if (kwm != KWM_STD) {
+		memprintf(err, "negation/default is not supported for option '%s'.", args[1]);
+		ret |= ERR_FATAL;
+		goto done;
+	}
+
+	if (strcmp(args[1], "httplog") == 0 ||
+	    strcmp(args[1], "tcplog") == 0) {
+		int http = (args[1][0] == 'h');
+		char *logformat = http ? default_http_log_format : default_tcp_log_format;
+		char *kw = http ? "option httplog" : "option tcplog";
+
+		if (*(args[2]) != '\0') {
+			if (strcmp(args[2], "clf") != 0) {
+				memprintf(err, "keyword '%s' only supports option 'clf'.", args[1]);
+				ret |= ERR_FATAL;
+				goto done;
+			}
+
+			if (http) {
+				curpx->options2 |= PR_O2_CLFLOG;
+				logformat = clf_http_log_format;
+				kw = "option httplog clf";
+			}
+			else {
+				logformat = clf_tcp_log_format;
+				kw = "option tcplog clf";
+			}
+
+			if (too_many_args_idx(1, 1, args, err, NULL)) {
+				ret |= ERR_FATAL;
+				goto done;
+			}
+		}
+
+		if (curpx->logformat.str && (curpx->cap & PR_CAP_DEF))
+			ha_warning("parsing [%s:%d]: '%s' overrides previous '%s' in 'defaults' section.\n",
+			           file, line, kw, proxy_logformat_origin(curpx));
+		else if (!(curpx->cap & (PR_CAP_DEF | PR_CAP_FE)))
+			ha_warning("parsing [%s:%d] : backend '%s' : '%s' directive is ignored in backends.\n",
+			           file, line, curpx->id, kw);
+
+		lf_expr_deinit(&curpx->logformat);
+		curpx->logformat.str = logformat;
+		curpx->logformat.conf.file = strdup(curpx->conf.args.file);
+		curpx->logformat.conf.line = curpx->conf.args.line;
+	}
+	else if (strcmp(args[1], "httpslog") == 0) {
+		if (curpx->logformat.str && (curpx->cap & PR_CAP_DEF))
+			ha_warning("parsing [%s:%d]: '%s' overrides previous '%s' in 'defaults' section.\n",
+			           file, line, "option httpslog", proxy_logformat_origin(curpx));
+		else if (!(curpx->cap & (PR_CAP_DEF | PR_CAP_FE)))
+			ha_warning("parsing [%s:%d] : backend '%s' : '%s' directive is ignored in backends.\n",
+			           file, line, curpx->id, "option httpslog");
+
+		lf_expr_deinit(&curpx->logformat);
+		curpx->logformat.str = default_https_log_format;
+		curpx->logformat.conf.file = strdup(curpx->conf.args.file);
+		curpx->logformat.conf.line = curpx->conf.args.line;
+	}
+	else if (strcmp(args[1], "tcpka") == 0) {
+		/* enable TCP keep-alives on client and server streams */
+		warnifnotcap(curpx, PR_CAP_BE | PR_CAP_FE, file, line, args[1], NULL);
+
+		if (too_many_args_idx(0, 1, args, err, NULL)) {
+			ret |= ERR_FATAL;
+			goto done;
+		}
+
+		if (curpx->cap & PR_CAP_FE)
+			curpx->options |= PR_O_TCP_CLI_KA;
+		if (curpx->cap & PR_CAP_BE)
+			curpx->options |= PR_O_TCP_SRV_KA;
+	}
+	else if (strcmp(args[1], "httpchk") == 0)
+		ret = proxy_parse_httpchk_opt(args, 0, curpx, defpx, file, line);
+	else if (strcmp(args[1], "ssl-hello-chk") == 0)
+		ret = proxy_parse_ssl_hello_chk_opt(args, 0, curpx, defpx, file, line);
+	else if (strcmp(args[1], "smtpchk") == 0)
+		ret = proxy_parse_smtpchk_opt(args, 0, curpx, defpx, file, line);
+	else if (strcmp(args[1], "pgsql-check") == 0)
+		ret = proxy_parse_pgsql_check_opt(args, 0, curpx, defpx, file, line);
+	else if (strcmp(args[1], "redis-check") == 0)
+		ret = proxy_parse_redis_check_opt(args, 0, curpx, defpx, file, line);
+	else if (strcmp(args[1], "mysql-check") == 0)
+		ret = proxy_parse_mysql_check_opt(args, 0, curpx, defpx, file, line);
+	else if (strcmp(args[1], "ldap-check") == 0)
+		ret = proxy_parse_ldap_check_opt(args, 0, curpx, defpx, file, line);
+#if defined(USE_SPOE)
+	else if (strcmp(args[1], "spop-check") == 0)
+		ret = proxy_parse_spop_check_opt(args, 0, curpx, defpx, file, line);
+#endif
+	else if (strcmp(args[1], "tcp-check") == 0)
+		ret = proxy_parse_tcp_check_opt(args, 0, curpx, defpx, file, line);
+	else if (strcmp(args[1], "external-check") == 0)
+		ret = proxy_parse_external_check_opt(args, 0, curpx, defpx, file, line);
+	else if (strcmp(args[1], "forwardfor") == 0)
+		ret = proxy_http_parse_xff(args, 0, curpx, defpx, file, line);
+	else if (strcmp(args[1], "originalto") == 0)
+		ret = proxy_http_parse_xot(args, 0, curpx, defpx, file, line);
+	else if (strcmp(args[1], "http-restrict-req-hdr-names") == 0) {
+		if (too_many_args(2, args, err, NULL)) {
+			ret |= ERR_FATAL;
+			goto done;
+		}
+
+		if (*(args[2]) == 0) {
+			memprintf(err, "missing parameter. option '%s' expects 'preserve', 'reject' or 'delete' option.", args[1]);
+			ret |= ERR_FATAL;
+			goto done;
+		}
+
+		curpx->options2 &= ~PR_O2_RSTRICT_REQ_HDR_NAMES_MASK;
+		if (strcmp(args[2], "preserve") == 0)
+			curpx->options2 |= PR_O2_RSTRICT_REQ_HDR_NAMES_NOOP;
+		else if (strcmp(args[2], "reject") == 0)
+			curpx->options2 |= PR_O2_RSTRICT_REQ_HDR_NAMES_BLK;
+		else if (strcmp(args[2], "delete") == 0)
+			curpx->options2 |= PR_O2_RSTRICT_REQ_HDR_NAMES_DEL;
+		else {
+			memprintf(err, "invalid parameter '%s'. option '%s' expects 'preserve', 'reject' or 'delete' option.",
+			          args[2], args[1]);
+			ret |= ERR_FATAL;
+			goto done;
+		}
+	}
+	else if (strcmp(args[1], "accept-invalid-http-request") == 0 ||
+		 strcmp(args[1], "accept-invalid-http-response") == 0) {
+		int req = (args[1][22] == 'q');
+		unsigned int val;
+
+		if (too_many_args_idx(0, 1, args, err, NULL)) {
+			ret |= ERR_FATAL;
+			goto done;
+		}
+
+		if (warnifnotcap(curpx, req ? PR_CAP_FE : PR_CAP_BE, file, line, args[1], NULL)) {
+			ret |= ERR_WARN;
+			goto done;
+		}
+
+		ha_warning("parsing [%s:%d]: option '%s' is deprecated. please use 'option accept-unsafe-violations-in-http-%s' if absolutely needed.\n",
+		           file, line, args[1], req ? "request" : "response");
+
+		val = req ? PR_O2_REQBUG_OK : PR_O2_RSPBUG_OK;
+		curpx->no_options2 &= ~val;
+		curpx->options2    |= val;
+	}
+	else {
+		const char *best = proxy_find_best_option(args[1], common_options);
+
+		if (best)
+			memprintf(err, "unknown option '%s'; did you mean '%s' maybe ?", args[1], best);
+		else
+			memprintf(err, "unknown option '%s'.", args[1]);
+		ret |= ERR_FATAL;
+		goto done;
+	}
+
+ done:
+	return (ret & ERR_FATAL) ? -1 : (ret & ERR_WARN) ? 1 : 0;
 }
+
+static struct cfg_kw_list cfg_kws = {ILH, {
+	{ CFG_LISTEN, "acl", proxy_parse_acl },
+	{ CFG_LISTEN, "appsession", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "backlog", proxy_parse_conn_limits },
+	{ CFG_LISTEN, "balance", proxy_parse_balance },
+	{ CFG_LISTEN, "bind", proxy_parse_bind },
+	{ CFG_LISTEN, "bind-process", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "block", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "capture", proxy_parse_capture },
+	{ CFG_LISTEN, "cliexp", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "cookie", proxy_parse_cookie },
+	{ CFG_LISTEN, "default-server", proxy_parse_server },
+	{ CFG_LISTEN, "default_backend", proxy_parse_use_backend },
+	{ CFG_LISTEN, "description", proxy_parse_id_desc },
+	{ CFG_LISTEN, "disabled", proxy_parse_enabled },
+	{ CFG_LISTEN, "dispatch", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "dynamic-cookie-key", proxy_parse_be_opts },
+	{ CFG_LISTEN, "email-alert", proxy_parse_email_alert },
+	{ CFG_LISTEN, "enabled", proxy_parse_enabled },
+	{ CFG_LISTEN, "error-log-format", proxy_parse_logformat },
+	{ CFG_LISTEN, "force-persist", proxy_parse_persist },
+	{ CFG_LISTEN, "fullconn", proxy_parse_conn_limits },
+	{ CFG_LISTEN, "grace", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "hash-balance-factor", proxy_parse_balance },
+	{ CFG_LISTEN, "hash-type", proxy_parse_balance },
+	{ CFG_LISTEN, "http-after-response", proxy_parse_http_rules },
+	{ CFG_LISTEN, "http-request", proxy_parse_http_rules },
+	{ CFG_LISTEN, "http-response", proxy_parse_http_rules },
+	{ CFG_LISTEN, "http-reuse", proxy_parse_be_opts },
+	{ CFG_LISTEN, "http-send-name-header", proxy_parse_be_opts },
+	{ CFG_LISTEN, "id", proxy_parse_id_desc },
+	{ CFG_LISTEN, "ignore-persist", proxy_parse_persist },
+	{ CFG_LISTEN, "load-server-state-from-file", proxy_parse_be_opts },
+	{ CFG_LISTEN, "log", proxy_parse_log_opts },
+	{ CFG_LISTEN, "log-format", proxy_parse_logformat },
+	{ CFG_LISTEN, "log-format-sd", proxy_parse_logformat },
+	{ CFG_LISTEN, "log-tag", proxy_parse_log_opts },
+	{ CFG_LISTEN, "max-session-srv-conns", proxy_parse_conn_limits },
+	{ CFG_LISTEN, "maxconn", proxy_parse_conn_limits },
+	{ CFG_LISTEN, "mode", proxy_parse_mode },
+	{ CFG_LISTEN, "monitor", proxy_parse_monitor },
+	{ CFG_LISTEN, "monitor-net", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "monitor-uri", proxy_parse_monitor },
+	{ CFG_LISTEN, "option", proxy_parse_option },
+	{ CFG_LISTEN, "persist", proxy_parse_persist },
+	{ CFG_LISTEN, "redirect", proxy_parse_redirect },
+	{ CFG_LISTEN, "redisp", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "redispatch", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "reqadd", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "reqallow", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "reqdel", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "reqdeny", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "reqiallow", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "reqidel", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "reqideny", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "reqipass", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "reqirep", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "reqitarpit", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "reqpass", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "reqrep", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "reqtarpit", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "retries", proxy_parse_be_opts },
+	{ CFG_LISTEN, "rspadd", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "rspdel", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "rspdeny", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "rspidel", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "rspideny", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "rspirep", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "rsprep", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "server", proxy_parse_server },
+	{ CFG_LISTEN, "server-state-file-name", proxy_parse_be_opts },
+	{ CFG_LISTEN, "server-template", proxy_parse_server },
+	{ CFG_LISTEN, "source", proxy_parse_source },
+	{ CFG_LISTEN, "srvexp", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "stats", proxy_parse_stats },
+	{ CFG_LISTEN, "stick", proxy_parse_stick },
+	{ CFG_LISTEN, "stick-table", proxy_parse_stick_table },
+	{ CFG_LISTEN, "transparent", proxy_parse_removed_kw },
+	{ CFG_LISTEN, "unique-id-format", proxy_parse_logformat },
+	{ CFG_LISTEN, "unique-id-header", proxy_parse_log_opts },
+	{ CFG_LISTEN, "use-server", proxy_parse_use_backend },
+	{ CFG_LISTEN, "use_backend", proxy_parse_use_backend },
+	{ CFG_LISTEN, "usesrc", proxy_parse_source },
+	{ 0, NULL, NULL },
+}};
+
+INITCALL1(STG_REGISTER, cfg_register_keywords, &cfg_kws);

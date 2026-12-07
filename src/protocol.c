@@ -10,6 +10,8 @@
  *
  */
 
+#include <unistd.h>
+
 #include <sys/types.h>
 #include <sys/socket.h>
 
@@ -23,7 +25,7 @@
 #include <haproxy/proxy.h>
 #include <haproxy/quic_tune.h>
 #include <haproxy/sock.h>
-#include <haproxy/tools.h>
+#include <haproxy/twork.h>
 
 
 /* List head of all registered protocols */
@@ -130,6 +132,182 @@ static inline int protocol_may_bind_quic(struct listener *l)
 	return !(quic_tune.fe.opts & QUIC_TUNE_FE_LISTEN_OFF);
 }
 #endif
+
+void protocol_init_rx_agents(void)
+{
+	struct protocol *proto;
+	struct receiver *rx;
+
+	HA_SPIN_LOCK(PROTO_LOCK, &proto_lock);
+	list_for_each_entry(proto, &protocols, list) {
+		list_for_each_entry(rx, &proto->receivers, proto_list) {
+			twork_init(&rx->agent.twk);
+			rx->agent.want_state = RX_AGENT_ST_NONE;
+			rx->agent.close_fd = -1;
+			rx->agent.xfer_fd = -1;
+			rx->agent.getsocks_fd = -1;
+		}
+	}
+	HA_SPIN_UNLOCK(PROTO_LOCK, &proto_lock);
+}
+
+/*
+ * With per-thread-group FD tables, gives up the calling thread's group's
+ * inherited copies of the receiver FDs it does not own: a receiver's FD is
+ * only ever used from its owner group, and keeping the other groups' copies
+ * alive would make every release require all groups' cooperation.
+ */
+void protocol_localize_rx_fds(void)
+{
+	struct protocol *proto;
+	struct receiver *rx;
+
+	HA_SPIN_LOCK(PROTO_LOCK, &proto_lock);
+	list_for_each_entry(proto, &protocols, list) {
+		list_for_each_entry(rx, &proto->receivers, proto_list) {
+			int fd = rx->fd;
+
+			if (fd < 0 || rx_owner_tgid(rx) == tgid)
+				continue;
+
+			fdtab[fd].owner = NULL;
+			fdtab[fd].state = 0;
+			fdtab[fd].thread_mask = 0;
+			fdtab[fd].update_mask = 0;
+			fdtab[fd].running_mask = 0;
+			HA_ATOMIC_STORE(&fdtab[fd].refc_tgid, 0);
+			close(fd);
+		}
+	}
+	HA_SPIN_UNLOCK(PROTO_LOCK, &proto_lock);
+}
+
+static uint getsocks_busy;
+
+/*
+ * Collect file descriptor from other thread groups, if they have their
+ * own file descriptors table.
+ */
+int protocol_getsocks_foreign_fds(struct receiver ***orxs, int **ofds)
+{
+	struct protocol *proto;
+	struct receiver *rx;
+	struct receiver **rxs;
+	int *fds;
+	int nb, filled, done, i;
+	uint idle = 0;
+
+	*orxs = NULL;
+	*ofds = NULL;
+
+	if (MAX_TGROUPS < 2 || !(global.tune.options & GTUNE_NO_TG_FD_SHARING) || global.nbtgroups < 2)
+		return 0;
+
+	/* a concurrent collection would overwrite the per-receiver slots, and
+	 * two of them blocking their groups' runner threads would deadlock.
+	 */
+	if (!HA_ATOMIC_CAS(&getsocks_busy, &idle, 1)) {
+		ha_warning("_getsocks: a collection is already in progress, giving up.\n");
+		return -1;
+	}
+
+	/* first pass: count the candidates */
+	nb = 0;
+	HA_SPIN_LOCK(PROTO_LOCK, &proto_lock);
+	list_for_each_entry(proto, &protocols, list) {
+		list_for_each_entry(rx, &proto->receivers, proto_list) {
+			if (rx->fd < 0 || rx_owner_tgid(rx) == tgid)
+				continue;
+			if (!(ha_tgroup_ctx[rx_owner_tgid(rx) - 1].fdtab[rx->fd].state & FD_EXPORTED))
+				continue;
+			nb++;
+		}
+	}
+	HA_SPIN_UNLOCK(PROTO_LOCK, &proto_lock);
+
+	if (!nb) {
+		HA_ATOMIC_STORE(&getsocks_busy, 0);
+		return 0;
+	}
+
+	rxs = calloc(nb, sizeof(*rxs));
+	fds = calloc(nb, sizeof(*fds));
+	if (!rxs || !fds) {
+		free(rxs);
+		free(fds);
+		HA_ATOMIC_STORE(&getsocks_busy, 0);
+		ha_warning("Failed to allocate memory to transfer other groups' sockets\n");
+		return -1;
+	}
+
+	/* second pass: arm the requests. A copy left over by a previous
+	 * timed-out collection is closed on the way.
+	 */
+	filled = 0;
+	HA_SPIN_LOCK(PROTO_LOCK, &proto_lock);
+	list_for_each_entry(proto, &protocols, list) {
+		list_for_each_entry(rx, &proto->receivers, proto_list) {
+			int old;
+
+			if (filled >= nb)
+				break;
+			if (rx->fd < 0 || rx_owner_tgid(rx) == tgid)
+				continue;
+			if (!(ha_tgroup_ctx[rx_owner_tgid(rx) - 1].fdtab[rx->fd].state & FD_EXPORTED))
+				continue;
+
+			old = rx->agent.getsocks_fd;
+			if (old >= 0)
+				close(old);
+			HA_ATOMIC_STORE(&rx->agent.getsocks_fd, -1);
+			rxs[filled++] = rx;
+			rx_agent_getsocks_request(rx, tgid);
+		}
+	}
+	HA_SPIN_UNLOCK(PROTO_LOCK, &proto_lock);
+	nb = filled;
+
+	for (i = 0; i < 50; i++) {
+		rx_xfer_drain(tgid - 1);
+		done = 1;
+		for (filled = 0; filled < nb; filled++) {
+			if (HA_ATOMIC_LOAD(&rxs[filled]->agent.getsocks_fd) < 0)
+				done = 0;
+		}
+		if (done)
+			break;
+		/* XXX: we're waiting for other thread groups to send their
+		 * fds, let's sleep for a bit.
+		 */
+		usleep(10000);
+	}
+
+	done = 0;
+	for (i = 0; i < nb; i++) {
+		int f = HA_ATOMIC_LOAD(&rxs[i]->agent.getsocks_fd);
+
+		if (f < 0) {
+			ha_warning("_getsocks: could not get a copy of a listener FD from thread group %u, the new process will have to bind it itself.\n",
+			           rx_owner_tgid(rxs[i]));
+			continue;
+		}
+		HA_ATOMIC_STORE(&rxs[i]->agent.getsocks_fd, -1);
+		rxs[done] = rxs[i];
+		fds[done] = f;
+		done++;
+	}
+
+	HA_ATOMIC_STORE(&getsocks_busy, 0);
+
+	if (!done) {
+		free(rxs);
+		free(fds);
+		return 0;
+	}
+	*orxs = rxs;
+	*ofds = fds;
+	return done;
+}
 
 /* binds all listeners of all registered protocols. Returns a composition
  * of ERR_NONE, ERR_RETRYABLE, ERR_FATAL.

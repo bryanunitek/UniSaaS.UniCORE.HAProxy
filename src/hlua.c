@@ -67,12 +67,14 @@
 #include <haproxy/task.h>
 #include <haproxy/tcp_rules.h>
 #include <haproxy/thread.h>
-#include <haproxy/tools.h>
 #include <haproxy/vars.h>
 #include <haproxy/xref.h>
 #include <haproxy/event_hdl.h>
 #include <haproxy/check.h>
 #include <haproxy/mailers.h>
+#if defined(HAVE_ACME)
+#include <haproxy/acme.h>
+#endif /* HAVE_ACME */
 
 /* Global LUA flags */
 
@@ -105,16 +107,6 @@ static uint8_t hlua_body = 1;
  */
 static uint8_t hlua_bool_sample_conversion = HLUA_BOOL_SAMPLE_CONVERSION_UNK;
 
-/* Lua uses longjmp to perform yield or throwing errors. This
- * macro is used only for identifying the function that can
- * not return because a longjmp is executed.
- *   __LJMP marks a prototype of hlua file that can use longjmp.
- *   WILL_LJMP() marks an lua function that will use longjmp.
- *   MAY_LJMP() marks an lua function that may use longjmp.
- */
-#define __LJMP
-#define WILL_LJMP(func) do { func; my_unreachable(); } while(0)
-#define MAY_LJMP(func) func
 
 /* This couple of function executes securely some Lua calls outside of
  * the lua runtime environment. Each Lua call can return a longjmp
@@ -175,6 +167,24 @@ static int hlua_panic_ljmp(lua_State *L) { WILL_LJMP(longjmp(safe_ljmp_env, 1));
  * applet bindings. It is used for a post-initialisation control.
  */
 static struct list referenced_functions = LIST_HEAD_INIT(referenced_functions);
+
+/* List of callbacks registered via hap_register_hlua_state_init(), called
+ * for each new lua_State created in hlua_init_state().
+ */
+static struct list hlua_state_init_list = LIST_HEAD_INIT(hlua_state_init_list);
+
+void hap_register_hlua_state_init(int (*fct)(lua_State *L, char **errmsg))
+{
+	struct hlua_state_init_fct *entry;
+
+	entry = calloc(1, sizeof(*entry));
+	if (!entry) {
+		ha_alert("hlua: out of memory registering state init callback\n");
+		exit(1);
+	}
+	entry->fct = fct;
+	LIST_APPEND(&hlua_state_init_list, &entry->list);
+}
 
 /* This variable is used only during initialization to identify the Lua state
  * currently being initialized. 0 is the common lua state, 1 to n are the Lua
@@ -403,7 +413,11 @@ static lua_State *hlua_states[MAX_THREADS + 1];
 #define HLUA_FLT_CB_ARG_CHN       0x00000004
 #define HLUA_FLT_CB_ARG_HTTP_MSG  0x00000008
 
-#define HLUA_FLT_CTX_FL_PAYLOAD  0x00000001
+#define HLUA_FLT_CTX_FL_REQ_PAYLOAD   0x00000001
+#define HLUA_FLT_CTX_FL_RES_PAYLOAD   0x00000002
+#define HLUA_FLT_CTX_FL_PAYLOAD_BIT(idx) ((idx) ? HLUA_FLT_CTX_FL_RES_PAYLOAD : HLUA_FLT_CTX_FL_REQ_PAYLOAD)
+
+const char *hlua_filter_cls_name = "lua";
 
 struct hlua_reg_filter  {
 	char *name;
@@ -465,7 +479,7 @@ struct hlua_cli_ctx {
 
 DECLARE_STATIC_TYPED_POOL(pool_head_hlua_flt_ctx, "hlua_flt_ctx", struct hlua_flt_ctx);
 
-static int hlua_filter_from_payload(struct filter *filter);
+static int hlua_filter_from_payload(struct filter *filter, struct channel *chn);
 
 /* This is the chained list of struct hlua_flt referenced
  * for haproxy filters. It is used for a post-initialisation control.
@@ -499,7 +513,6 @@ static int class_fetches_ref;
 static int class_converters_ref;
 static int class_http_ref;
 static int class_http_msg_ref;
-static int class_httpclient_ref;
 static int class_map_ref;
 static int class_applet_tcp_ref;
 static int class_applet_http_ref;
@@ -988,13 +1001,6 @@ const char *hlua_traceback(lua_State *L, const char* sep)
  * stack. If the number of arguments available is not the same
  * then <nb> an error is thrown.
  */
-__LJMP static inline void check_args(lua_State *L, int nb, char *fcn)
-{
-	if (lua_gettop(L) == nb)
-		return;
-	WILL_LJMP(luaL_error(L, "'%s' needs %d arguments", fcn, nb));
-}
-
 /* This function pushes an error string prefixed by the file name
  * and the line number where the error is encountered.
  *
@@ -1011,7 +1017,7 @@ __LJMP static int _hlua_pusherror(lua_State *L)
 
 	return 1;
 }
-static int hlua_pusherror(lua_State *L, const char *fmt, ...)
+int hlua_pusherror(lua_State *L, const char *fmt, ...)
 {
 	va_list argp;
 	int ret = 1;
@@ -1782,34 +1788,6 @@ int hlua_ctx_init(struct hlua *lua, int state_id, struct task *task)
 	RESET_SAFE_LJMP_PARENT(lua);
 	return 1;
 }
-
-/* kill all associated httpclient to this hlua task
- * We must take extra precautions as we're manipulating lua-exposed
- * objects without the main lua lock.
- */
-static void hlua_httpclient_destroy_all(struct hlua *hlua)
-{
-	struct hlua_httpclient *hlua_hc;
-
-	/* use thread-safe accessors for hc_list since GC cycle initiated by
-	 * another thread sharing the same main lua stack (lua coroutine)
-	 * could execute hlua_httpclient_gc() on the hlua->hc_list items
-	 * in parallel: Lua GC applies on the main stack, it is not limited to
-	 * a single coroutine stack, see Github issue #2037 for reference.
-	 * Remember, coroutines created using lua_newthread() are not meant to
-	 * be thread safe in Lua. (From lua co-author:
-	 * http://lua-users.org/lists/lua-l/2011-07/msg00072.html)
-	 *
-	 * This security measure is superfluous when 'lua-load-per-thread' is used
-	 * since in this case coroutines exclusively run on the same thread
-	 * (main stack is not shared between OS threads).
-	 */
-	while ((hlua_hc = MT_LIST_POP(&hlua->hc_list, typeof(hlua_hc), by_hlua))) {
-		httpclient_stop_and_destroy(hlua_hc->hc);
-		hlua_hc->hc = NULL;
-	}
-}
-
 
 /* Used to destroy the Lua coroutine when the attached stream or task
  * is destroyed. The destroy also the memory context. The struct "lua"
@@ -2751,6 +2729,14 @@ static int hlua_socket_init(struct appctx *appctx)
 	struct hlua_csk_ctx *csk_ctx = appctx->svcctx;
 	struct stream *s;
 
+	/* The lua socket owner was released, by the garbage collector or by an
+	 * explicit close, before any connect attempt. There is nothing to
+	 * initialize, just report an error. This way, the applet is released by
+	 * the thread owning it.
+	 */
+	if (csk_ctx->die)
+		goto error;
+
 	if (appctx_finalize_startup(appctx, socket_proxy, &BUF_NULL) == -1)
 		goto error;
 
@@ -2769,7 +2755,6 @@ static int hlua_socket_init(struct appctx *appctx)
 
 	if (csk_ctx->timeout) {
 		s->sess->fe->timeout.connect = csk_ctx->timeout;
-		s->scf->ioto = csk_ctx->timeout;
 		s->scb->ioto = csk_ctx->timeout;
 	}
 
@@ -2819,18 +2804,21 @@ __LJMP static int hlua_socket_gc(lua_State *L)
 
 	ctx = container_of(peer, struct hlua_csk_ctx, xref);
 
+	/* Notify the applet it must die and wake it up. It is important to do
+	 * so before disconnecting the xref: the applet may be owned by another
+	 * thread and, once the xref is disconnected, it is free to be released
+	 * at any time. <ctx> is part of the applet's context, so it must no
+	 * longer be dereferenced after that point.
+	 *
+	 * Note the applet may not be initialized yet (no connect performed). In
+	 * this case, waking it up is safe: its init callback function will fail
+	 * and the applet will be released by the thread owning it.
+	 */
+	ctx->die = 1;
+	appctx_wakeup(ctx->appctx);
+
 	/* Remove all reference between the Lua stack and the coroutine stream. */
 	xref_disconnect(&socket->xref, peer);
-
-	if (se_fl_test(ctx->appctx->sedesc, SE_FL_ORPHAN)) {
-		/* The applet was never initialized, just release it */
-		appctx_free(ctx->appctx);
-	}
-	else {
-		/* Otherwise, notify it that is must die and wake it up */
-		ctx->die = 1;
-		appctx_wakeup(ctx->appctx);
-	}
 
 	return 0;
 }
@@ -3327,7 +3315,7 @@ static int hlua_socket_send(struct lua_State *L)
 #define SOCKET_INFO_MAX_LEN sizeof("[0000:0000:0000:0000:0000:0000:0000:0000]:12345")
 __LJMP static inline int hlua_socket_info(struct lua_State *L, const struct sockaddr_storage *addr)
 {
-	static char buffer[SOCKET_INFO_MAX_LEN];
+	char buffer[SOCKET_INFO_MAX_LEN];
 	int ret;
 	int len;
 	char *p;
@@ -3747,7 +3735,6 @@ __LJMP static int hlua_socket_settimeout(struct lua_State *L)
 	s = appctx_strm(csk_ctx->appctx);
 
 	s->sess->fe->timeout.connect = tmout;
-	s->scf->ioto = tmout;
 	s->scb->ioto = tmout;
 
 	s->task->expire = (tick_is_expired(s->task->expire, now_ms) ? 0 : s->task->expire);
@@ -3870,7 +3857,7 @@ static struct filter *hlua_channel_filter(lua_State *L, int ud, struct channel *
 
 		filter  = lua_touserdata (L, -1);
 		flt_ctx = filter->ctx;
-		if (hlua_filter_from_payload(filter)) {
+		if (hlua_filter_from_payload(filter, chn)) {
 			*offset  = flt_ctx->cur_off[CHN_IDX(chn)];
 			*len     = flt_ctx->cur_len[CHN_IDX(chn)];
 		}
@@ -3878,6 +3865,19 @@ static struct filter *hlua_channel_filter(lua_State *L, int ud, struct channel *
 
 	lua_pop(L, 1);
 	return filter;
+}
+
+/* Helper function to know if all data in a channel are visible by the
+ * current filter. Returns 1 if no filter are attached to the channel or if
+ * all input data are visible by the filter. Otherwise 0 is returned.
+ */
+static int hlua_channel_fully_visible(lua_State *L, struct channel *chn)
+{
+	size_t offset = co_data(chn);
+	size_t len = ci_data(chn);
+
+	hlua_channel_filter(L, 1, chn, &offset, &len);
+	return (offset + len == c_data(chn));
 }
 
 /* Copies <len> bytes of data present in the channel's buffer, starting at the
@@ -3959,7 +3959,7 @@ __LJMP static int hlua_channel_get_data_yield(lua_State *L, int status, lua_KCon
 	input = ci_data(chn);
 
 	filter = hlua_channel_filter(L, 1, chn, &output, &input);
-	if (filter && !hlua_filter_from_payload(filter))
+	if (filter && !hlua_filter_from_payload(filter, chn))
 		WILL_LJMP(lua_error(L));
 
 	offset = output;
@@ -4042,7 +4042,7 @@ __LJMP static int hlua_channel_get_line_yield(lua_State *L, int status, lua_KCon
 	input = ci_data(chn);
 
 	filter = hlua_channel_filter(L, 1, chn, &output, &input);
-	if (filter && !hlua_filter_from_payload(filter))
+	if (filter && !hlua_filter_from_payload(filter, chn))
 		WILL_LJMP(lua_error(L));
 
 	offset = output;
@@ -4136,7 +4136,7 @@ __LJMP static int hlua_channel_dup(lua_State *L)
 	len = ci_data(chn);
 
 	filter = hlua_channel_filter(L, 1, chn, &offset, &len);
-	if (filter && !hlua_filter_from_payload(filter))
+	if (filter && !hlua_filter_from_payload(filter, chn))
 		WILL_LJMP(lua_error(L));
 
 	if (!ci_data(chn) && channel_input_closed(chn)) {
@@ -4175,7 +4175,7 @@ __LJMP static int hlua_channel_get(lua_State *L)
 	len = ci_data(chn);
 
 	filter = hlua_channel_filter(L, 1, chn, &offset, &len);
-	if (filter && !hlua_filter_from_payload(filter))
+	if (filter && !hlua_filter_from_payload(filter, chn))
 		WILL_LJMP(lua_error(L));
 
 	if (!ci_data(chn) && channel_input_closed(chn)) {
@@ -4209,7 +4209,7 @@ __LJMP static int hlua_channel_getline_yield(lua_State *L, int status, lua_KCont
 	len = ci_data(chn);
 
 	filter = hlua_channel_filter(L, 1, chn, &offset, &len);
-	if (filter && !hlua_filter_from_payload(filter))
+	if (filter && !hlua_filter_from_payload(filter, chn))
 		WILL_LJMP(lua_error(L));
 
 	if (!ci_data(chn) && channel_input_closed(chn)) {
@@ -4317,10 +4317,10 @@ __LJMP static int hlua_channel_append(lua_State *L)
 	len = ci_data(chn);
 
 	filter = hlua_channel_filter(L, 1, chn, &offset, &len);
-	if (filter && !hlua_filter_from_payload(filter))
+	if (filter && !hlua_filter_from_payload(filter, chn))
 		WILL_LJMP(lua_error(L));
 
-	ret = _hlua_channel_insert(chn, L, ist2(str, sz), offset);
+	ret = _hlua_channel_insert(chn, L, ist2(str, sz), offset+len);
 	if (ret > 0 && filter) {
 		struct hlua_flt_ctx *flt_ctx = filter->ctx;
 
@@ -4358,7 +4358,7 @@ __LJMP static int hlua_channel_prepend(lua_State *L)
 	len = ci_data(chn);
 
 	filter = hlua_channel_filter(L, 1, chn, &offset, &len);
-	if (filter && !hlua_filter_from_payload(filter))
+	if (filter && !hlua_filter_from_payload(filter, chn))
 		WILL_LJMP(lua_error(L));
 
 	ret = _hlua_channel_insert(chn, L, ist2(str, sz), offset);
@@ -4397,7 +4397,7 @@ __LJMP static int hlua_channel_insert_data(lua_State *L)
 	input = ci_data(chn);
 
 	filter = hlua_channel_filter(L, 1, chn, &output, &input);
-	if (filter && !hlua_filter_from_payload(filter))
+	if (filter && !hlua_filter_from_payload(filter, chn))
 		WILL_LJMP(lua_error(L));
 
 	offset = output;
@@ -4456,7 +4456,7 @@ __LJMP static int hlua_channel_set_data(lua_State *L)
 	input = ci_data(chn);
 
 	filter = hlua_channel_filter(L, 1, chn, &output, &input);
-	if (filter && !hlua_filter_from_payload(filter))
+	if (filter && !hlua_filter_from_payload(filter, chn))
 		WILL_LJMP(lua_error(L));
 
 	offset = output;
@@ -4530,7 +4530,7 @@ __LJMP static int hlua_channel_del_data(lua_State *L)
 	input = ci_data(chn);
 
 	filter = hlua_channel_filter(L, 1, chn, &output, &input);
-	if (filter && !hlua_filter_from_payload(filter))
+	if (filter && !hlua_filter_from_payload(filter, chn))
 		WILL_LJMP(lua_error(L));
 
 	offset = output;
@@ -4600,7 +4600,7 @@ __LJMP static int hlua_channel_send_yield(lua_State *L, int status, lua_KContext
 	len = ci_data(chn);
 
 	filter = hlua_channel_filter(L, 1, chn, &offset, &len);
-	if (filter && !hlua_filter_from_payload(filter))
+	if (filter && !hlua_filter_from_payload(filter, chn))
 		WILL_LJMP(lua_error(L));
 
 
@@ -4618,7 +4618,8 @@ __LJMP static int hlua_channel_send_yield(lua_State *L, int status, lua_KContext
 		len = sz - l;
 	}
 
-	ret = _hlua_channel_insert(chn, L, ist2(str, len), offset);
+	/* <l> bytes were already sent by a previous pass, resume from there */
+	ret = _hlua_channel_insert(chn, L, ist2(str + l, len), offset);
 	if (ret == -1) {
 		lua_pop(L, 1);
 		lua_pushinteger(L, -1);
@@ -4711,7 +4712,7 @@ __LJMP static int hlua_channel_forward_yield(lua_State *L, int status, lua_KCont
 	len = ci_data(chn);
 
 	filter = hlua_channel_filter(L, 1, chn, &offset, &len);
-	if (filter && !hlua_filter_from_payload(filter))
+	if (filter && !hlua_filter_from_payload(filter, chn))
 		WILL_LJMP(lua_error(L));
 
 	max = fwd - l;
@@ -4818,10 +4819,14 @@ __LJMP static int hlua_channel_is_full(lua_State *L)
 __LJMP static int hlua_channel_may_recv(lua_State *L)
 {
 	struct channel *chn;
+	int may_recv;
 
 	MAY_LJMP(check_args(L, 1, "may_recv"));
 	chn = MAY_LJMP(hlua_checkchannel(L, 1));
-	lua_pushboolean(L, (!channel_input_closed(chn) && channel_may_recv(chn)));
+	may_recv = !hlua_channel_fully_visible(L, chn) || (!channel_input_closed(chn) &&
+							  channel_may_recv(chn));
+
+	lua_pushboolean(L, may_recv);
 	return 1;
 }
 
@@ -5852,9 +5857,6 @@ __LJMP static int hlua_applet_http_getline_yield(lua_State *L, int status, lua_K
 
 		vlen = sz;
 		switch (type) {
-			case HTX_BLK_UNUSED:
-				break;
-
 			case HTX_BLK_DATA:
 				v = htx_get_blk_value(htx, blk);
 				vlen = v.len;
@@ -5868,6 +5870,7 @@ __LJMP static int hlua_applet_http_getline_yield(lua_State *L, int status, lua_K
 
 			case HTX_BLK_TLR:
 			case HTX_BLK_EOT:
+				http_ctx->flags |= APPLET_REQ_RECV;
 				stop = 1;
 				break;
 
@@ -5875,20 +5878,17 @@ __LJMP static int hlua_applet_http_getline_yield(lua_State *L, int status, lua_K
 				break;
 		}
 
-		if (sz == vlen)
+		if (sz == vlen) {
+			if (blk->flags & HTX_BLK_FL_EOM) {
+				http_ctx->flags |= APPLET_REQ_RECV;
+				stop = 1;
+			}
 			blk = htx_remove_blk(htx, blk);
+		}
 		else {
 			htx_cut_data_blk(htx, blk, vlen);
 			break;
 		}
-	}
-
-	/* The message was fully consumed and no more data are expected
-	 * (EOM flag set).
-	 */
-	if (htx_is_empty(htx) && (htx->flags & HTX_FL_EOM)) {
-		http_ctx->flags |= APPLET_REQ_RECV;
-		stop = 1;
 	}
 
 	htx_to_buf(htx, inbuf);
@@ -5952,9 +5952,6 @@ __LJMP static int hlua_applet_http_recv_yield(lua_State *L, int status, lua_KCon
 
 		vlen = sz;
 		switch (type) {
-			case HTX_BLK_UNUSED:
-				break;
-
 			case HTX_BLK_DATA:
 				v = htx_get_blk_value(htx, blk);
 				vlen = v.len;
@@ -5967,6 +5964,7 @@ __LJMP static int hlua_applet_http_recv_yield(lua_State *L, int status, lua_KCon
 
 			case HTX_BLK_TLR:
 			case HTX_BLK_EOT:
+				http_ctx->flags |= APPLET_REQ_RECV;
 				len = 0;
 				break;
 
@@ -5974,20 +5972,17 @@ __LJMP static int hlua_applet_http_recv_yield(lua_State *L, int status, lua_KCon
 				break;
 		}
 
-		if (sz == vlen)
+		if (sz == vlen) {
+			if (blk->flags & HTX_BLK_FL_EOM) {
+				http_ctx->flags |= APPLET_REQ_RECV;
+				len = 0;
+			}
 			blk = htx_remove_blk(htx, blk);
+		}
 		else {
 			htx_cut_data_blk(htx, blk, vlen);
 			break;
 		}
-	}
-
-	/* The message was fully consumed and no more data are expected
-	 * (EOM flag set).
-	 */
-	if (htx_is_empty(htx) && (htx->flags & HTX_FL_EOM)) {
-		http_ctx->flags |= APPLET_REQ_RECV;
-		len = 0;
 	}
 
 	htx_to_buf(htx, inbuf);
@@ -6213,6 +6208,13 @@ __LJMP static int hlua_applet_http_send_response(lua_State *L)
 	/* Send the message at once. */
 	htx = htx_from_buf(outbuf);
 	h1m_init_res(&h1m);
+
+	/* no final response can follow an interim one */
+	if (http_ctx->status < 200 && http_ctx->status != 101) {
+		hlua_pusherror(L, "Lua applet http '%s': interim responses are not supported.\n",
+		               luactx->appctx->applet->name);
+		WILL_LJMP(lua_error(L));
+	}
 
 	/* Use the same http version than the request. */
 	status = ultoa_r(http_ctx->status, trash.area, trash.size);
@@ -6936,6 +6938,17 @@ static struct filter *hlua_http_msg_filter(lua_State *L, int ud, struct http_msg
 	return filter;
 }
 
+/* Helper function to know if all data in an HTX message are visible.
+ * Returns 1 if no filter are attached to the HTTP message or if all HTX data are
+ * visible by the filter Otherwise 0 is returned. */
+static int hlua_http_msg_fully_visible(lua_State *L, struct http_msg *msg, struct htx *htx)
+{
+	size_t offset, len;
+
+	hlua_http_msg_filter(L, 1, msg, &offset, &len);
+	return (offset + len == htx->data);
+}
+
 /* Returns true if the channel attached to the HTTP message is the response
  * channel.
  */
@@ -7284,11 +7297,31 @@ __LJMP static int hlua_http_msg_may_recv(lua_State *L)
 {
 	struct http_msg *msg;
 	struct htx *htx;
+	int may_recv;
 
 	MAY_LJMP(check_args(L, 1, "may_recv"));
 	msg = MAY_LJMP(hlua_checkhttpmsg(L, 1));
 	htx = htxbuf(&msg->chn->buf);
-	lua_pushboolean(L, (htx_expect_more(htx) && !channel_input_closed(msg->chn) && channel_may_recv(msg->chn)));
+	may_recv = !hlua_http_msg_fully_visible(L, msg, htx) || (htx_expect_more(htx) &&
+								 !channel_input_closed(msg->chn) &&
+								 channel_may_recv(msg->chn));
+
+	lua_pushboolean(L, may_recv);
+	return 1;
+}
+
+/* Returns true if the HTTP message is closed */
+__LJMP static int hlua_http_msg_is_closed(lua_State *L)
+{
+	struct http_msg *msg;
+	struct htx *htx;
+	int closed;
+
+	MAY_LJMP(check_args(L, 1, "closed"));
+	msg = MAY_LJMP(hlua_checkhttpmsg(L, 1));
+	htx = htxbuf(&msg->chn->buf);
+	closed = hlua_http_msg_fully_visible(L, msg, htx) && channel_input_closed(msg->chn);
+	lua_pushboolean(L, closed);
 	return 1;
 }
 
@@ -7297,11 +7330,13 @@ __LJMP static int hlua_http_msg_is_eom(lua_State *L)
 {
 	struct http_msg *msg;
 	struct htx *htx;
+	int eom;
 
-	MAY_LJMP(check_args(L, 1, "may_recv"));
+	MAY_LJMP(check_args(L, 1, "eom"));
 	msg = MAY_LJMP(hlua_checkhttpmsg(L, 1));
 	htx = htxbuf(&msg->chn->buf);
-	lua_pushboolean(L, !htx_expect_more(htx));
+	eom = hlua_http_msg_fully_visible(L, msg, htx) && htx_msg_ended(htx);
+	lua_pushboolean(L, eom);
 	return 1;
 }
 
@@ -7356,9 +7391,6 @@ static int _hlua_http_msg_dup(struct http_msg *msg, lua_State *L, size_t offset,
 		struct ist v;
 
 		switch (type) {
-			case HTX_BLK_UNUSED:
-				break;
-
 			case HTX_BLK_DATA:
 				v = htx_get_blk_value(htx, blk);
 				v = istadv(v, offset);
@@ -7369,15 +7401,13 @@ static int _hlua_http_msg_dup(struct http_msg *msg, lua_State *L, size_t offset,
 				break;
 
 			default:
-				if (!ret)
-					goto no_data;
 				goto end;
 		}
 		offset = 0;
 	}
 
-end:
-	if (!ret && (htx->flags & HTX_FL_EOM))
+  end:
+	if (!ret)
 		goto no_data;
 	luaL_pushresult(&b);
 	return ret;
@@ -7446,6 +7476,12 @@ static void _hlua_http_msg_delete(struct http_msg *msg, struct filter *filter, s
 	struct htx_blk *blk;
 	struct htx_ret htxret;
 	size_t ret = 0;
+	int eom;
+
+	/* Removed blocks may carry the EOM flag. In this case, the flag must be
+	 * set again on the last remaining block to keep the message complete.
+	 */
+	eom = htx_msg_ended(htx);
 
 	/* Be sure <len> is always the amount of DATA to remove */
 	if (htx->data == offset+len && htx_get_tail_type(htx) == HTX_BLK_DATA) {
@@ -7494,9 +7530,6 @@ static void _hlua_http_msg_delete(struct http_msg *msg, struct filter *filter, s
 		uint32_t sz = htx_get_blksz(blk);
 
 		switch (type) {
-			case HTX_BLK_UNUSED:
-				break;
-
 			case HTX_BLK_DATA:
 				if (len < sz) {
 					/* don't discard whole blk, only part of it
@@ -7520,10 +7553,20 @@ static void _hlua_http_msg_delete(struct http_msg *msg, struct filter *filter, s
 	}
 
 end:
+	if (eom && !htx_msg_ended(htx)) {
+		unsigned int data = htx->data;
+
+		/* Restore the EOM flag. An EOT block may be added to carry it if
+		 * the message is now empty. In this case, it must be accounted
+		 * for as inserted data.
+		 */
+		htx_set_eom(htx);
+		ret -= (htx->data - data);
+	}
 	flt_update_offsets(filter, msg->chn, -ret);
 	flt_ctx->cur_len[CHN_IDX(msg->chn)] -= ret;
-	/* WARNING: we don't call htx_to_buf() on purpose, because we don't want
-	 *          to loose the EOM flag if the message is empty.
+	/* WARNING: we don't call htx_to_buf() on purpose, because the caller may
+	 *          still add data in the message.
 	 */
 }
 
@@ -7548,7 +7591,7 @@ __LJMP static int hlua_http_msg_get_body(lua_State *L)
 		WILL_LJMP(lua_error(L));
 
 	filter = hlua_http_msg_filter(L, 1, msg, &output, &input);
-	if (!filter || !hlua_filter_from_payload(filter))
+	if (!filter || !hlua_filter_from_payload(filter, msg->chn))
 		WILL_LJMP(lua_error(L));
 
 	if (!ci_data(msg->chn) && channel_input_closed(msg->chn)) {
@@ -7607,7 +7650,7 @@ __LJMP static int hlua_http_msg_append(lua_State *L)
 
 	str = MAY_LJMP(luaL_checklstring(L, 2, &sz));
 	filter = hlua_http_msg_filter(L, 1, msg, &offset, &len);
-	if (!filter || !hlua_filter_from_payload(filter))
+	if (!filter || !hlua_filter_from_payload(filter, msg->chn))
 		WILL_LJMP(lua_error(L));
 
 	ret = _hlua_http_msg_insert(msg, filter, ist2(str, sz), offset+len);
@@ -7637,7 +7680,7 @@ __LJMP static int hlua_http_msg_prepend(lua_State *L)
 
 	str = MAY_LJMP(luaL_checklstring(L, 2, &sz));
 	filter = hlua_http_msg_filter(L, 1, msg, &offset, &len);
-	if (!filter || !hlua_filter_from_payload(filter))
+	if (!filter || !hlua_filter_from_payload(filter, msg->chn))
 		WILL_LJMP(lua_error(L));
 
 	ret = _hlua_http_msg_insert(msg, filter, ist2(str, sz), offset);
@@ -7670,7 +7713,7 @@ __LJMP static int hlua_http_msg_insert_data(lua_State *L)
 
 	str = MAY_LJMP(luaL_checklstring(L, 2, &sz));
 	filter = hlua_http_msg_filter(L, 1, msg, &output, &input);
-	if (!filter || !hlua_filter_from_payload(filter))
+	if (!filter || !hlua_filter_from_payload(filter, msg->chn))
 		WILL_LJMP(lua_error(L));
 
 	offset = output;
@@ -7711,7 +7754,7 @@ __LJMP static int hlua_http_msg_del_data(lua_State *L)
 		WILL_LJMP(lua_error(L));
 
 	filter = hlua_http_msg_filter(L, 1, msg, &output, &input);
-	if (!filter || !hlua_filter_from_payload(filter))
+	if (!filter || !hlua_filter_from_payload(filter, msg->chn))
 		WILL_LJMP(lua_error(L));
 
 	offset = output;
@@ -7772,7 +7815,7 @@ __LJMP static int hlua_http_msg_set_data(lua_State *L)
 
 	str = MAY_LJMP(luaL_checklstring(L, 2, &sz));
 	filter = hlua_http_msg_filter(L, 1, msg, &output, &input);
-	if (!filter || !hlua_filter_from_payload(filter))
+	if (!filter || !hlua_filter_from_payload(filter, msg->chn))
 		WILL_LJMP(lua_error(L));
 
 	offset = output;
@@ -7836,7 +7879,7 @@ __LJMP static int hlua_http_msg_send(lua_State *L)
 
 	str = MAY_LJMP(luaL_checklstring(L, 2, &sz));
 	filter = hlua_http_msg_filter(L, 1, msg, &offset, &len);
-	if (!filter || !hlua_filter_from_payload(filter))
+	if (!filter || !hlua_filter_from_payload(filter, msg->chn))
 		WILL_LJMP(lua_error(L));
 
 	/* Return an error if the channel's output is closed */
@@ -7886,7 +7929,7 @@ __LJMP static int hlua_http_msg_forward(lua_State *L)
 
 	fwd = MAY_LJMP(luaL_checkinteger(L, 2));
 	filter = hlua_http_msg_filter(L, 1, msg, &offset, &len);
-	if (!filter || !hlua_filter_from_payload(filter))
+	if (!filter || !hlua_filter_from_payload(filter, msg->chn))
 		WILL_LJMP(lua_error(L));
 
 	/* Nothing to do, just return */
@@ -7929,7 +7972,16 @@ __LJMP static int hlua_http_msg_set_eom(lua_State *L)
 	MAY_LJMP(check_args(L, 1, "set_eom"));
 	msg = MAY_LJMP(hlua_checkhttpmsg(L, 1));
 	htx = htxbuf(&msg->chn->buf);
-	htx->flags |= HTX_FL_EOM;
+
+	/* Setting the EOM is only meaningful on data visible by the current
+	 * filter. Otherwise, the end of the message may already be reached,
+	 * an earlier filter holding data back, and setting it again would
+	 * duplicate it.
+	 */
+	if (!hlua_http_msg_fully_visible(L, msg, htx))
+		WILL_LJMP(luaL_error(L, "The 'set_eom' function cannot be called when not all data are visible."));
+
+	htx_set_eom(htx);
 	return 0;
 }
 
@@ -7942,494 +7994,30 @@ __LJMP static int hlua_http_msg_unset_eom(lua_State *L)
 {
 	struct http_msg *msg;
 	struct htx *htx;
+	struct htx_blk *blk;
 
-	MAY_LJMP(check_args(L, 1, "set_eom"));
+	MAY_LJMP(check_args(L, 1, "unset_eom"));
 	msg = MAY_LJMP(hlua_checkhttpmsg(L, 1));
 	htx = htxbuf(&msg->chn->buf);
-	htx->flags &= ~HTX_FL_EOM;
-	return 0;
-}
 
-/*
- *
- *
- * Class HTTPClient
- *
- *
- */
-__LJMP static struct hlua_httpclient *hlua_checkhttpclient(lua_State *L, int ud)
-{
-	return MAY_LJMP(hlua_checkudata(L, ud, class_httpclient_ref));
-}
-
-
-/* stops the httpclient and ask it to kill itself */
-__LJMP static int hlua_httpclient_gc(lua_State *L)
-{
-	struct hlua_httpclient *hlua_hc;
-
-	MAY_LJMP(check_args(L, 1, "__gc"));
-
-	hlua_hc = MAY_LJMP(hlua_checkhttpclient(L, 1));
-
-	if (MT_LIST_DELETE(&hlua_hc->by_hlua)) {
-		/* we won the race against hlua_httpclient_destroy_all() */
-		httpclient_stop_and_destroy(hlua_hc->hc);
-		hlua_hc->hc = NULL;
-	}
-
-	return 0;
-}
-
-
-__LJMP static int hlua_httpclient_new(lua_State *L)
-{
-	struct hlua_httpclient *hlua_hc;
-	struct hlua *hlua;
-
-	/* Get hlua struct, or NULL if we execute from main lua state */
-	hlua = hlua_gethlua(L);
-	if (!hlua)
-		return 0;
-
-	/* Check stack size. */
-	if (!lua_checkstack(L, 3)) {
-		hlua_pusherror(L, "httpclient: full stack");
-		goto err;
-	}
-	/* Create the object: obj[0] = userdata. */
-	lua_newtable(L);
-	hlua_hc = MAY_LJMP(lua_newuserdata(L, sizeof(*hlua_hc)));
-	lua_rawseti(L, -2, 0);
-	memset(hlua_hc, 0, sizeof(*hlua_hc));
-
-	hlua_hc->hc = httpclient_new(hlua, 0, IST_NULL);
-	if (!hlua_hc->hc)
-		goto err;
-
-	MT_LIST_APPEND(&hlua->hc_list, &hlua_hc->by_hlua);
-
-	/* Pop a class stream metatable and affect it to the userdata. */
-	lua_rawgeti(L, LUA_REGISTRYINDEX, class_httpclient_ref);
-	lua_setmetatable(L, -2);
-
-	return 1;
-
- err:
-	WILL_LJMP(lua_error(L));
-	return 0;
-}
-
-
-/*
- * Callback of the httpclient, this callback wakes the lua task up, once the
- * httpclient receives some data
- *
- */
-
-static void hlua_httpclient_cb(struct httpclient *hc)
-{
-	struct hlua *hlua = hc->caller;
-
-	if (!hlua || !hlua->task)
-		return;
-
-	task_wakeup(hlua->task, TASK_WOKEN_MSG);
-}
-
-/*
- * Fill the lua stack with headers from the httpclient response
- * This works the same way as the hlua_http_get_headers() function
- */
-__LJMP static int hlua_httpclient_get_headers(lua_State *L, struct hlua_httpclient *hlua_hc)
-{
-	struct http_hdr *hdr;
-
-	lua_newtable(L);
-
-	for (hdr = hlua_hc->hc->res.hdrs; hdr && isttest(hdr->n); hdr++) {
-		struct ist n, v;
-		int len;
-
-		n = hdr->n;
-		v = hdr->v;
-
-		/* Check for existing entry:
-		 * assume that the table is on the top of the stack, and
-		 * push the key in the stack, the function lua_gettable()
-		 * perform the lookup.
-		 */
-
-		lua_pushlstring(L, n.ptr, n.len);
-		lua_gettable(L, -2);
-
-		switch (lua_type(L, -1)) {
-			case LUA_TNIL:
-				/* Table not found, create it. */
-				lua_pop(L, 1); /* remove the nil value. */
-				lua_pushlstring(L, n.ptr, n.len);  /* push the header name as key. */
-				lua_newtable(L); /* create and push empty table. */
-				lua_pushlstring(L, v.ptr, v.len); /* push header value. */
-				lua_rawseti(L, -2, 0); /* index header value (pop it). */
-				lua_rawset(L, -3); /* index new table with header name (pop the values). */
-				break;
-
-			case LUA_TTABLE:
-				/* Entry found: push the value in the table. */
-				len = lua_rawlen(L, -1);
-				lua_pushlstring(L, v.ptr, v.len); /* push header value. */
-				lua_rawseti(L, -2, len+1); /* index header value (pop it). */
-				lua_pop(L, 1); /* remove the table (it is stored in the main table). */
-				break;
-
-			default:
-				/* Other cases are errors. */
-				hlua_pusherror(L, "internal error during the parsing of headers.");
-				WILL_LJMP(lua_error(L));
-		}
-	}
-	return 1;
-}
-
-/*
- * Allocate and return an array of http_hdr ist extracted from the <headers> lua table
- *
- * Caller must free the result
- */
-struct http_hdr *hlua_httpclient_table_to_hdrs(lua_State *L)
-{
-	struct http_hdr hdrs[global.tune.max_http_hdr];
-	struct http_hdr *result = NULL;
-	uint32_t hdr_num = 0;
-
-	lua_pushnil(L);
-	while (lua_next(L, -2) != 0) {
-		struct ist name, value;
-		const char *n, *v;
-		size_t nlen, vlen;
-
-		if (!lua_isstring(L, -2) || !lua_istable(L, -1)) {
-			/* Skip element if the key is not a string or if the value is not a table */
-			goto next_hdr;
-		}
-
-		n = lua_tolstring(L, -2, &nlen);
-		name = ist2(n, nlen);
-
-		/* Loop on header's values */
-		lua_pushnil(L);
-		while (lua_next(L, -2)) {
-			if (!lua_isstring(L, -1)) {
-				/* Skip the value if it is not a string */
-				goto next_value;
-			}
-
-			if (hdr_num >= global.tune.max_http_hdr) {
-				lua_pop(L, 2);
-				goto skip_headers;
-			}
-
-			v = lua_tolstring(L, -1, &vlen);
-			value = ist2(v, vlen);
-			name = ist2(n, nlen);
-
-			hdrs[hdr_num].n = istdup(name);
-			hdrs[hdr_num].v = istdup(value);
-
-			hdr_num++;
-
-		  next_value:
-			lua_pop(L, 1);
-		}
-
-	  next_hdr:
-		lua_pop(L, 1);
-
-	}
-
-	if (hdr_num) {
-		/* alloc and copy the headers in the httpclient struct */
-		result = calloc((hdr_num + 1), sizeof(*result));
-		if (!result)
-			goto skip_headers;
-		memcpy(result, hdrs, sizeof(struct http_hdr) * (hdr_num + 1));
-
-		result[hdr_num].n = IST_NULL;
-		result[hdr_num].v = IST_NULL;
-	}
-
-skip_headers:
-
-	return result;
-}
-
-
-/*
- * For each yield, checks if there is some data in the httpclient and push them
- * in the lua buffer, once the httpclient finished its job, push the result on
- * the stack
- */
-__LJMP static int hlua_httpclient_rcv_yield(lua_State *L, int status, lua_KContext ctx)
-{
-	struct buffer *tr;
-	int res;
-	struct hlua *hlua = hlua_gethlua(L);
-	struct hlua_httpclient *hlua_hc = hlua_checkhttpclient(L, 1);
-
-
-	tr = get_trash_chunk();
-
-	res = httpclient_res_xfer(hlua_hc->hc, tr);
-	luaL_addlstring(&hlua_hc->b, b_orig(tr), res);
-
-	if (!httpclient_data(hlua_hc->hc) && httpclient_ended(hlua_hc->hc)) {
-
-		luaL_pushresult(&hlua_hc->b);
-		lua_settable(L, -3);
-
-		lua_pushstring(L, "status");
-		lua_pushinteger(L, hlua_hc->hc->res.status);
-		lua_settable(L, -3);
-
-
-		lua_pushstring(L, "reason");
-		lua_pushlstring(L, hlua_hc->hc->res.reason.ptr, hlua_hc->hc->res.reason.len);
-		lua_settable(L, -3);
-
-		lua_pushstring(L, "headers");
-		hlua_httpclient_get_headers(L, hlua_hc);
-		lua_settable(L, -3);
-
-		return 1;
-	}
-
-	if (httpclient_data(hlua_hc->hc))
-		task_wakeup(hlua->task, TASK_WOKEN_MSG);
-
-	MAY_LJMP(hlua_yieldk(L, 0, 0, hlua_httpclient_rcv_yield, TICK_ETERNITY, 0));
-
-	return 0;
-}
-
-/*
- * Call this when trying to stream a body during a request
- */
-__LJMP static int hlua_httpclient_snd_yield(lua_State *L, int status, lua_KContext ctx)
-{
-	struct hlua *hlua;
-	struct hlua_httpclient *hlua_hc = hlua_checkhttpclient(L, 1);
-	const char *body_str = NULL;
-	int ret;
-	int end = 0;
-	size_t buf_len;
-	size_t to_send = 0;
-
-	hlua = hlua_gethlua(L);
-
-	if (!hlua || !hlua->task)
-		WILL_LJMP(luaL_error(L, "The 'get' function is only allowed in "
-		                     "'frontend', 'backend' or 'task'"));
-
-	ret = lua_getfield(L, -1, "body");
-	if (ret != LUA_TSTRING)
-		goto rcv;
-
-	body_str = lua_tolstring(L, -1, &buf_len);
-	lua_pop(L, 1);
-
-	to_send = buf_len - hlua_hc->sent;
-
-	if ((hlua_hc->sent + to_send) >= buf_len)
-		end = 1;
-
-	/* the end flag is always set since we are using the whole remaining size */
-	hlua_hc->sent += httpclient_req_xfer(hlua_hc->hc, ist2(body_str + hlua_hc->sent, to_send), end);
-
-	if (buf_len > hlua_hc->sent) {
-		/* still need to process the buffer */
-		MAY_LJMP(hlua_yieldk(L, 0, 0, hlua_httpclient_snd_yield, TICK_ETERNITY, 0));
-	} else {
-		goto rcv;
-		/* we sent the whole request buffer we can recv */
-	}
-	return 0;
-
-rcv:
-
-	/* we return a "res" object */
-	lua_newtable(L);
-
-	lua_pushstring(L, "body");
-	luaL_buffinit(L, &hlua_hc->b);
-
-	task_wakeup(hlua->task, TASK_WOKEN_MSG);
-	MAY_LJMP(hlua_yieldk(L, 0, 0, hlua_httpclient_rcv_yield, TICK_ETERNITY, 0));
-
-	return 1;
-}
-
-/*
- * Send an HTTP request and wait for a response
- */
-
-__LJMP static int hlua_httpclient_send(lua_State *L, enum http_meth_t meth)
-{
-	struct hlua_httpclient *hlua_hc;
-	struct http_hdr *hdrs = NULL;
-	struct http_hdr *hdrs_i = NULL;
-	struct hlua *hlua;
-	const char *url_str = NULL;
-	const char *body_str = NULL;
-	size_t buf_len = 0;
-	int ret;
-
-	hlua = hlua_gethlua(L);
-
-	if (!hlua || !hlua->task)
-		WILL_LJMP(luaL_error(L, "The 'get' function is only allowed in "
-		                     "'frontend', 'backend' or 'task'"));
-
-	if (lua_gettop(L) != 2 || lua_type(L, -1) != LUA_TTABLE)
-		WILL_LJMP(luaL_error(L, "'get' needs a table as argument"));
-
-	hlua_hc = hlua_checkhttpclient(L, 1);
-
-	/* An HTTPclient instance must never process more that one request. So
-	 * at this stage, it must never have been started.
+	/* Unsetting the EOM is only meaningful on data visible by the current
+	 * filter. Otherwise, the end of the message may not be reached yet, an
+	 * earlier filter holding data back, and the flag could not be removed
+	 * from it.
 	 */
-	if (httpclient_started(hlua_hc->hc))
-		WILL_LJMP(luaL_error(L, "httpclient instance cannot be reused. It must process at most one request"));
+	if (!hlua_http_msg_fully_visible(L, msg, htx))
+		WILL_LJMP(luaL_error(L, "The 'unset_eom' function cannot be called when not all data are visible."));
 
-	lua_pushnil(L);  /* first key */
-	while (lua_next(L, 2)) {
-		if (strcmp(lua_tostring(L, -2), "dst") == 0) {
-			if (httpclient_set_dst(hlua_hc->hc, lua_tostring(L, -1)) < 0)
-				WILL_LJMP(luaL_error(L, "Can't use the 'dst' argument"));
+	if (!htx_msg_ended(htx))
+		return 0;
 
-		} else if (strcmp(lua_tostring(L, -2), "url") == 0) {
-			if (lua_type(L, -1) != LUA_TSTRING)
-				WILL_LJMP(luaL_error(L, "invalid parameter in 'url', must be a string"));
-			url_str = lua_tostring(L, -1);
-
-		} else if (strcmp(lua_tostring(L, -2), "timeout") == 0) {
-			if (lua_type(L, -1) != LUA_TNUMBER)
-				WILL_LJMP(luaL_error(L, "invalid parameter in 'timeout', must be a number"));
-			httpclient_set_timeout(hlua_hc->hc, lua_tointeger(L, -1));
-
-		} else if (strcmp(lua_tostring(L, -2), "headers") == 0) {
-			if (lua_type(L, -1) != LUA_TTABLE)
-				WILL_LJMP(luaL_error(L, "invalid parameter in 'headers', must be a table"));
-			hdrs = hlua_httpclient_table_to_hdrs(L);
-
-		} else if (strcmp(lua_tostring(L, -2), "body") == 0) {
-			if (lua_type(L, -1) != LUA_TSTRING)
-				WILL_LJMP(luaL_error(L, "invalid parameter in 'body', must be a string"));
-			body_str = lua_tolstring(L, -1, &buf_len);
-
-		} else {
-			WILL_LJMP(luaL_error(L, "'%s' invalid parameter name", lua_tostring(L, -2)));
+	for (blk = htx_get_tail_blk(htx); blk; blk = htx_get_prev_blk(htx, blk)) {
+		if (blk->flags & HTX_BLK_FL_EOM) {
+			blk->flags &= ~HTX_BLK_FL_EOM;
+			break;
 		}
-		/* removes 'value'; keeps 'key' for next iteration */
-		lua_pop(L, 1);
 	}
-
-	if (!url_str) {
-		WILL_LJMP(luaL_error(L, "'get' need a 'url' argument"));
-		return 0;
-	}
-
-	hlua_hc->sent = 0;
-
-	istfree(&hlua_hc->hc->req.url);
-	hlua_hc->hc->req.url = istdup(ist(url_str));
-	hlua_hc->hc->req.meth = meth;
-
-	/* update the httpclient callbacks */
-	hlua_hc->hc->ops.res_stline = hlua_httpclient_cb;
-	hlua_hc->hc->ops.res_headers = hlua_httpclient_cb;
-	hlua_hc->hc->ops.res_payload = hlua_httpclient_cb;
-	hlua_hc->hc->ops.res_end = hlua_httpclient_cb;
-
-	/* a body is available, it will use the request callback */
-	if (body_str && buf_len) {
-		hlua_hc->hc->ops.req_payload = hlua_httpclient_cb;
-	}
-
-	ret = httpclient_req_gen(hlua_hc->hc, hlua_hc->hc->req.url, meth, hdrs, IST_NULL);
-
-	/* free the temporary headers array */
-	hdrs_i = hdrs;
-	while (hdrs_i && isttest(hdrs_i->n)) {
-		istfree(&hdrs_i->n);
-		istfree(&hdrs_i->v);
-		hdrs_i++;
-	}
-	ha_free(&hdrs);
-
-
-	if (ret != ERR_NONE) {
-		WILL_LJMP(luaL_error(L, "Can't generate the HTTP request"));
-		return 0;
-	}
-
-	if (!httpclient_start(hlua_hc->hc))
-		WILL_LJMP(luaL_error(L, "couldn't start the httpclient"));
-
-	MAY_LJMP(hlua_yieldk(L, 0, 0, hlua_httpclient_snd_yield, TICK_ETERNITY, 0));
-
 	return 0;
-}
-
-/*
- * Sends an HTTP HEAD request and wait for a response
- *
- * httpclient:head(url, headers, payload)
- */
-__LJMP static int hlua_httpclient_head(lua_State *L)
-{
-	return hlua_httpclient_send(L, HTTP_METH_HEAD);
-}
-
-/*
- * Send an HTTP GET request and wait for a response
- *
- * httpclient:get(url, headers, payload)
- */
-__LJMP static int hlua_httpclient_get(lua_State *L)
-{
-	return hlua_httpclient_send(L, HTTP_METH_GET);
-
-}
-
-/*
- * Sends an HTTP PUT request and wait for a response
- *
- * httpclient:put(url, headers, payload)
- */
-__LJMP static int hlua_httpclient_put(lua_State *L)
-{
-	return hlua_httpclient_send(L, HTTP_METH_PUT);
-}
-
-/*
- * Send an HTTP POST request and wait for a response
- *
- * httpclient:post(url, headers, payload)
- */
-__LJMP static int hlua_httpclient_post(lua_State *L)
-{
-	return hlua_httpclient_send(L, HTTP_METH_POST);
-}
-
-
-/*
- * Sends an HTTP DELETE request and wait for a response
- *
- * httpclient:delete(url, headers, payload)
- */
-__LJMP static int hlua_httpclient_delete(lua_State *L)
-{
-	return hlua_httpclient_send(L, HTTP_METH_DELETE);
 }
 
 /*
@@ -8961,7 +8549,7 @@ __LJMP static int hlua_txn_forward_reply(lua_State *L, struct stream *s)
 	    (body_len && !htx_add_data_atonce(htx, ist2(body, body_len))))
 		goto fail;
 
-	htx->flags |= HTX_FL_EOM;
+	htx_set_eom(htx);
 
 	/* Now, forward the response and terminate the transaction */
 	s->txn.http->status = code;
@@ -9480,25 +9068,24 @@ __LJMP static int hlua_set_nice(lua_State *L)
 /* safe lua coroutine.create() function:
  *
  * This is a simple wrapper for coroutine.create() that
- * ensures the current hlua state ctx is available from
- * the new subroutine state
+ * ensures the coroutine cannot be created from sub ctx,
+ * because then the coroutine could outlive its parent
+ * ctx and Lua doesn't provide a way for the parent ctx
+ * to destroy child threads.
  */
 __LJMP static int hlua_coroutine_create(lua_State *L)
 {
 	lua_State *new; /* new coroutine state */
-	struct hlua **hlua_store;
 	struct hlua *hlua = hlua_gethlua(L);
+
+	if (hlua) {
+		luaL_error(L, "Creating coroutine from sub context (that is, outside from init/body) is not supported. Check out core.register_task() instead.");
+		return 0; /* not reached */
+	}
 
 	new = lua_newthread(L);
 	if (!new)
 		return 0;
-
-	hlua_store = lua_getextraspace(new);
-	/* Expose current hlua ctx on new lua thread
-	 * (hlua_gethlua() will properly return the last "known"
-	 *  hlua ctx instead of NULL when it is called from such coroutines)
-	 */
-	*hlua_store = hlua;
 
 	/* new lua thread is on the top of the stack, we
 	 * need to duplicate first stack argument (<f> from coroutine.create(<f>))
@@ -9509,6 +9096,24 @@ __LJMP static int hlua_coroutine_create(lua_State *L)
 	/* move <f> function to the new stack */
 	lua_xmove(L, new, 1);
 	/* new lua thread is back at the top of the stack */
+	return 1;
+}
+
+/* safe lua coroutine.wrap() function:
+ *
+ * This is a simple wrapper for coroutine.wrap() that
+ * ensures the coroutine cannot be created from sub ctx,
+ * because then the coroutine could outlive its parent
+ * ctx and Lua doesn't provide a way for the parent ctx
+ * to destroy child threads.
+ */
+__LJMP static int hlua_coroutine_wrap(lua_State *L)
+{
+	MAY_LJMP(hlua_coroutine_create(L));
+	/* pop thread from the stack so that <f> is at the top
+	 * of the stack
+	 */
+	lua_pop(L, 1);
 	return 1;
 }
 
@@ -10055,14 +9660,53 @@ __LJMP static void hlua_event_hdl_cb_push_args(struct hlua_event_sub *hlua_sub,
 		 * (if it wasn't removed yet, SERVER_DEL will never succeed here)
 		 */
 		px = proxy_find_by_id(e_server->safe.proxy_uuid, PR_CAP_BE, 0);
-		BUG_ON(!px);
-		server = server_find_by_id_unique(px, e_server->safe.puid, e_server->safe.rid);
-		if (server) {
+		if (px) {
+			server = server_find_by_id_unique(px, e_server->safe.puid, e_server->safe.rid);
+			if (server) {
+				lua_pushstring(hlua->T, "reference");
+				hlua_fcn_new_server(hlua->T, server);
+				lua_settable(hlua->T, -3);
+			}
+		}
+	}
+	else if (event_hdl_sub_family_equal(EVENT_HDL_SUB_PROXY, event)) {
+		struct event_hdl_cb_data_proxy *e_proxy = data;
+		struct proxy *px;
+
+		hlua->nargs += 1;
+		lua_newtable(hlua->T);
+		/* Add proxy name */
+		lua_pushstring(hlua->T, "name");
+		lua_pushstring(hlua->T, e_proxy->safe.name);
+		lua_settable(hlua->T, -3);
+		/* Add proxy uuid */
+		lua_pushstring(hlua->T, "uuid");
+		lua_pushinteger(hlua->T, e_proxy->safe.uuid);
+		lua_settable(hlua->T, -3);
+		/* Add proxy cap */
+		lua_pushstring(hlua->T, "cap");
+		lua_pushstring(hlua->T, proxy_cap_str(e_proxy->safe.cap));
+		lua_settable(hlua->T, -3);
+		/* Add server proxy guid */
+		lua_pushstring(hlua->T, "guid");
+		lua_pushstring(hlua->T, e_proxy->safe.guid);
+		lua_settable(hlua->T, -3);
+
+		/* attempt to provide reference proxy object
+		 * (if it wasn't removed yet, PROXY_DEL will never succeed here)
+		 */
+		px = proxy_find_by_id(e_proxy->safe.uuid, e_proxy->safe.cap, 0);
+		if (px) {
 			lua_pushstring(hlua->T, "reference");
-			hlua_fcn_new_server(hlua->T, server);
+			hlua_fcn_new_proxy(hlua->T, px);
 			lua_settable(hlua->T, -3);
 		}
 	}
+#if defined(HAVE_ACME)
+	else if (event_hdl_sub_family_equal(EVENT_HDL_SUB_ACME, event)) {
+		MAY_LJMP(acme_hlua_event_push_args(hlua, event, data));
+	}
+#endif /* HAVE_ACME */
 	/* sub mgmt */
 	hlua->nargs += 1;
 	hlua_fcn_new_event_sub(hlua->T, hlua_sub->sub);
@@ -11420,7 +11064,7 @@ void hlua_applet_http_fct(struct appctx *ctx)
 		int app_idx = 1 - hlua->nargs; /* index of the HTTP applet object in the lua stask */
 
 		inbuf = applet_get_inbuf(ctx);
-		if (!inbuf) {
+		if (!inbuf || !applet_htx_input_data(ctx)) {
 			applet_need_more_data(ctx);
 			yield = 1;
 			goto out;
@@ -11564,22 +11208,16 @@ void hlua_applet_http_fct(struct appctx *ctx)
 		if (!(http_ctx->flags & APPLET_HDR_SENT))
 			goto error;
 
-		/* no more data are expected. If the response buffer is empty
-		 * for a chunked message, be sure to add something (EOT block in
-		 * this case) to have something to send. It is important to be
-		 * sure the EOM flags will be handled by the endpoint.
-		 */
+		/* no more data are expected */
 		res_htx = htx_from_buf(outbuf);
-		if (htx_is_empty(res_htx)) {
-			if (!htx_add_endof(res_htx, HTX_BLK_EOT)) {
-				applet_have_more_data(ctx);
-				yield = 1;
-				goto out;
-			}
+		if (!htx_set_eom(res_htx)) {
+			applet_have_more_data(ctx);
+			yield = 1;
+			goto out;
 		}
-		res_htx->flags |= HTX_FL_EOM;
 		htx_to_buf(res_htx, outbuf);
 		applet_set_eoi(ctx);
+		applet_set_eos(ctx);
 		http_ctx->flags |= APPLET_RSP_SENT;
 	}
 
@@ -11633,6 +11271,21 @@ static void hlua_applet_http_release(struct appctx *ctx)
 	http_ctx->hlua = NULL;
 }
 
+/* Release the private data attached to a Lua action or service rule. */
+static void release_hlua_rule(struct act_rule *rule)
+{
+	if (rule->arg.hlua_rule) {
+		if (rule->arg.hlua_rule->args) {
+			int i;
+
+			for (i = 0; rule->arg.hlua_rule->args[i]; i++)
+				ha_free(&rule->arg.hlua_rule->args[i]);
+			ha_free(&rule->arg.hlua_rule->args);
+		}
+		ha_free(&rule->arg.hlua_rule);
+	}
+}
+
 /* global {tcp|http}-request parser. Return ACT_RET_PRS_OK in
  * success case, else return ACT_RET_PRS_ERR.
  *
@@ -11681,6 +11334,7 @@ static enum act_parse_ret action_register_lua(const char **args, int *cur_arg, s
 
 	rule->action = ACT_CUSTOM;
 	rule->action_ptr = hlua_action;
+	rule->release_ptr = release_hlua_rule;
 	return ACT_RET_PRS_OK;
 
   error:
@@ -11734,6 +11388,7 @@ static enum act_parse_ret action_register_service_http(const char **args, int *c
 	rule->applet.fct = hlua_applet_http_fct;
 	rule->applet.release = hlua_applet_http_release;
 	rule->applet.timeout = hlua_timeout_applet;
+	rule->release_ptr = release_hlua_rule;
 
 	return ACT_RET_PRS_OK;
 }
@@ -11922,6 +11577,7 @@ static enum act_parse_ret action_register_service_tcp(const char **args, int *cu
 	rule->applet.fct = hlua_applet_tcp_fct;
 	rule->applet.release = hlua_applet_tcp_release;
 	rule->applet.timeout = hlua_timeout_applet;
+	rule->release_ptr = release_hlua_rule;
 
 	return 0;
 }
@@ -12465,7 +12121,18 @@ static void hlua_filter_deinit_per_thread(struct proxy *px, struct flt_conf *fco
 
 	state_id = reg_flt_to_stack_id(conf->reg);
 	L = hlua_states[state_id];
+
+	/* The common state is shared by all the threads, which may be running
+	 * Lua code when a dynamically created proxy is destroyed at runtime:
+	 * the reference must be released under the global lock. This is
+	 * uncontended during the startup and the shutdown, where this also
+	 * runs.
+	 */
+	if (!state_id)
+		lua_take_global_lock();
 	hlua_unref(L, conf->ref[state_id]);
+	if (!state_id)
+		lua_drop_global_lock();
 }
 
 static int hlua_filter_init(struct proxy *px, struct flt_conf *fconf)
@@ -12693,11 +12360,51 @@ static void hlua_filter_delete(struct stream *s, struct filter *filter)
 	filter->ctx = NULL;
 }
 
-static int hlua_filter_from_payload(struct filter *filter)
+/* Returns true if the filter is currently processing the payload of the
+ * channel <chn>, from its http_payload or tcp_payload callback. This is the
+ * only context where the data of a channel may be manipulated from lua. The
+ * payload-processing phase is tracked per channel: when a filter processes
+ * the payload of the request, it must not be allowed to manipulate the data
+ * of the response while it is analyzed, and reciprocally.
+ */
+static int hlua_filter_from_payload(struct filter *filter, struct channel *chn)
 {
 	struct hlua_flt_ctx *flt_ctx = filter->ctx;
 
-	return (flt_ctx && !!(flt_ctx->flags & HLUA_FLT_CTX_FL_PAYLOAD));
+	return (flt_ctx && !!(flt_ctx->flags & HLUA_FLT_CTX_FL_PAYLOAD_BIT(CHN_IDX(chn))));
+}
+
+/* Arm the wake-up date set by a lua filter callback on the stream task: the
+ * <flt_hlua> runtime set a wake-up date with filter.wake_time(), to be called
+ * back later to continue its processing
+ */
+static void hlua_flt_set_wake_time(struct stream *s, struct filter *filter, struct hlua *flt_hlua)
+{
+	s->task->expire = tick_first((tick_is_expired(s->task->expire, now_ms) ?
+				      TICK_ETERNITY : s->task->expire),
+				     flt_hlua->wake_time);
+}
+
+/* Called when the stream task is woken up because a timer expired. Rearm any
+ * wake-up date if not expired. Otherwise, report a read event on the channel to
+ * resume the filter evaluation.
+ */
+static void hlua_filter_check_timeouts(struct stream *s, struct filter *filter)
+{
+	struct hlua_flt_ctx *flt_ctx = filter->ctx;
+
+	if (tick_isset(flt_ctx->hlua[0]->wake_time)) {
+		if (tick_is_expired(flt_ctx->hlua[0]->wake_time, now_ms))
+			s->req.flags |= CF_READ_EVENT;
+		else
+			hlua_flt_set_wake_time(s, filter, flt_ctx->hlua[0]);
+	}
+	if (tick_isset(flt_ctx->hlua[1]->wake_time)) {
+		if (tick_is_expired(flt_ctx->hlua[1]->wake_time, now_ms))
+			s->res.flags |= CF_READ_EVENT;
+		else
+			hlua_flt_set_wake_time(s, filter, flt_ctx->hlua[1]);
+	}
 }
 
 static int hlua_filter_callback(struct stream *s, struct filter *filter, const char *fun,
@@ -12808,22 +12515,13 @@ static int hlua_filter_callback(struct stream *s, struct filter *filter, const c
 		}
 		hlua_unlock(flt_hlua);
 
-		/* Set timeout in the required channel. */
-		if (flt_hlua->wake_time != TICK_ETERNITY) {
-			if (dir == SMP_OPT_DIR_REQ)
-				s->req.analyse_exp = flt_hlua->wake_time;
-			else
-				s->res.analyse_exp = flt_hlua->wake_time;
-		}
+		/* Set the wake-up date on the stream task. */
+		hlua_flt_set_wake_time(s, filter, flt_hlua);
 		break;
 	case HLUA_E_AGAIN:
-		/* Set timeout in the required channel. */
-		if (flt_hlua->wake_time != TICK_ETERNITY) {
-			if (dir == SMP_OPT_DIR_REQ)
-				s->req.analyse_exp = flt_hlua->wake_time;
-			else
-				s->res.analyse_exp = flt_hlua->wake_time;
-		}
+		/* Set the wake-up date on the stream task. */
+		hlua_flt_set_wake_time(s, filter, flt_hlua);
+
 		/* Some actions can be wake up when a "write" event
 		 * is detected on a response channel. This is useful
 		 * only for actions targeted on the requests.
@@ -12869,7 +12567,7 @@ static int  hlua_filter_start_analyze(struct stream *s, struct filter *filter, s
 {
 	struct hlua_flt_ctx *flt_ctx = filter->ctx;
 
-	flt_ctx->flags = 0;
+	flt_ctx->flags &= ~HLUA_FLT_CTX_FL_PAYLOAD_BIT(CHN_IDX(chn));
 	return hlua_filter_callback(s, filter, "start_analyze",
 				    (!(chn->flags & CF_ISRESP) ? SMP_OPT_DIR_REQ : SMP_OPT_DIR_RES),
 				    (HLUA_FLT_CB_FINAL | HLUA_FLT_CB_RETVAL | HLUA_FLT_CB_ARG_CHN));
@@ -12879,7 +12577,7 @@ static int  hlua_filter_end_analyze(struct stream *s, struct filter *filter, str
 {
 	struct hlua_flt_ctx *flt_ctx = filter->ctx;
 
-	flt_ctx->flags &= ~HLUA_FLT_CTX_FL_PAYLOAD;
+	flt_ctx->flags &= ~HLUA_FLT_CTX_FL_PAYLOAD_BIT(CHN_IDX(chn));
 	return hlua_filter_callback(s, filter, "end_analyze",
 				    (!(chn->flags & CF_ISRESP) ? SMP_OPT_DIR_REQ : SMP_OPT_DIR_RES),
 				    (HLUA_FLT_CB_FINAL | HLUA_FLT_CB_RETVAL | HLUA_FLT_CB_ARG_CHN));
@@ -12889,7 +12587,7 @@ static int  hlua_filter_http_headers(struct stream *s, struct filter *filter, st
 {
 	struct hlua_flt_ctx *flt_ctx = filter->ctx;
 
-	flt_ctx->flags &= ~HLUA_FLT_CTX_FL_PAYLOAD;
+	flt_ctx->flags &= ~HLUA_FLT_CTX_FL_PAYLOAD_BIT(CHN_IDX(msg->chn));
 	return hlua_filter_callback(s, filter, "http_headers",
 				    (!(msg->chn->flags & CF_ISRESP) ? SMP_OPT_DIR_REQ : SMP_OPT_DIR_RES),
 				    (HLUA_FLT_CB_FINAL | HLUA_FLT_CB_RETVAL | HLUA_FLT_CB_ARG_HTTP_MSG));
@@ -12907,7 +12605,7 @@ static int  hlua_filter_http_payload(struct stream *s, struct filter *filter, st
 	flt_hlua = flt_ctx->hlua[idx];
 	flt_ctx->cur_off[idx] = offset;
 	flt_ctx->cur_len[idx] = len;
-	flt_ctx->flags |= HLUA_FLT_CTX_FL_PAYLOAD;
+	flt_ctx->flags |= HLUA_FLT_CTX_FL_PAYLOAD_BIT(idx);
 	ret = hlua_filter_callback(s, filter, "http_payload", dir, (HLUA_FLT_CB_FINAL | HLUA_FLT_CB_ARG_HTTP_MSG));
 	if (ret != -1) {
 		ret = flt_ctx->cur_len[idx];
@@ -12925,7 +12623,7 @@ static int  hlua_filter_http_end(struct stream *s, struct filter *filter, struct
 {
 	struct hlua_flt_ctx *flt_ctx = filter->ctx;
 
-	flt_ctx->flags &= ~HLUA_FLT_CTX_FL_PAYLOAD;
+	flt_ctx->flags &= ~HLUA_FLT_CTX_FL_PAYLOAD_BIT(CHN_IDX(msg->chn));
 	return hlua_filter_callback(s, filter, "http_end",
 				    (!(msg->chn->flags & CF_ISRESP) ? SMP_OPT_DIR_REQ : SMP_OPT_DIR_RES),
 				    (HLUA_FLT_CB_FINAL | HLUA_FLT_CB_RETVAL | HLUA_FLT_CB_ARG_HTTP_MSG));
@@ -12943,7 +12641,7 @@ static int  hlua_filter_tcp_payload(struct stream *s, struct filter *filter, str
 	flt_hlua = flt_ctx->hlua[idx];
 	flt_ctx->cur_off[idx] = offset;
 	flt_ctx->cur_len[idx] = len;
-	flt_ctx->flags |= HLUA_FLT_CTX_FL_PAYLOAD;
+	flt_ctx->flags |= HLUA_FLT_CTX_FL_PAYLOAD_BIT(idx);
 	ret = hlua_filter_callback(s, filter, "tcp_payload", dir, (HLUA_FLT_CB_FINAL | HLUA_FLT_CB_ARG_CHN));
 	if (ret != -1) {
 		ret = flt_ctx->cur_len[idx];
@@ -12983,6 +12681,7 @@ static int hlua_filter_parse_fct(char **args, int *cur_arg, struct proxy *px,
 	}
 	hlua_flt_ops->attach            = hlua_filter_new;
 	hlua_flt_ops->detach            = hlua_filter_delete;
+	hlua_flt_ops->check_timeouts    = hlua_filter_check_timeouts;
 
 	/* Push the filter class on the stack and resolve all callbacks */
 	hlua_pushref(L, reg_flt->flt_ref[state_id]);
@@ -13057,6 +12756,42 @@ static int hlua_filter_parse_fct(char **args, int *cur_arg, struct proxy *px,
 	free((char *)fconf->id);
 	lua_settop(L, 0);
 	return -1;
+}
+
+/* Parse the arguments of a "lua" filter instance. The lua filter name is the
+ * instance id, as declared with core.register_filter() in a lua script (the id
+ * is mandatory for this class, several instances are allowed). The instance
+ * arguments are passed to the lua filter, relying on the legacy "filter"
+ * keyword parser.
+ * Returns 0 on success, < 0 on error.
+ */
+int hlua_flt_parse_instance(char **args, struct proxy *px, struct filter_instance *inst, char **err)
+{
+	struct flt_kw *kw;
+	char *kw_name = NULL;
+	int ret;
+
+	if (!inst->id) {
+		memprintf(err, "'%s' : missing filter instance id", hlua_filter_cls_name);
+		return -1;
+	}
+
+	kw_name = memprintf(&kw_name, "lua.%s", inst->id);
+	if (!kw_name) {
+		memprintf(err, "out of memory");
+		return -1;
+	}
+	kw = flt_find_kw(kw_name);
+	if (!kw || !kw->parse) {
+		memprintf(err, "unknown lua filter '%s'", inst->id);
+		free(kw_name);
+		return -1;
+	}
+
+	ret = flt_parse_instance_legacy(px, inst, err, kw_name, kw->parse, kw->private);
+
+	free(kw_name);
+	return ret;
 }
 
 __LJMP static int hlua_register_data_filter(lua_State *L)
@@ -13493,6 +13228,7 @@ static int hlua_load_state(char **args, lua_State *L, char **err)
 	return 0;
 }
 
+static int hlua_gload = 0;
 static int hlua_load(char **args, int section_type, struct proxy *curpx,
                      const struct proxy *defpx, const char *file, int line,
                      char **err)
@@ -13507,6 +13243,7 @@ static int hlua_load(char **args, int section_type, struct proxy *curpx,
 	/* loading for global state */
 	hlua_state_id = 0;
 	ha_set_thread(NULL);
+	hlua_gload = 1;
 	return hlua_load_state(&args[1], hlua_states[0], err);
 }
 
@@ -14020,9 +13757,6 @@ int hlua_post_init()
 	struct hlua_function *fcn;
 	struct hlua_reg_filter *reg_flt;
 
-	hlua_body = 0;
-
-
 #if defined(USE_OPENSSL)
 	/* Initialize SSL server. */
 	if (socket_ssl->xprt->prepare_srv) {
@@ -14033,6 +13767,11 @@ int hlua_post_init()
 	}
 #endif
 
+	if (hlua_gload && (global.tune.options & GTUNE_NO_TG_FD_SHARING) &&
+	    global.nbtgroups > 1) {
+		ha_alert("tune.fd.tables per-thread-groups is incompatible with lua-load, please use lua-load-per-thread");
+		return 0;
+	}
 	/* Perform post init of common thread */
 	hlua_state_id = 0;
 	ha_set_thread(&ha_thread_info[0]);
@@ -14136,6 +13875,8 @@ int hlua_post_init()
 
 	if (errors > 0)
 		return 0;
+
+	hlua_body = 0;
 
 	/* after this point, this global will no longer be used, so set to
 	 * -1 in order to have probably a segfault if someone use it
@@ -14290,10 +14031,12 @@ lua_State *hlua_init_state(int thread_num)
 	 *
 	 */
 
-	/* push our "safe" coroutine.create() function */
+	/* push our "safe" coroutine.create() and .wrap() functions */
 	lua_getglobal(L, "coroutine");
 	lua_pushcclosure(L, hlua_coroutine_create, 0);
 	lua_setfield(L, -2, "create");
+	lua_pushcclosure(L, hlua_coroutine_wrap, 0);
+	lua_setfield(L, -2, "wrap");
 
 	/*
 	 *
@@ -14333,7 +14076,6 @@ lua_State *hlua_init_state(int thread_num)
 	hlua_class_function(L, "get_patref", hlua_get_patref);
 	hlua_class_function(L, "get_var", hlua_core_get_var);
 	hlua_class_function(L, "tcp", hlua_socket_new);
-	hlua_class_function(L, "httpclient", hlua_httpclient_new);
 	hlua_class_function(L, "event_sub", hlua_event_global_sub);
 	hlua_class_function(L, "log", hlua_log);
 	hlua_class_function(L, "Debug", hlua_log_debug);
@@ -14634,6 +14376,7 @@ lua_State *hlua_init_state(int thread_num)
 	hlua_class_function(L, "set_body_len",hlua_http_msg_set_body_len);
 	hlua_class_function(L, "is_full",     hlua_http_msg_is_full);
 	hlua_class_function(L, "may_recv",    hlua_http_msg_may_recv);
+	hlua_class_function(L, "closed",      hlua_http_msg_is_closed);
 	hlua_class_function(L, "eom",         hlua_http_msg_is_eom);
 	hlua_class_function(L, "input",       hlua_http_msg_get_in_len);
 	hlua_class_function(L, "output",      hlua_http_msg_get_out_len);
@@ -14655,30 +14398,6 @@ lua_State *hlua_init_state(int thread_num)
 	/* Register previous table in the registry with reference and named entry. */
 	class_http_msg_ref = hlua_register_metatable(L, CLASS_HTTP_MSG);
 
-	/*
-	 *
-	 * Register class HTTPClient
-	 *
-	 */
-
-	/* Create and fill the metatable. */
-	lua_newtable(L);
-	lua_pushstring(L, "__index");
-	lua_newtable(L);
-	hlua_class_function(L, "get",         hlua_httpclient_get);
-	hlua_class_function(L, "head",        hlua_httpclient_head);
-	hlua_class_function(L, "put",         hlua_httpclient_put);
-	hlua_class_function(L, "post",        hlua_httpclient_post);
-	hlua_class_function(L, "delete",      hlua_httpclient_delete);
-	lua_settable(L, -3); /* Sets the __index entry. */
-	/* Register the garbage collector entry. */
-	lua_pushstring(L, "__gc");
-	lua_pushcclosure(L, hlua_httpclient_gc, 0);
-	lua_settable(L, -3); /* Push the last 2 entries in the table at index -3 */
-
-
-
-	class_httpclient_ref = hlua_register_metatable(L, CLASS_HTTPCLIENT);
 	/*
 	 *
 	 * Register class AppletTCP
@@ -14830,6 +14549,28 @@ lua_State *hlua_init_state(int thread_num)
 	/* Register previous table in the registry with reference and named entry. */
 	class_socket_ref = hlua_register_metatable(L, CLASS_SOCKET);
 
+	/* Call all registered state init callbacks. */
+	{
+		struct hlua_state_init_fct *e;
+		char *errmsg = NULL;
+		int err_code;
+
+		list_for_each_entry(e, &hlua_state_init_list, list) {
+			err_code = e->fct(L, &errmsg);
+			if (errmsg) {
+				if (err_code & ERR_ALERT)
+					ha_alert("Lua: %s\n", errmsg);
+				else if (err_code & ERR_WARN)
+					ha_warning("Lua: %s\n", errmsg);
+				else
+					ha_notice("Lua: %s\n", errmsg);
+				ha_free(&errmsg);
+			}
+			if (err_code & (ERR_ABORT|ERR_FATAL))
+				exit(1);
+		}
+	}
+
 	lua_atpanic(L, hlua_panic_safe);
 
 	return L;
@@ -14918,9 +14659,15 @@ static void hlua_deinit()
 {
 	int thr;
 	struct hlua_reg_filter *reg_flt, *reg_flt_bck;
+	struct hlua_state_init_fct *e, *eb;
 
 	list_for_each_entry_safe(reg_flt, reg_flt_bck, &referenced_filters, l)
 		release_hlua_reg_filter(reg_flt);
+
+	list_for_each_entry_safe(e, eb, &hlua_state_init_list, list) {
+		LIST_DELETE(&e->list);
+		free(e);
+	}
 
 	for (thr = 0; thr < MAX_THREADS+1; thr++) {
 		if (hlua_states[thr])

@@ -49,7 +49,6 @@
 #include <haproxy/tcp_rules.h>
 #include <haproxy/ticks.h>
 #include <haproxy/time.h>
-#include <haproxy/tools.h>
 #include <haproxy/vars.h>
 #include <haproxy/xxhash.h>
 
@@ -96,28 +95,30 @@ enum {
 	RSLV_STAT_INVALID,
 	RSLV_STAT_TOO_BIG,
 	RSLV_STAT_TRUNCATED,
+	RSLV_STAT_TCP_FALLBACK,
 	RSLV_STAT_OUTDATED,
 	RSLV_STAT_END,
 };
 
 static struct stat_col resolv_stats[] = {
-	[RSLV_STAT_ID]          = { .name = "id",          .desc = "ID" },
-	[RSLV_STAT_PID]         = { .name = "pid",         .desc = "Parent ID" },
-	[RSLV_STAT_SENT]        = { .name = "sent",        .desc = "Sent" },
-	[RSLV_STAT_SND_ERROR]   = { .name = "send_error",  .desc = "Send error" },
-	[RSLV_STAT_VALID]       = { .name = "valid",       .desc = "Valid" },
-	[RSLV_STAT_UPDATE]      = { .name = "update",      .desc = "Update" },
-	[RSLV_STAT_CNAME]       = { .name = "cname",       .desc = "CNAME" },
-	[RSLV_STAT_CNAME_ERROR] = { .name = "cname_error", .desc = "CNAME error" },
-	[RSLV_STAT_ANY_ERR]     = { .name = "any_err",     .desc = "Any errors" },
-	[RSLV_STAT_NX]          = { .name = "nx",          .desc = "NX" },
-	[RSLV_STAT_TIMEOUT]     = { .name = "timeout",     .desc = "Timeout" },
-	[RSLV_STAT_REFUSED]     = { .name = "refused",     .desc = "Refused" },
-	[RSLV_STAT_OTHER]       = { .name = "other",       .desc = "Other" },
-	[RSLV_STAT_INVALID]     = { .name = "invalid",     .desc = "Invalid" },
-	[RSLV_STAT_TOO_BIG]     = { .name = "too_big",     .desc = "Too big" },
-	[RSLV_STAT_TRUNCATED]   = { .name = "truncated",   .desc = "Truncated" },
-	[RSLV_STAT_OUTDATED]    = { .name = "outdated",    .desc = "Outdated" },
+	[RSLV_STAT_ID]           = { .name = "id",           .desc = "ID" },
+	[RSLV_STAT_PID]          = { .name = "pid",          .desc = "Parent ID" },
+	[RSLV_STAT_SENT]         = { .name = "sent",         .desc = "Sent" },
+	[RSLV_STAT_SND_ERROR]    = { .name = "send_error",   .desc = "Send error" },
+	[RSLV_STAT_VALID]        = { .name = "valid",        .desc = "Valid" },
+	[RSLV_STAT_UPDATE]       = { .name = "update",       .desc = "Update" },
+	[RSLV_STAT_CNAME]        = { .name = "cname",        .desc = "CNAME" },
+	[RSLV_STAT_CNAME_ERROR]  = { .name = "cname_error",  .desc = "CNAME error" },
+	[RSLV_STAT_ANY_ERR]      = { .name = "any_err",      .desc = "Any errors" },
+	[RSLV_STAT_NX]           = { .name = "nx",           .desc = "NX" },
+	[RSLV_STAT_TIMEOUT]      = { .name = "timeout",      .desc = "Timeout" },
+	[RSLV_STAT_REFUSED]      = { .name = "refused",      .desc = "Refused" },
+	[RSLV_STAT_OTHER]        = { .name = "other",        .desc = "Other" },
+	[RSLV_STAT_INVALID]      = { .name = "invalid",      .desc = "Invalid" },
+	[RSLV_STAT_TOO_BIG]      = { .name = "too_big",      .desc = "Too big" },
+	[RSLV_STAT_TRUNCATED]    = { .name = "truncated",    .desc = "Truncated" },
+	[RSLV_STAT_TCP_FALLBACK] = { .name = "tcp_fallback", .desc = "TCP fallback" },
+	[RSLV_STAT_OUTDATED]     = { .name = "outdated",     .desc = "Outdated" },
 };
 
 static struct dns_counters dns_counters;
@@ -184,6 +185,9 @@ static int resolv_fill_stats(struct stats_module *mod, struct extra_counters *ct
 			break;
 		case RSLV_STAT_TRUNCATED:
 			metric = mkf_u64(FN_GAUGE, counters->app.resolver.truncated);
+			break;
+		case RSLV_STAT_TCP_FALLBACK:
+			metric = mkf_u64(FN_GAUGE, counters->app.resolver.tcp_fallback);
 			break;
 		case RSLV_STAT_OUTDATED:
 			metric = mkf_u64(FN_GAUGE, counters->app.resolver.outdated);
@@ -295,8 +299,9 @@ struct resolv_srvrq *new_resolv_srvrq(struct server *srv, char *fqdn)
 	hostname_dn_len = resolv_str_to_dn_label(fqdn, fqdn_len, trash.area,
 					      trash.size);
 	if (hostname_dn_len == -1) {
-		ha_alert("%s '%s', server '%s': failed to parse FQDN '%s'\n",
-			 proxy_type_str(px), px->id, srv->id, fqdn);
+		ha_alert("%s '%s', server %s'%s': failed to parse FQDN '%s'.\n",
+			 proxy_type_str(px), px->id, srv->id ? "" : "template ",
+			 srv->id ? srv->id : srv->tmpl_info.prefix, fqdn);
 		goto err;
 	}
 
@@ -454,9 +459,10 @@ static int resolv_send_query(struct resolv_resolution *resolution)
 	int len;
 
 	/* Update resolution */
-	resolution->nb_queries   = 0;
-	resolution->nb_responses = 0;
-	resolution->last_query   = now_ms;
+	resolution->nb_queries      = 0;
+	resolution->nb_responses    = 0;
+	resolution->nb_tcp_fallback = 0;
+	resolution->last_query      = now_ms;
 
 	len = resolv_build_query(resolution->query_id, resolution->query_type,
 	                      resolvers->accepted_payload_size,
@@ -470,7 +476,10 @@ static int resolv_send_query(struct resolv_resolution *resolution)
 	}
 
 	list_for_each_entry(ns, &resolvers->nameservers, list) {
-		if (dns_send_nameserver(ns, trash.area, len) >= 0)
+		enum dns_server_type type;
+
+		type = ns->dgram ? DNS_SERVER_DGRAM : DNS_SERVER_STREAM;
+		if (dns_send_nameserver(ns, type, trash.area, len) >= 0)
 			resolution->nb_queries++;
 	}
 
@@ -478,6 +487,34 @@ static int resolv_send_query(struct resolv_resolution *resolution)
 	LIST_DEL_INIT(&resolution->list);
 	LIST_APPEND(&resolvers->resolutions.curr, &resolution->list);
 	return 0;
+}
+
+/* Retries query type <query_type> over the stream server of nameserver <ns>.
+ * Returns 1 if the query was queued and 0 otherwise.
+ */
+static int resolv_send_tcp_fallback(struct resolv_resolution *resolution,
+                                    struct dns_nameserver *ns, int query_type)
+{
+	struct resolvers *resolvers = resolution->resolvers;
+	int len;
+
+	len = resolv_build_query(resolution->query_id, query_type,
+	                        resolvers->accepted_payload_size,
+	                        resolution->hostname_dn, resolution->hostname_dn_len,
+	                        trash.area, trash.size);
+	if (len < 0)
+		return 0;
+
+	if (dns_send_nameserver(ns, DNS_SERVER_STREAM, trash.area, len) < 0)
+		return 0;
+
+	resolution->nb_queries++;
+	resolution->nb_tcp_fallback++;
+	resolution->last_query = now_ms;
+	LIST_DEL_INIT(&resolution->list);
+	LIST_APPEND(&resolvers->resolutions.curr, &resolution->list);
+	ns->counters->app.resolver.tcp_fallback++;
+	return 1;
 }
 
 /* Prepares and sends a DNS resolution. It returns 1 if the query was sent, 0 if
@@ -574,6 +611,7 @@ static void resolv_reset_resolution(struct resolv_resolution *resolution)
 	resolution->last_resolution = now_ms;
 	resolution->nb_queries      = 0;
 	resolution->nb_responses    = 0;
+	resolution->nb_tcp_fallback = 0;
 	resolution->query_type      = resolution->prefered_query_type;
 
 	/* clean up query id */
@@ -661,7 +699,9 @@ int resolv_read_name(unsigned char *buffer, unsigned char *bufend,
 
   out:
 	/* offset computation:
-	 * parse from <name> until finding either NULL or a pointer "c0xx"
+	 * walk the labels from <name> until finding either the terminating
+	 * zero or a pointer "c0xx". Labels may contain any byte, and were
+	 * already validated above.
 	 */
 	reader  = name;
 	*offset = 0;
@@ -674,8 +714,8 @@ int resolv_read_name(unsigned char *buffer, unsigned char *bufend,
 			*offset += 1;
 			break;
 		}
-		*offset += 1;
-		++reader;
+		*offset += *reader + 1;
+		reader  += *reader + 1;
 	}
 	return nb_bytes;
 
@@ -774,7 +814,11 @@ static struct task *resolv_srvrq_expire_task(struct task *t, void *context, unsi
 
 	enter_resolver_code();
 	HA_SPIN_LOCK(DNS_LOCK, &srv->srvrq->resolvers->lock);
-	resolv_srvrq_cleanup_srv(srv);
+	/* the server may have been assigned an SRV record by the resolvers
+	 * in the mean time, which resets the expiration date.
+	 */
+	if (tick_is_expired(t->expire, now_ms))
+		resolv_srvrq_cleanup_srv(srv);
 	HA_SPIN_UNLOCK(DNS_LOCK, &srv->srvrq->resolvers->lock);
 	leave_resolver_code();
 
@@ -1006,12 +1050,14 @@ srv_found:
  *
  * The result is stored in <resolution>' response, buf_response,
  * response_query_records and response_answer_records members.
+ * A truncated SRV response may be parsed when <allow_truncated_srv> is set.
  *
  * This function returns one of the RSLV_RESP_* code to indicate the type of
  * error found.
  */
 static int resolv_validate_dns_response(unsigned char *resp, unsigned char *bufend,
-                                        struct resolv_resolution *resolution, int max_answer_records)
+                                        struct resolv_resolution *resolution, int max_answer_records,
+                                        int allow_truncated_srv)
 {
 	unsigned char *reader;
 	char *previous_dname, tmpname[DNS_MAX_NAME_SIZE];
@@ -1035,7 +1081,7 @@ static int resolv_validate_dns_response(unsigned char *resp, unsigned char *bufe
 	r_res = &resolution->response;
 
 	/* query id */
-	if (reader + 2 >= bufend)
+	if (reader + 2 > bufend)
 		goto invalid_resp;
 
 	r_res->header.id = reader[0] * 256 + reader[1];
@@ -1049,10 +1095,14 @@ static int resolv_validate_dns_response(unsigned char *resp, unsigned char *bufe
 	 *  - truncated (1 bit)
 	 *  - recursion desired (1 bit)
 	 */
-	if (reader + 2 >= bufend)
+	if (reader + 2 > bufend)
 		goto invalid_resp;
 
 	flags = reader[0] * 256 + reader[1];
+
+	/* a message without the QR bit is a query, not a response */
+	if (!(flags & DNS_FLAG_RESPONSE))
+		goto invalid_resp;
 
 	if ((flags & DNS_FLAG_REPLYCODE) != DNS_RCODE_NO_ERROR) {
 		if ((flags & DNS_FLAG_REPLYCODE) == DNS_RCODE_NX_DOMAIN) {
@@ -1073,7 +1123,7 @@ static int resolv_validate_dns_response(unsigned char *resp, unsigned char *bufe
 	reader += 2;
 
 	/* 2 bytes for question count */
-	if (reader + 2 >= bufend)
+	if (reader + 2 > bufend)
 		goto invalid_resp;
 	r_res->header.qdcount = reader[0] * 256 + reader[1];
 	/* (for now) we send one query only, so we expect only one in the
@@ -1088,13 +1138,9 @@ static int resolv_validate_dns_response(unsigned char *resp, unsigned char *bufe
 	reader += 2;
 
 	/* 2 bytes for answer count */
-	if (reader + 2 >= bufend)
+	if (reader + 2 > bufend)
 		goto invalid_resp;
 	r_res->header.ancount = reader[0] * 256 + reader[1];
-	if (r_res->header.ancount == 0) {
-		cause = RSLV_RESP_ANCOUNT_ZERO;
-		goto return_error;
-	}
 
 	/* Check if too many records are announced */
 	if (r_res->header.ancount > max_answer_records)
@@ -1102,13 +1148,13 @@ static int resolv_validate_dns_response(unsigned char *resp, unsigned char *bufe
 	reader += 2;
 
 	/* 2 bytes authority count */
-	if (reader + 2 >= bufend)
+	if (reader + 2 > bufend)
 		goto invalid_resp;
 	r_res->header.nscount = reader[0] * 256 + reader[1];
 	reader += 2;
 
 	/* 2 bytes additional count */
-	if (reader + 2 >= bufend)
+	if (reader + 2 > bufend)
 		goto invalid_resp;
 	r_res->header.arcount = reader[0] * 256 + reader[1];
 	reader += 2;
@@ -1138,22 +1184,37 @@ static int resolv_validate_dns_response(unsigned char *resp, unsigned char *bufe
 	previous_dname = query->name;
 
 	/* move forward 2 bytes for question type */
-	if (reader + 2 >= bufend)
+	if (reader + 2 > bufend)
 		goto invalid_resp;
 	query->type = reader[0] * 256 + reader[1];
 	reader += 2;
 
 	/* move forward 2 bytes for question class */
-	if (reader + 2 >= bufend)
+	if (reader + 2 > bufend)
 		goto invalid_resp;
 	query->class = reader[0] * 256 + reader[1];
 	reader += 2;
 
+	/* A and AAAA responses may arrive after the query type switched. */
+	if (query->class != DNS_RCLASS_IN ||
+	    (query->type != resolution->query_type &&
+	     !((query->type == DNS_RTYPE_A || query->type == DNS_RTYPE_AAAA) &&
+	       (resolution->query_type == DNS_RTYPE_A ||
+	        resolution->query_type == DNS_RTYPE_AAAA))))
+		goto invalid_resp;
+
 	/* TRUNCATED flag must be checked after we could read the query type
 	 * because a TRUNCATED SRV query type response can still be exploited
+	 * when no TCP fallback can be performed.
 	 */
-	if (query->type != DNS_RTYPE_SRV && flags & DNS_FLAG_TRUNCATED) {
+	if ((flags & DNS_FLAG_TRUNCATED) &&
+	    (query->type != DNS_RTYPE_SRV || !allow_truncated_srv)) {
 		cause = RSLV_RESP_TRUNCATED;
+		goto return_error;
+	}
+
+	if (r_res->header.ancount == 0) {
+		cause = RSLV_RESP_ANCOUNT_ZERO;
 		goto return_error;
 	}
 
@@ -1321,9 +1382,13 @@ static int resolv_validate_dns_response(unsigned char *resp, unsigned char *bufe
 				/* TXT: sequence of [1-byte length | string bytes] *.
 				 * Only the first string is kept, further data is ignored.
 				 */
-				int slen = (unsigned char)reader[0];
+				int slen;
 
-				if (answer_record->data_len < 1 || 1 + slen > answer_record->data_len)
+				if (answer_record->data_len < 1)
+					goto invalid_resp;
+
+				slen = (unsigned char)reader[0];
+				if (1 + slen > answer_record->data_len)
 					goto invalid_resp;
 				offset = answer_record->data_len;
 				memcpy(answer_record->data.target, reader + 1, slen);
@@ -1350,7 +1415,7 @@ static int resolv_validate_dns_response(unsigned char *resp, unsigned char *bufe
 		/* Lookup to see if we already had this entry */
 		found = 0;
 
-		for (eb32 = eb32_lookup(&r_res->answer_tree, key); eb32 != NULL;  eb32 = eb32_next(eb32)) {
+		for (eb32 = eb32_lookup(&r_res->answer_tree, key); eb32 != NULL; eb32 = eb32_next_dup(eb32)) {
 			tmp_record = eb32_entry(eb32, typeof(*tmp_record), link);
 			if (tmp_record->type != answer_record->type)
 				continue;
@@ -1419,8 +1484,12 @@ static int resolv_validate_dns_response(unsigned char *resp, unsigned char *bufe
 		offset = 0;
 		len = resolv_read_name(resp, bufend, reader, tmpname, DNS_MAX_NAME_SIZE,
 		                    &offset, 0);
-		if (len == 0)
-			continue;
+
+		/* a zero length is either an error or the root name. We can't
+		 * know where the next record starts in case of error.
+		 */
+		if (len == 0 && (reader >= bufend || *reader != 0))
+			goto skip_parsing_additional_records;
 
 		if (reader + offset + 10 > bufend)
 			goto invalid_resp;
@@ -1456,10 +1525,14 @@ static int resolv_validate_dns_response(unsigned char *resp, unsigned char *bufe
 		offset = 0;
 		len = resolv_read_name(resp, bufend, reader, tmpname, DNS_MAX_NAME_SIZE, &offset, 0);
 
-		if (len == 0) {
+		/* a zero length is either an error or the root name (e.g. the
+		 * OPT pseudo-record). We can't know where the next record
+		 * starts in case of error.
+		 */
+		if (len == 0 && (reader >= bufend || *reader != 0)) {
 			pool_free(resolv_answer_item_pool, answer_record);
 			answer_record = NULL;
-			continue;
+			goto skip_parsing_additional_records;
 		}
 
 		memcpy(answer_record->name, tmpname, len);
@@ -1518,6 +1591,8 @@ static int resolv_validate_dns_response(unsigned char *resp, unsigned char *bufe
 			memcpy(&answer_record->data.in6.sin6_addr, reader, answer_record->data_len);
 		}
 		else {
+			/* ignored record, skip its data */
+			reader += answer_record->data_len;
 			pool_free(resolv_answer_item_pool, answer_record);
 			answer_record = NULL;
 			continue;
@@ -1694,7 +1769,7 @@ int resolv_get_ip_from_response(struct resolv_response *r_res,
 
 			/* Compare only the same addresses class. */
 			if (resolv_opts->pref_net[j].family != ip_type)
-				goto next;
+				continue;
 
 			if ((ip_type == AF_INET &&
 			     in_net_ipv4(ip,
@@ -1718,7 +1793,7 @@ int resolv_get_ip_from_response(struct resolv_response *r_res,
 
 			list_for_each_entry(srv, &record->attached_servers, ip_rec_item) {
 				if (srv == owner)
-					goto next;
+					continue;
 				if (srv->proxy == owner->proxy) {
 					already_used = 1;
 					break;
@@ -1895,6 +1970,13 @@ int resolv_str_to_dn_label(const char *str, int str_len, char *dn, int dn_len)
 			offset = i+1;
 			continue;
 		}
+
+		/* labels are limited to 63 chars, and a NUL char would
+		 * truncate the name for callers relying on strdup().
+		 */
+		if (i - offset >= DNS_MAX_LABEL_SIZE || !str[i])
+			return -1;
+
 		dn[i+1] = tolower((unsigned char)str[i]);
 	}
 	dn[offset] = i - offset;
@@ -1996,6 +2078,7 @@ static struct resolv_resolution *resolv_pick_resolution(struct resolvers *resolv
 		res->last_valid = now_ms;
 
 		LIST_INIT(&res->requesters);
+		LIST_INIT(&res->list);
 		res->response.answer_tree = EB_ROOT;
 		res->response.next = NULL;
 
@@ -2312,41 +2395,44 @@ void resolv_unlink_resolution(struct resolv_requester *requester)
 	leave_resolver_code();
 }
 
-/* Called when a network IO is generated on a name server socket for an incoming
- * packet. It performs the following actions:
+/* Called when a network IO is generated on server type <type> of nameserver
+ * <ns> for an incoming packet. It performs the following actions:
  *  - check if the packet requires processing (not outdated resolution)
  *  - ensure the DNS packet received is valid and call requester's callback
  *  - call requester's error callback if invalid response
  *  - check the dn_name in the packet against the one sent
  */
-static int resolv_process_responses(struct dns_nameserver *ns)
+static int resolv_process_responses(struct dns_nameserver *ns, enum dns_server_type type)
 {
 	struct dns_counters   *tmpcounters;
 	struct resolvers  *resolvers;
 	struct resolv_resolution *res;
-	unsigned char  buf[DNS_MAX_UDP_MESSAGE + 1];
+	unsigned char  buf[DNS_MAX_MSG_SIZE + 1];
 	unsigned char *bufend;
 	int buflen, dns_resp;
 	int max_answer_records;
+	unsigned int max_payload_size;
 	unsigned short query_id;
 	struct eb32_node *eb;
 	struct resolv_requester *req;
 	int keep_answer_items;
+	int allow_truncated_srv;
 
 	resolvers = ns->parent;
+	max_payload_size = dns_server_type_is_stream(type) ?
+	                   DNS_MAX_MSG_SIZE : resolvers->accepted_payload_size;
 	enter_resolver_code();
 	HA_SPIN_LOCK(DNS_LOCK, &resolvers->lock);
 
 	/* process all pending input messages */
 	while (1) {
 		/* read message received */
-		memset(buf, '\0', resolvers->accepted_payload_size + 1);
-		if ((buflen = dns_recv_nameserver(ns, (void *)buf, sizeof(buf))) <= 0) {
+		buflen = dns_recv_nameserver(ns, type, (void *)buf, sizeof(buf));
+		if (buflen <= 0)
 			break;
-		}
 
 		/* message too big */
-		if (buflen > resolvers->accepted_payload_size) {
+		if (buflen > max_payload_size) {
 			ns->counters->app.resolver.too_big++;
 			continue;
 		}
@@ -2371,11 +2457,18 @@ static int resolv_process_responses(struct dns_nameserver *ns)
 
 		/* known query id means a resolution in progress */
 		res = eb32_entry(eb, struct resolv_resolution, qid);
+		if (dns_server_type_is_stream(type) &&
+		    dns_nameserver_has_fallback(ns) && res->nb_tcp_fallback)
+			res->nb_tcp_fallback--;
 		/* number of responses received */
 		res->nb_responses++;
 
-		max_answer_records = (resolvers->accepted_payload_size - DNS_HEADER_SIZE) / DNS_MIN_RECORD_SIZE;
-		dns_resp = resolv_validate_dns_response(buf, bufend, res, max_answer_records);
+		max_answer_records = (max_payload_size - DNS_HEADER_SIZE) / DNS_MIN_RECORD_SIZE;
+		allow_truncated_srv = !(dns_server_type_is_dgram(type) &&
+		                        dns_nameserver_has_fallback(ns));
+	validate:
+		dns_resp = resolv_validate_dns_response(buf, bufend, res, max_answer_records,
+		                                       allow_truncated_srv);
 
 		switch (dns_resp) {
 			case RSLV_RESP_VALID:
@@ -2409,8 +2502,24 @@ static int resolv_process_responses(struct dns_nameserver *ns)
 				break;
 
 			case RSLV_RESP_TRUNCATED:
-				res->status = RSLV_STATUS_OTHER;
 				ns->counters->app.resolver.truncated++;
+				if (dns_server_type_is_dgram(type) &&
+				    dns_nameserver_has_fallback(ns) &&
+				    resolv_send_tcp_fallback(res, ns,
+				                            res->response_query_records[0].type)) {
+					/* if the TCP response never comes, it's a timeout */
+					res->status = RSLV_STATUS_TIMEOUT;
+					continue;
+				}
+				if (!allow_truncated_srv &&
+				    res->response_query_records[0].type == DNS_RTYPE_SRV) {
+					/* no fallback possible, a truncated SRV
+					 * response may still be partially used.
+					 */
+					allow_truncated_srv = 1;
+					goto validate;
+				}
+				res->status = RSLV_STATUS_OTHER;
 				break;
 
 			case RSLV_RESP_NO_EXPECTED_RECORD:
@@ -2527,6 +2636,16 @@ struct task *process_resolvers(struct task *t, void *context, unsigned int state
 		if (!tick_is_expired(exp, now_ms))
 			break;
 
+		/* When no nameserver responded, they all timed out. Otherwise
+		 * we don't know which ones did not respond.
+		 */
+		if (!res->nb_responses) {
+			struct dns_nameserver *ns;
+
+			list_for_each_entry(ns, &resolvers->nameservers, list)
+				ns->counters->app.resolver.timeout++;
+		}
+
 		/* If current resolution has been tried too many times and
 		 * finishes in timeout we update its status and remove it from
 		 * the list */
@@ -2554,8 +2673,12 @@ struct task *process_resolvers(struct task *t, void *context, unsigned int state
 		}
 		else {
 			/* Otherwise resend the DNS query and requeue the resolution */
-			if (!res->nb_responses || res->prefered_query_type != res->query_type) {
-				/* No response received (a real timeout) or fallback already done */
+			if (!res->nb_responses || res->nb_tcp_fallback ||
+			    res->prefered_query_type != res->query_type) {
+				/* No response was received, a TCP fallback response is
+				 * still outstanding, or the query-type fallback was
+				 * already performed.
+				 */
 				res->query_type = res->prefered_query_type;
 				res->try--;
 			}
@@ -2680,9 +2803,17 @@ static void resolvers_destroy(struct resolvers *resolvers)
 		free(ns->id);
 		free((char *)ns->conf.file);
 		if (ns->dgram) {
-			if (ns->dgram->conn.t.sock.fd != -1) {
+			/* with per-thread-group FD tables, the socket belongs
+			 * to the group of the resolvers task's thread; if it
+			 * is not ours, it was already closed by the kernel
+			 * when the last thread of that group exited, and its
+			 * number is not valid in this thread's tables.
+			 */
+			if (ns->dgram->conn.t.sock.fd != -1 &&
+			    (!(global.tune.options & GTUNE_NO_TG_FD_SHARING) ||
+			     (resolvers->t &&
+			      ha_thread_info[resolvers->t->tid].tgid == tgid))) {
 				fd_delete(ns->dgram->conn.t.sock.fd);
-				close(ns->dgram->conn.t.sock.fd);
 			}
 			dns_ring_free(ns->dgram->ring_req);
 			free(ns->dgram);
@@ -2805,10 +2936,26 @@ static int resolvers_finalize_config(void)
 		t->process   = process_resolvers;
 		t->context   = resolvers;
 		resolvers->t = t;
+
+		/*
+		 * Make sure we run those tasks on the same thread that
+		 * takes care of those resolvers, as it will create the
+		 * socket, and with separate file descriptors tables for
+		 * each thread group, we want to make sure we will
+		 * run on a thread that can actually use them.
+		 */
+		list_for_each_entry(ns, &resolvers->nameservers, list) {
+			if (ns->stream) {
+				task_set_thread(ns->stream->task_req, t->tid);
+				task_set_thread(ns->stream->task_rsp, t->tid);
+				task_set_thread(ns->stream->task_idle, t->tid);
+				task_wakeup(ns->stream->task_idle, TASK_WOKEN_INIT);
+			}
+		}
 		task_wakeup(t, TASK_WOKEN_INIT);
 	}
 
-	for (px = proxies_list; px; px = px->next) {
+	list_for_each_entry(px, &main_proxies, el) {
 		struct server *srv;
 
 		if (px->flags & PR_FL_DISABLED) {
@@ -2818,11 +2965,32 @@ static int resolvers_finalize_config(void)
 			continue;
 		}
 
-		for (srv = px->srv; srv; srv = srv->next) {
+		list_for_each_entry(srv, &px->servers, el_px) {
 			struct resolvers *resolvers;
 
-			if (!srv->resolvers_id)
+			if (!srv->resolvers_id) {
+				/* A server with an SRV name but no resolvers
+				 * will never be resolved, yet it's attached to
+				 * the SRV request shared with other servers of
+				 * this proxy using the same name, which could
+				 * pick it during the assignment of the SRV
+				 * records (it would crash on its NULL
+				 * srvrq_check task). But the SRV request must
+				 * also be removed altogether: otherwise, on a
+				 * reload with a server state file, the server
+				 * could be re-added to the SRV request's
+				 * named_servers tree and crash on the same
+				 * NULL srvrq_check when scheduling its
+				 * expiration task, and any later SRV response
+				 * could also pick it from that tree. Let's
+				 * detach it and drop the reference.
+				 */
+				if (srv->srvrq) {
+					LIST_DEL_INIT(&srv->srv_rec_item);
+					srv->srvrq = NULL;
+				}
 				continue;
+			}
 
 			if ((resolvers = find_resolvers_by_id(srv->resolvers_id)) == NULL) {
 				ha_alert("%s '%s', server '%s': unable to find required resolvers '%s'\n",
@@ -2841,6 +3009,16 @@ static int resolvers_finalize_config(void)
 						err_code |= (ERR_ALERT|ERR_ABORT);
 						continue;
 					}
+				}
+				else if (srv->srvrq->resolvers != srv->resolvers) {
+					/* the SRV request is shared by all servers of
+					 * the proxy using the same SRV name, and the
+					 * servers are updated under its resolvers' lock.
+					 */
+					ha_alert("%s '%s', server '%s': all servers using SRV record '%s' must use the same resolvers section ('%s' was already used).\n",
+						 proxy_type_str(px), px->id, srv->id, srv->srvrq->name, srv->srvrq->resolvers->id);
+					err_code |= (ERR_ALERT|ERR_ABORT);
+					continue;
 				}
 
 				srv->srvrq_check = task_new_anywhere();
@@ -2969,6 +3147,13 @@ void resolv_stats_clear_counters(int clrall, struct list *stat_modules)
 			list_for_each_entry(ns, &resolvers->nameservers, list) {
 				counters = EXTRA_COUNTERS_GET(ns->extra_counters, mod);
 				memcpy(counters, mod->counters, mod->counters_size);
+
+				/* restore the identity fields which are not counters */
+				if (mod == &rslv_stats_module) {
+					ns->counters->id = ns->id;
+					ns->counters->ns_puid = ns->puid;
+					ns->counters->pid = resolvers->id;
+				}
 			}
 		}
 	}
@@ -3076,26 +3261,28 @@ static int cli_io_handler_dump_resolvers_to_buffer(struct appctx *appctx)
 			}
 
 			list_for_each_entry_from(ns, &resolvers->nameservers, list) {
+				/* restart from this one if the buffer is full */
+				ctx->ns = ns;
 				chunk_reset(&trash);
 				chunk_appendf(&trash, " nameserver %s:\n", ns->id);
-				chunk_appendf(&trash, "  sent:        %lld\n", ns->counters->sent);
-				chunk_appendf(&trash, "  snd_error:   %lld\n", ns->counters->snd_error);
-				chunk_appendf(&trash, "  valid:       %lld\n", ns->counters->app.resolver.valid);
-				chunk_appendf(&trash, "  update:      %lld\n", ns->counters->app.resolver.update);
-				chunk_appendf(&trash, "  cname:       %lld\n", ns->counters->app.resolver.cname);
-				chunk_appendf(&trash, "  cname_error: %lld\n", ns->counters->app.resolver.cname_error);
-				chunk_appendf(&trash, "  any_err:     %lld\n", ns->counters->app.resolver.any_err);
-				chunk_appendf(&trash, "  nx:          %lld\n", ns->counters->app.resolver.nx);
-				chunk_appendf(&trash, "  timeout:     %lld\n", ns->counters->app.resolver.timeout);
-				chunk_appendf(&trash, "  refused:     %lld\n", ns->counters->app.resolver.refused);
-				chunk_appendf(&trash, "  other:       %lld\n", ns->counters->app.resolver.other);
-				chunk_appendf(&trash, "  invalid:     %lld\n", ns->counters->app.resolver.invalid);
-				chunk_appendf(&trash, "  too_big:     %lld\n", ns->counters->app.resolver.too_big);
-				chunk_appendf(&trash, "  truncated:   %lld\n", ns->counters->app.resolver.truncated);
-				chunk_appendf(&trash, "  outdated:    %lld\n",  ns->counters->app.resolver.outdated);
+				chunk_appendf(&trash, "  sent:         %lld\n", ns->counters->sent);
+				chunk_appendf(&trash, "  snd_error:    %lld\n", ns->counters->snd_error);
+				chunk_appendf(&trash, "  valid:        %lld\n", ns->counters->app.resolver.valid);
+				chunk_appendf(&trash, "  update:       %lld\n", ns->counters->app.resolver.update);
+				chunk_appendf(&trash, "  cname:        %lld\n", ns->counters->app.resolver.cname);
+				chunk_appendf(&trash, "  cname_error:  %lld\n", ns->counters->app.resolver.cname_error);
+				chunk_appendf(&trash, "  any_err:      %lld\n", ns->counters->app.resolver.any_err);
+				chunk_appendf(&trash, "  nx:           %lld\n", ns->counters->app.resolver.nx);
+				chunk_appendf(&trash, "  timeout:      %lld\n", ns->counters->app.resolver.timeout);
+				chunk_appendf(&trash, "  refused:      %lld\n", ns->counters->app.resolver.refused);
+				chunk_appendf(&trash, "  other:        %lld\n", ns->counters->app.resolver.other);
+				chunk_appendf(&trash, "  invalid:      %lld\n", ns->counters->app.resolver.invalid);
+				chunk_appendf(&trash, "  too_big:      %lld\n", ns->counters->app.resolver.too_big);
+				chunk_appendf(&trash, "  truncated:    %lld\n", ns->counters->app.resolver.truncated);
+				chunk_appendf(&trash, "  tcp_fallback: %lld\n", ns->counters->app.resolver.tcp_fallback);
+				chunk_appendf(&trash, "  outdated:     %lld\n", ns->counters->app.resolver.outdated);
 				if (applet_putchk(appctx, &trash) == -1)
 					goto full;
-				ctx->ns = ns;
 			}
 
 			ctx->ns = NULL;
@@ -3384,7 +3571,10 @@ enum act_parse_ret resolv_parse_do_resolve(const char **args, int *orig_arg, str
 		memprintf(err,
 			  "fetch method '%s' extracts information from '%s', none of which is available here",
 			  args[cur_arg-1], sample_src_names(expr->fetch->use));
-		free(expr);
+		release_sample_expr(expr);
+		ha_free(&rule->arg.resolv.varname);
+		ha_free(&rule->arg.resolv.resolvers_id);
+		ha_free(&rule->arg.resolv.opts);
 		return ACT_RET_PRS_ERR;
 	}
 	rule->arg.resolv.expr = expr;
@@ -3447,17 +3637,59 @@ int check_action_do_resolve(struct act_rule *rule, struct proxy *px, char **err)
 void resolvers_setup_proxy(struct proxy *px)
 {
 	px->maxconn = 0;
-	px->conn_retries = 1; /* FIXME ignored since 91e785ed
-	                       * ("MINOR: stream: Rely on a per-stream max connection retries value")
-	                       * If this is really expected this should be set on the stream directly
-	                       * because the proxy is not part of the main proxy list and thus
-	                       * lacks the required post init for this setting to be considered
-	                       */
+	px->conn_retries = 1;
 	px->timeout.server = TICK_ETERNITY;
 	px->timeout.client = TICK_ETERNITY;
 	px->timeout.connect = 1000; // by default same than timeout.resolve
 	px->accept = NULL;
 	px->options2 |= PR_O2_INDEPSTR | PR_O2_SMARTCON;
+}
+
+/* Adds the stream transport used for TCP fallback, named <name> and targeting
+ * <sk>, to <ns>. Errors are stored in <errmsg> when it is non-NULL. Returns a
+ * combination of ERR_* flags.
+ */
+static int resolv_add_tcp_fallback(struct dns_nameserver *ns, const char *file,
+                                   int linenum, const char *name,
+                                   const struct sockaddr_storage *sk,
+                                   char **errmsg)
+{
+	char *address = NULL;
+	char *tcp_addr = NULL;
+	char *tcp_args[5] = { "nameserver", NULL, NULL, "", "" };
+	int err_code = 0;
+
+	address = sa2str(sk, get_host_port(sk), 0);
+	if (!address || !memprintf(&tcp_addr, "tcp@%s", address)) {
+		if (errmsg)
+			memprintf(errmsg, "parsing [%s:%d] : out of memory.", file, linenum);
+		err_code |= ERR_ALERT | ERR_ABORT;
+		goto out;
+	}
+
+	tcp_args[1] = (char *)name;
+	tcp_args[2] = tcp_addr;
+	err_code |= parse_server(file, linenum, tcp_args, curr_resolvers->px, NULL,
+	                         SRV_PARSE_PARSE_ADDR|SRV_PARSE_INITIAL_RESOLVE);
+	if (err_code & (ERR_FATAL|ERR_ABORT)) {
+		if (errmsg && !*errmsg)
+			memprintf(errmsg, "parsing [%s:%d] : failed to initialize TCP fallback for nameserver '%s'.",
+			          file, linenum, name);
+		err_code |= ERR_ABORT;
+		goto out;
+	}
+
+	if (dns_stream_init(ns, proxy_last_server(curr_resolvers->px)) < 0) {
+		if (errmsg)
+			memprintf(errmsg, "parsing [%s:%d] : out of memory.", file, linenum);
+		err_code |= ERR_ALERT | ERR_ABORT;
+		goto out;
+	}
+
+ out:
+	ha_free(&address);
+	ha_free(&tcp_addr);
+	return err_code;
 }
 
 static int parse_resolve_conf(char **errmsg, char **warnmsg)
@@ -3560,13 +3792,20 @@ static int parse_resolve_conf(char **errmsg, char **warnmsg)
 			goto resolv_out;
 		}
 
+		err_code |= resolv_add_tcp_fallback(newnameserver, "/etc/resolv.conf",
+		                                   resolv_linenum, address, sk, errmsg);
+		if (err_code & (ERR_FATAL|ERR_ABORT)) {
+			dns_nameserver_deinit(newnameserver);
+			free(newnameserver);
+			goto resolv_out;
+		}
+
 		newnameserver->conf.file = strdup("/etc/resolv.conf");
 		if (newnameserver->conf.file == NULL) {
 			if (errmsg)
 				memprintf(errmsg, "parsing [/etc/resolv.conf:%d] : out of memory.", resolv_linenum);
 			err_code |= ERR_ALERT | ERR_FATAL;
-			dns_ring_free(newnameserver->dgram->ring_req);
-			free(newnameserver->dgram);
+			dns_nameserver_deinit(newnameserver);
 			free(newnameserver);
 			goto resolv_out;
 		}
@@ -3577,8 +3816,7 @@ static int parse_resolve_conf(char **errmsg, char **warnmsg)
 				memprintf(errmsg, "parsing [/etc/resolv.conf:%d] : out of memory.", resolv_linenum);
 			err_code |= ERR_ALERT | ERR_FATAL;
 			free((char *)newnameserver->conf.file);
-			dns_ring_free(newnameserver->dgram->ring_req);
-			free(newnameserver->dgram);
+			dns_nameserver_deinit(newnameserver);
 			free(newnameserver);
 			goto resolv_out;
 		}
@@ -3613,7 +3851,7 @@ static int resolvers_new(struct resolvers **resolvers, const char *id, const cha
 	}
 
 	/* allocate new proxy to tcp servers */
-	p = alloc_new_proxy(id, PR_CAP_FE | PR_CAP_BE, &errmsg);
+	p = alloc_new_proxy(NULL, PR_CAP_FE | PR_CAP_BE, &errmsg);
 	if (!p) {
 		ha_free(&errmsg); // ignored
 		err_code |= ERR_ALERT | ERR_FATAL;
@@ -3728,7 +3966,9 @@ int cfg_parse_resolvers(const char *file, int linenum, char **args, int kwm)
 	else if (strcmp(args[0], "nameserver") == 0) { /* nameserver definition */
 		struct dns_nameserver *newnameserver = NULL;
 		struct sockaddr_storage *sk;
+		struct net_addr_type addr_type;
 		int port1, port2;
+		int add_fallback = 0;
 		struct protocol *proto;
 
 		if (!*args[2]) {
@@ -3756,7 +3996,7 @@ int cfg_parse_resolvers(const char *file, int linenum, char **args, int kwm)
 			}
 		}
 
-		sk = str2sa_range(args[2], NULL, &port1, &port2, NULL, &proto, NULL,
+		sk = str2sa_range(args[2], NULL, &port1, &port2, NULL, &proto, &addr_type,
 		                  &errmsg, NULL, NULL, NULL,
 		                  PA_O_RESOLVE | PA_O_PORT_OK | PA_O_PORT_MAND | PA_O_DGRAM | PA_O_STREAM | PA_O_DEFAULT_DGRAM);
 		if (!sk) {
@@ -3764,6 +4004,10 @@ int cfg_parse_resolvers(const char *file, int linenum, char **args, int kwm)
 			err_code |= ERR_ALERT | ERR_FATAL;
 			goto out;
 		}
+
+		add_fallback = (addr_type.xprt_type == PROTO_TYPE_DGRAM &&
+		                !addr_type.explicit_type &&
+		                (sk->ss_family == AF_INET || sk->ss_family == AF_INET6));
 
 		if ((newnameserver = calloc(1, sizeof(*newnameserver))) == NULL) {
 			ha_alert("parsing [%s:%d] : out of memory.\n", file, linenum);
@@ -3780,33 +4024,45 @@ int cfg_parse_resolvers(const char *file, int linenum, char **args, int kwm)
 				goto out;
 			}
 
-			if (dns_stream_init(newnameserver, curr_resolvers->px->srv) < 0) {
+			if (dns_stream_init(newnameserver, proxy_last_server(curr_resolvers->px)) < 0) {
 				ha_alert("parsing [%s:%d] : out of memory.\n", file, linenum);
 				err_code |= ERR_ALERT|ERR_ABORT;
 				free(newnameserver);
 				goto out;
 			}
 		}
-		else if (dns_dgram_init(newnameserver, sk) < 0) {
-			ha_alert("parsing [%s:%d] : out of memory.\n", file, linenum);
-			err_code |= ERR_ALERT | ERR_ABORT;
-			free(newnameserver);
-			goto out;
+		else {
+			if (*args[3]) {
+				ha_warning("parsing [%s:%d] : '%s %s' : arguments following the address are ignored for datagram nameservers, they are only supported with 'tcp@' addresses.\n",
+				           file, linenum, args[0], args[1]);
+				err_code |= ERR_WARN;
+			}
+
+			if (dns_dgram_init(newnameserver, sk) < 0) {
+				ha_alert("parsing [%s:%d] : out of memory.\n", file, linenum);
+				err_code |= ERR_ALERT | ERR_ABORT;
+				free(newnameserver);
+				goto out;
+			}
+
+			if (add_fallback) {
+				err_code |= resolv_add_tcp_fallback(newnameserver, file,
+				                                    linenum, args[1], sk, &errmsg);
+				if (err_code & (ERR_FATAL|ERR_ABORT)) {
+					if (errmsg)
+						ha_alert("%s\n", errmsg);
+					err_code |= ERR_ABORT;
+					dns_nameserver_deinit(newnameserver);
+					free(newnameserver);
+					goto out;
+				}
+			}
 		}
 
 		if ((newnameserver->conf.file = strdup(file)) == NULL) {
 			ha_alert("parsing [%s:%d] : out of memory.\n", file, linenum);
 			err_code |= ERR_ALERT | ERR_ABORT;
-			if (newnameserver->stream) {
-				dns_ring_free(newnameserver->stream->ring_req);
-				task_destroy(newnameserver->stream->task_req);
-				task_destroy(newnameserver->stream->task_rsp);
-				task_destroy(newnameserver->stream->task_idle);
-				free(newnameserver->stream);
-			} else if (newnameserver->dgram) {
-				dns_ring_free(newnameserver->dgram->ring_req);
-				free(newnameserver->dgram);
-			}
+			dns_nameserver_deinit(newnameserver);
 			free(newnameserver);
 			goto out;
 		}
@@ -3815,16 +4071,7 @@ int cfg_parse_resolvers(const char *file, int linenum, char **args, int kwm)
 			ha_alert("parsing [%s:%d] : out of memory.\n", file, linenum);
 			err_code |= ERR_ALERT | ERR_ABORT;
 			free((char *)newnameserver->conf.file);
-			if (newnameserver->stream) {
-				dns_ring_free(newnameserver->stream->ring_req);
-				task_destroy(newnameserver->stream->task_req);
-				task_destroy(newnameserver->stream->task_rsp);
-				task_destroy(newnameserver->stream->task_idle);
-				free(newnameserver->stream);
-			} else if (newnameserver->dgram) {
-				dns_ring_free(newnameserver->dgram->ring_req);
-				free(newnameserver->dgram);
-			}
+			dns_nameserver_deinit(newnameserver);
 			free(newnameserver);
 			goto out;
 		}
@@ -3918,9 +4165,9 @@ int cfg_parse_resolvers(const char *file, int linenum, char **args, int kwm)
 		}
 
 		i = atoi(args[1]);
-		if (i < DNS_HEADER_SIZE || i > DNS_MAX_UDP_MESSAGE) {
+		if (i < DNS_HEADER_SIZE || i > DNS_MAX_MSG_SIZE) {
 			ha_alert("parsing [%s:%d] : '%s' must be between %d and %d inclusive (was %s).\n",
-				 file, linenum, args[0], DNS_HEADER_SIZE, DNS_MAX_UDP_MESSAGE, args[1]);
+				 file, linenum, args[0], DNS_HEADER_SIZE, DNS_MAX_MSG_SIZE, args[1]);
 			err_code |= ERR_ALERT | ERR_FATAL;
 			goto out;
 		}
@@ -3941,6 +4188,12 @@ int cfg_parse_resolvers(const char *file, int linenum, char **args, int kwm)
 			goto out;
 		}
 		curr_resolvers->resolve_retries = atoi(args[1]);
+		if (curr_resolvers->resolve_retries < 1) {
+			ha_alert("parsing [%s:%d] : '%s' expects a strictly positive integer as argument (was '%s').\n",
+				 file, linenum, args[0], args[1]);
+			err_code |= ERR_ALERT | ERR_FATAL;
+			goto out;
+		}
 	}
 	else if (strcmp(args[0], "timeout") == 0) {
 		if (!*args[1]) {
@@ -3976,6 +4229,12 @@ int cfg_parse_resolvers(const char *file, int linenum, char **args, int kwm)
 			else if (res) {
 				ha_alert("parsing [%s:%d]: unexpected character '%c' in argument to <%s %s>.\n",
 					 file, linenum, *res, args[0], args[1]);
+				err_code |= ERR_ALERT | ERR_FATAL;
+				goto out;
+			}
+			if (!tout) {
+				ha_alert("parsing [%s:%d]: <%s %s> must not be null.\n",
+					 file, linenum, args[0], args[1]);
 				err_code |= ERR_ALERT | ERR_FATAL;
 				goto out;
 			}
@@ -4064,8 +4323,7 @@ static int cfg_post_check_resolvers(void)
 	list_for_each_entry(r, &sec_resolvers, list) {
 		/* prepare forward server descriptors */
 		if (r->px) {
-			srv = r->px->srv;
-			while (srv) {
+			list_for_each_entry(srv, &r->px->servers, el_px) {
 				/* init ssl if needed */
 				if (srv->use_ssl == 1 && xprt_get(XPRT_SSL) && xprt_get(XPRT_SSL)->prepare_srv) {
 					if (xprt_get(XPRT_SSL)->prepare_srv(srv)) {
@@ -4074,7 +4332,6 @@ static int cfg_post_check_resolvers(void)
 						break;
 					}
 				}
-				srv = srv->next;
 			}
 		}
 	}

@@ -10,9 +10,9 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <time.h>
 #include <unistd.h>
 
-#include <haproxy/list.h>
 #endif /* STANDALONE */
 
 #ifdef DEBUG_STRICT
@@ -313,7 +313,7 @@ static ncb_sz_t ncb_fill_data_blk(const struct ncbuf *buf,
 	if (mode == NCB_ADD_OVERWRT) {
 		ptr = ncb_peek(buf, blk->off + off);
 
-		if (ptr + to_copy >= ncb_wrap(buf)) {
+		if (ptr + to_copy > ncb_wrap(buf)) {
 			const ncb_sz_t sz1 = ncb_wrap(buf) - ptr;
 			memcpy(ptr, data, sz1);
 			memcpy(ncb_orig(buf), data + sz1, to_copy - sz1);
@@ -363,7 +363,7 @@ static ncb_sz_t ncb_fill_gap_blk(const struct ncbuf *buf,
 
 	/* fill the gap with new data */
 	ptr = ncb_peek(buf, blk->off + off);
-	if (ptr + to_copy >= ncb_wrap(buf)) {
+	if (ptr + to_copy > ncb_wrap(buf)) {
 		ncb_sz_t sz1 = ncb_wrap(buf) - ptr;
 		memcpy(ptr, data, sz1);
 		memcpy(ncb_orig(buf), data + sz1, to_copy - sz1);
@@ -708,9 +708,9 @@ static void ncbuf_printf(char *str, ...)
 }
 
 struct rand_off {
-	struct list el;
 	ncb_sz_t off;
 	ncb_sz_t len;
+	struct rand_off *next;
 };
 
 static struct rand_off *ncb_generate_rand_off(const struct ncbuf *buf)
@@ -774,6 +774,15 @@ static void ncbuf_print_buf(struct ncbuf *b, ncb_sz_t len,
 		getchar();
 }
 
+static void ncbuf_print_buf_delay(struct ncbuf *b, ncb_sz_t len,
+                                  unsigned char *area, int line, int delay)
+{
+	if (ncb_print) {
+		ncbuf_print_buf(b, len, area, line);
+		usleep(delay);
+	}
+}
+
 static struct ncbuf b;
 static unsigned char *bufarea = NULL;
 static ncb_sz_t bufsize = 16384;
@@ -805,9 +814,6 @@ static ncb_sz_t bufhead = 15;
 static int ncbuf_test(ncb_sz_t head, int reset, int print_delay)
 {
 	char *data0, data1[] = { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f };
-	struct list list = LIST_HEAD_INIT(list);
-	struct rand_off *roff, *roff_tmp;
-	enum ncb_ret ret;
 
 	data0 = malloc(bufsize);
 	BUG_ON(!data0);
@@ -900,46 +906,71 @@ static int ncbuf_test(ncb_sz_t head, int reset, int print_delay)
 	NCB_ADVANCE_EQ(&b,  8, NCB_RET_OK); /* remove inside the data */
 	NCB_ADVANCE_EQ(&b, 10, NCB_RET_OK); /* remove completely the data */
 
-	fprintf(stderr, "first random pass\n");
+	free(data0);
+
+	return 1;
+}
+
+int ncbuf_random_insert(ncb_sz_t head, int reset, int print_delay, int max_iter, int seed)
+{
+	char *data0;
+	struct rand_off *roff, *roff_tmp = NULL;
+	enum ncb_ret ret;
+
+	srand(seed);
+
+	data0 = malloc(bufsize);
+	BUG_ON(!data0);
+	memset(data0, 0xff, bufsize);
+
+	b = NCBUF_NULL;
+	b.area = (char *)bufarea;
+	b.size = bufsize;
+	b.head = head;
+	fprintf(stderr, "first random pass, seed=%d\n", seed);
 	NCB_INIT(&b);
 
 	/* generate randon data offsets until the buffer is full */
 	while (!ncb_is_full(&b)) {
 		roff = ncb_generate_rand_off(&b);
-		LIST_INSERT(&list, &roff->el);
+		roff->next = roff_tmp;
+		roff_tmp = roff;
 
 		ret = ncb_add(&b, roff->off, data0, roff->len, NCB_ADD_COMPARE);
 		BUG_ON(ret == NCB_RET_DATA_REJ);
-		ncbuf_print_buf(&b, bufsize, bufarea, __LINE__);
-		usleep(print_delay);
+		ncbuf_print_buf_delay(&b, bufsize, bufarea, __LINE__, print_delay);
+
+		if (!--max_iter) {
+			fprintf(stderr, "max iteration limit reached\n");
+			break;
+		}
 	}
 
-	fprintf(stderr, "buf full, prepare for reverse random\n");
+	fprintf(stderr, "iter=%d, prepare for reverse random\n", max_iter);
 	ncbuf_print_buf(&b, bufsize, bufarea, __LINE__);
 
 	/* insert the previously generated random offsets in the reverse order.
 	 * At the end, the buffer should be full.
 	 */
 	NCB_INIT(&b);
-	list_for_each_entry_safe(roff, roff_tmp, &list, el) {
+	while (roff) {
 		int full = ncb_is_full(&b);
 		if (!full) {
 			ret = ncb_add(&b, roff->off, data0, roff->len, NCB_ADD_COMPARE);
 			BUG_ON(ret == NCB_RET_DATA_REJ);
-			ncbuf_print_buf(&b, bufsize, bufarea, __LINE__);
-			usleep(print_delay);
+			ncbuf_print_buf_delay(&b, bufsize, bufarea, __LINE__, print_delay);
 		}
 
-		LIST_DELETE(&roff->el);
+		roff_tmp = roff->next;
 		free(roff);
+		roff = roff_tmp;
 	}
 
-	if (!ncb_is_full(&b))
+	if (!ncb_is_full(&b) && max_iter)
 		abort();
 
 	fprintf(stderr, "done\n");
 
-	free(bufarea);
 	free(data0);
 
 	return 1;
@@ -949,10 +980,12 @@ int main(int argc, char **argv)
 {
 	int reset = 0;
 	int print_delay = 100000;
+	int rand_max_iter = 10000;
+	int rand_seed = time(NULL);
 	char c;
 
 	opterr = 0;
-	while ((c = getopt(argc, argv, "h:s:rp::")) != -1) {
+	while ((c = getopt(argc, argv, "h:s:ri:j:p::")) != -1) {
 		switch (c) {
 		case 'h':
 			bufhead = atoi(optarg);
@@ -967,6 +1000,12 @@ int main(int argc, char **argv)
 		case 'r':
 			reset = 1;
 			break;
+		case 'i':
+			rand_max_iter = atoi(optarg);
+			break;
+		case 'j':
+			rand_seed = atoi(optarg);
+			break;
 		case 'p':
 			if (optarg)
 				print_delay = atoi(optarg);
@@ -980,6 +1019,8 @@ int main(int argc, char **argv)
 	}
 
 	ncbuf_test(bufhead, reset, print_delay);
+	ncbuf_random_insert(bufhead, reset, print_delay, rand_max_iter, rand_seed);
+	free(bufarea);
 	return EXIT_SUCCESS;
 }
 

@@ -279,6 +279,8 @@ struct event_hdl_sub {
 #define EVENT_HDL_SUB_SERVER_CHECK                      EVENT_HDL_SUB_TYPE(1,7)
 /* server inet addr (addr:svc_port tuple) change event */
 #define EVENT_HDL_SUB_SERVER_INETADDR                   EVENT_HDL_SUB_TYPE(1,8)
+/* server name change event */
+#define EVENT_HDL_SUB_SERVER_NAME                       EVENT_HDL_SUB_TYPE(1,9)
 
 /* PAT_REF family, only published in pat ref subscription list
  * (not published in global subscription list for performance reasons)
@@ -289,6 +291,26 @@ struct event_hdl_sub {
 #define EVENT_HDL_SUB_PAT_REF_SET                       EVENT_HDL_SUB_TYPE(2,3)
 #define EVENT_HDL_SUB_PAT_REF_COMMIT                    EVENT_HDL_SUB_TYPE(2,4)
 #define EVENT_HDL_SUB_PAT_REF_CLEAR                     EVENT_HDL_SUB_TYPE(2,5)
+
+/* ACME family, published in global subscription list.
+ * Provides event_hdl_cb_data_acme_deploy and event_hdl_cb_data_acme_newcert
+ * structs (defined in haproxy/acme-t.h).
+ */
+#define EVENT_HDL_SUB_ACME                              EVENT_HDL_SUB_FAMILY(3)
+/* a new certificate was successfully installed */
+#define EVENT_HDL_SUB_ACME_NEWCERT                      EVENT_HDL_SUB_TYPE(3,1)
+/* dns-01 challenge must be deployed externally */
+#define EVENT_HDL_SUB_ACME_DEPLOY                       EVENT_HDL_SUB_TYPE(3,2)
+
+/* PROXY FAMILY, provides event_hdl_cb_data_proxy struct
+ * (defined in haproxy/proxy-t.h)
+ */
+#define EVENT_HDL_SUB_PROXY                             EVENT_HDL_SUB_FAMILY(4)
+#define EVENT_HDL_SUB_PROXY_ADD                         EVENT_HDL_SUB_TYPE(4,1)
+#define EVENT_HDL_SUB_PROXY_DEL                         EVENT_HDL_SUB_TYPE(4,2)
+#define EVENT_HDL_SUB_PROXY_PUB                         EVENT_HDL_SUB_TYPE(4,3)
+#define EVENT_HDL_SUB_PROXY_UNPUB                       EVENT_HDL_SUB_TYPE(4,4)
+
 
 /*	---------------------------------------        */
 

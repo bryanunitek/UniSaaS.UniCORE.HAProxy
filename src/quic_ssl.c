@@ -96,7 +96,6 @@ static int qc_ssl_crypto_data_cpy(struct quic_conn *qc, struct quic_enc_level *q
 		if (to_copy) {
 			memcpy(pos, data, to_copy);
 			/* Increment the total size of this CRYPTO buffers by <to_copy>. */
-			qel->tx.crypto.sz += to_copy;
 			(*qcb)->sz += to_copy;
 			len -= to_copy;
 			data += to_copy;
@@ -250,7 +249,7 @@ static int ha_quic_set_encryption_secrets(SSL *ssl, enum ssl_encryption_level_t 
 		goto leave;
 	}
 
-	if (!quic_tls_dec_hp_ctx_init(&rx->hp_ctx, rx->hp, rx->hp_key)) {
+	if (!quic_tls_enc_hp_ctx_init(&rx->hp_ctx, rx->hp, rx->hp_key)) {
 		TRACE_ERROR("could not initial RX TLS cipher context for HP", QUIC_EV_CONN_RWSEC, qc);
 		goto leave;
 	}
@@ -507,6 +506,9 @@ static int ha_quic_ossl_crypto_recv_rcd(SSL *ssl,
 		BUG_ON(ncbmb_is_null(ncbuf) || !cstream);
 		/* <ncbuf> must not be released at this time. */
 		cdata = (const unsigned char *)ncbmb_head(ncbuf);
+		/* Currently wrapping CRYPTO content is not supported and rejected on frame reception. */
+		BUG_ON(cdata + data > (const unsigned char *)ncbmb_wrap(ncbuf));
+
 		cstream->rx.offset += data;
 		TRACE_DEVEL("buffered crypto data were provided to TLS stack",
 					QUIC_EV_CONN_PHPKTS, qc, qel);
@@ -758,6 +760,13 @@ int ssl_quic_initial_ctx(struct bind_conf *bind_conf)
 	SSL_CTX *ctx;
 
 	ctx = SSL_CTX_new(TLS_server_method());
+	if (!ctx) {
+		cfgerr += 1;
+		ha_alert("Proxy '%s': failed to create an SSL context for bind '%s' at [%s:%d].\n",
+		         bind_conf->frontend->id, bind_conf->arg, bind_conf->file, bind_conf->line);
+		goto end;
+	}
+
 	bind_conf->initial_ctx = ctx;
 
 	if (global_ssl.security_level > -1)
@@ -766,7 +775,12 @@ int ssl_quic_initial_ctx(struct bind_conf *bind_conf)
 	SSL_CTX_set_mode(ctx, SSL_MODE_RELEASE_BUFFERS);
 	SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION);
 	SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);
-	        
+	/* Reflect the effective TLS version bounds for certificate selection,
+	 * as ssl_sock_initial_ctx() does for TCP binds.
+	 */
+	bind_conf->ssl_conf.ssl_methods.min = CONF_TLSV13;
+	bind_conf->ssl_conf.ssl_methods.max = CONF_TLSV13;
+
 	if (SSL_CTX_set_ciphersuites(ctx, ciphersuites) != 1) {
 		ha_warning("Binding [%s:%d] for %s %s: default QUIC cipher"
 		           " suites setting failed.\n",
@@ -817,17 +831,19 @@ int ssl_quic_initial_ctx(struct bind_conf *bind_conf)
 #ifdef USE_ECH
 	if (bind_conf->ssl_conf.ech_filedir) {
 		int loaded = 0;
+		char *ech_err = NULL;
 
-		if (load_echkeys(ctx, bind_conf->ssl_conf.ech_filedir, &loaded) != 1) {
+		if (load_echkeys(ctx, bind_conf->ssl_conf.ech_filedir, &loaded, &ech_err) != 1) {
 			cfgerr += 1;
-			ha_alert("Proxy '%s': failed to load ECH key s from %s for '%s' at [%s:%d].\n",
+			ha_alert("Proxy '%s': failed to load ECH keys from %s for '%s' at [%s:%d]: %s.\n",
 			         bind_conf->frontend->id, bind_conf->ssl_conf.ech_filedir,
-			         bind_conf->arg, bind_conf->file, bind_conf->line);
+			         bind_conf->arg, bind_conf->file, bind_conf->line, ech_err);
 		}
+		ha_free(&ech_err);
 	}
 #endif
 
-
+ end:
 	return cfgerr;
 }
 
@@ -1185,6 +1201,8 @@ int qc_ssl_provide_all_quic_data(struct quic_conn *qc, struct ssl_sock_ctx *ctx)
 		/* TODO not working if buffer is wrapping */
 		while ((data = ncbmb_data(ncbuf, 0))) {
 			const unsigned char *cdata = (const unsigned char *)ncbmb_head(ncbuf);
+			/* Currently wrapping CRYPTO content is not supported and rejected on frame reception. */
+			BUG_ON(cdata + data > (const unsigned char *)ncbmb_wrap(ncbuf));
 
 			if (!qc_ssl_provide_quic_data(&qel->cstream->rx.ncbuf, qel->level,
 			                              ctx, cdata, data))
@@ -1307,7 +1325,8 @@ static int qc_set_quic_early_data_enabled(struct quic_conn *qc, SSL *ssl)
  *
  * Returns 0 on success else non-zero.
  */
-int qc_alloc_ssl_sock_ctx(struct quic_conn *qc, void *target)
+int qc_alloc_ssl_sock_ctx(struct quic_conn *qc, void *target,
+                          struct connection *conn)
 {
 	struct ssl_sock_ctx *ctx = NULL;
 	struct bind_conf *bc;
@@ -1322,7 +1341,15 @@ int qc_alloc_ssl_sock_ctx(struct quic_conn *qc, void *target)
 		goto err;
 	}
 
-	ctx->conn = NULL;
+	/* ssl_sock_srv_try_reuse_sess(), called from this function on the
+	 * backend side, dereferences ->conn to look up a reusable TLS session.
+	 *
+	 * It is NULL for frontend connections, which never reuse a session.
+	 * Note that this field is not read anywhere else for QUIC: this
+	 * function neither enables KTLS nor installs ssl_sock_io_cb(), so the
+	 * generic ssl_sock handlers, which rely on it, are never used here.
+	 */
+	ctx->conn = conn;
 	ctx->bio = NULL;
 	ctx->xprt = NULL;
 	ctx->xprt_ctx = NULL;

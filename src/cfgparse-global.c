@@ -21,34 +21,15 @@
 #endif
 #include <haproxy/compression.h>
 #include <haproxy/global.h>
+#include <haproxy/guid.h>
 #include <haproxy/log.h>
 #include <haproxy/peers.h>
 #include <haproxy/protocol.h>
 #include <haproxy/stats-file.h>
 #include <haproxy/stress.h>
-#include <haproxy/tools.h>
+#include <haproxy/sym.h>
 
 int cluster_secret_isset;
-
-/* some keywords that are still being parsed using strcmp() and are not
- * registered anywhere. They are used as suggestions for mistyped words.
- */
-static const char *common_kw_list[] = {
-	"global", "busy-polling", "set-dumpable",
-	"insecure-fork-wanted", "insecure-setuid-wanted", "nosplice",
-	"nogetaddrinfo", "noreuseport", "uid", "gid",
-	"external-check", "user", "group", "maxconn",
-	"ssl-server-verify", "maxconnrate", "maxsessrate", "maxsslrate",
-	"maxcomprate", "maxpipes", "maxzlibmem", "maxcompcpuusage", "ulimit-n",
-	"description", "node", "unix-bind", "log",
-	"log-send-hostname", "server-state-base", "server-state-file",
-	"log-tag", "spread-checks", "max-spread-checks", "cpu-map",
-	"strict-limits",
-	"numa-cpu-mapping", "defaults", "listen", "frontend", "backend",
-	"peers", "resolvers", "cluster-secret", "limited-quic",
-	"stats-file",
-	NULL /* must be last */
-};
 
 /*
  * parse a line in a <global> section. Returns the error code, 0 if OK, or
@@ -62,8 +43,12 @@ static const char *common_kw_list[] = {
  */
 int cfg_parse_global(const char *file, int linenum, char **args, int kwm)
 {
-	int err_code = 0;
+	struct cfg_kw_list *kwl;
 	char *errmsg = NULL;
+	const char *best;
+	int err_code = 0;
+	int index;
+	int rc;
 
 	if (strcmp(args[0], "global") == 0) {  /* new section */
 		/* no option, nothing special to do */
@@ -71,826 +56,46 @@ int cfg_parse_global(const char *file, int linenum, char **args, int kwm)
 		goto out;
 	}
 
+	list_for_each_entry(kwl, &cfg_keywords.list, list) {
+		for (index = 0; kwl->kw[index].kw != NULL; index++) {
+			if (kwl->kw[index].section != CFG_GLOBAL)
+				continue;
+			if (strcmp(kwl->kw[index].kw, args[0]) != 0)
+				continue;
+
+			/* in MODE_DISCOVERY we read only the keywords which contain the appropriate flag */
+			if ((global.mode & MODE_DISCOVERY) && !(kwl->kw[index].flags & KWF_DISCOVERY))
+				goto out;
+
+			if (check_kw_experimental(&kwl->kw[index], file, linenum, &errmsg)) {
+				ha_alert("%s\n", errmsg);
+				err_code |= ERR_ALERT | ERR_FATAL;
+				goto out;
+			}
+
+			rc = kwl->kw[index].parse(args, CFG_GLOBAL, NULL, NULL, file, linenum, &errmsg);
+			if (rc < 0) {
+				ha_alert("parsing [%s:%d] : %s\n", file, linenum, errmsg);
+				err_code |= ERR_ALERT | ERR_FATAL;
+			}
+			else if (rc > 0) {
+				ha_warning("parsing [%s:%d] : %s\n", file, linenum, errmsg);
+				err_code |= ERR_WARN;
+			}
+			goto out;
+		}
+	}
+
+	/* unknown keyword; they are silently ignored during the discovery pass */
 	if (global.mode & MODE_DISCOVERY)
-		goto discovery_kw;
-
-	else if (strcmp(args[0], "limited-quic") == 0) {
-		if (alertif_too_many_args(0, file, linenum, args, &err_code))
-			goto out;
-
-		global.tune.options |= GTUNE_LIMITED_QUIC;
-	}
-	else if (strcmp(args[0], "busy-polling") == 0) { /* "no busy-polling" or "busy-polling" */
-		if (alertif_too_many_args(0, file, linenum, args, &err_code))
-			goto out;
-		if (kwm == KWM_NO)
-			global.tune.options &= ~GTUNE_BUSY_POLLING;
-		else
-			global.tune.options |=  GTUNE_BUSY_POLLING;
-	}
-	else if (strcmp(args[0], "set-dumpable") == 0) { /* "no set-dumpable" or "set-dumpable" */
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
-		if (kwm == KWM_NO) {
-			global.tune.options &= ~GTUNE_SET_DUMPABLE;
-			goto out;
-		}
-		if (!*args[1] || strcmp(args[1], "on") == 0)
-			global.tune.options |= GTUNE_SET_DUMPABLE;
-		else if (strcmp(args[1], "libs") == 0)
-			global.tune.options |= GTUNE_SET_DUMPABLE | GTUNE_COLLECT_LIBS;
-		else if (strcmp(args[1], "off") == 0)
-			global.tune.options &= ~GTUNE_SET_DUMPABLE;
-		else {
-			ha_alert("parsing [%s:%d] : '%s' only supports 'on' and 'off' as an argument, found '%s'.\n", file, linenum, args[0], args[1]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-	                goto out;
-		}
-	}
-	else if (strcmp(args[0], "h2-workaround-bogus-websocket-clients") == 0) { /* "no h2-workaround-bogus-websocket-clients" or "h2-workaround-bogus-websocket-clients" */
-		if (alertif_too_many_args(0, file, linenum, args, &err_code))
-			goto out;
-		if (kwm == KWM_NO)
-			global.tune.options &= ~GTUNE_DISABLE_H2_WEBSOCKET;
-		else
-			global.tune.options |=  GTUNE_DISABLE_H2_WEBSOCKET;
-	}
-	else if (strcmp(args[0], "insecure-fork-wanted") == 0) { /* "no insecure-fork-wanted" or "insecure-fork-wanted" */
-		if (alertif_too_many_args(0, file, linenum, args, &err_code))
-			goto out;
-		if (kwm == KWM_NO)
-			global.tune.options &= ~GTUNE_INSECURE_FORK;
-		else
-			global.tune.options |=  GTUNE_INSECURE_FORK;
-	}
-	else if (strcmp(args[0], "insecure-setuid-wanted") == 0) { /* "no insecure-setuid-wanted" or "insecure-setuid-wanted" */
-		if (alertif_too_many_args(0, file, linenum, args, &err_code))
-			goto out;
-		if (kwm == KWM_NO)
-			global.tune.options &= ~GTUNE_INSECURE_SETUID;
-		else
-			global.tune.options |=  GTUNE_INSECURE_SETUID;
-	}
-	else if (strcmp(args[0], "nosplice") == 0) {
-		if (alertif_too_many_args(0, file, linenum, args, &err_code))
-			goto out;
-		global.tune.options &= ~GTUNE_USE_SPLICE;
-	}
-	else if (strcmp(args[0], "nogetaddrinfo") == 0) {
-		if (alertif_too_many_args(0, file, linenum, args, &err_code))
-			goto out;
-		global.tune.options &= ~GTUNE_USE_GAI;
-	}
-	else if (strcmp(args[0], "noreuseport") == 0) {
-		if (alertif_too_many_args(0, file, linenum, args, &err_code))
-			goto out;
-		protocol_clrf_all(PROTO_F_REUSEPORT_SUPPORTED);
-	}
-
-	else if (strcmp(args[0], "cluster-secret") == 0) {
-		blk_SHA_CTX sha1_ctx;
-		unsigned char sha1_out[20];
-
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
-		if (*args[1] == 0) {
-			ha_alert("parsing [%s:%d] : expects an ASCII string argument.\n", file, linenum);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		if (cluster_secret_isset) {
-			ha_alert("parsing [%s:%d] : '%s' already specified. Continuing.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT;
-			goto out;
-		}
-
-		blk_SHA1_Init(&sha1_ctx);
-		blk_SHA1_Update(&sha1_ctx, args[1], strlen(args[1]));
-		blk_SHA1_Final(sha1_out, &sha1_ctx);
-		BUG_ON(sizeof sha1_out < sizeof global.cluster_secret);
-		memcpy(global.cluster_secret, sha1_out, sizeof global.cluster_secret);
-		cluster_secret_isset = 1;
-	}
-	else if (strcmp(args[0], "uid") == 0) {
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
-		if (global.uid >= 0) {
-			ha_alert("parsing [%s:%d] : user/uid already specified. Continuing.\n", file, linenum);
-			err_code |= ERR_ALERT;
-			goto out;
-		}
-		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' expects an integer argument.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		if (strl2irc(args[1], strlen(args[1]), &global.uid) != 0) {
-			ha_warning("parsing [%s:%d] :  uid: string '%s' is not a number.\n   | You might want to use the 'user' parameter to use a system user name.\n", file, linenum, args[1]);
-			err_code |= ERR_WARN;
-			goto out;
-		}
-
-	}
-	else if (strcmp(args[0], "gid") == 0) {
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
-		if (global.gid >= 0) {
-			ha_alert("parsing [%s:%d] : group/gid already specified. Continuing.\n", file, linenum);
-			err_code |= ERR_ALERT;
-			goto out;
-		}
-		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' expects an integer argument.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		if (strl2irc(args[1], strlen(args[1]), &global.gid) != 0) {
-			ha_warning("parsing [%s:%d] :  gid: string '%s' is not a number.\n   | You might want to use the 'group' parameter to use a system group name.\n", file, linenum, args[1]);
-			err_code |= ERR_WARN;
-			goto out;
-		}
-	}
-	else if (strcmp(args[0], "external-check") == 0) {
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
-		global.external_check = 1;
-		if (strcmp(args[1], "preserve-env") == 0) {
-			global.external_check = 2;
-		} else if (*args[1]) {
-			ha_alert("parsing [%s:%d] : '%s' only supports 'preserve-env' as an argument, found '%s'.\n", file, linenum, args[0], args[1]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-	                goto out;
-		}
-	}
-	/* user/group name handling */
-	else if (strcmp(args[0], "user") == 0) {
-		struct passwd *ha_user;
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
-		if (global.uid >= 0) {
-			ha_alert("parsing [%s:%d] : user/uid already specified. Continuing.\n", file, linenum);
-			err_code |= ERR_ALERT;
-			goto out;
-		}
-
-		if (build_is_static) {
-			ha_warning("parsing [%s:%d] : haproxy is built statically, the "
-			              "libc might crash when resolving \"user %s\", "
-			              "please use \"uid\" instead\n",
-			               file, linenum, args[1]);
-			err_code |= ERR_WARN;
-		}
-
-		errno = 0;
-		ha_user = getpwnam(args[1]);
-		if (ha_user != NULL) {
-			global.uid = (int)ha_user->pw_uid;
-		}
-		else {
-			ha_alert("parsing [%s:%d] : cannot find user id for '%s' (%d:%s)\n", file, linenum, args[1], errno, strerror(errno));
-			err_code |= ERR_ALERT | ERR_FATAL;
-		}
-	}
-	else if (strcmp(args[0], "group") == 0) {
-		struct group *ha_group;
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
-		if (global.gid >= 0) {
-			ha_alert("parsing [%s:%d] : gid/group was already specified. Continuing.\n", file, linenum);
-			err_code |= ERR_ALERT;
-			goto out;
-		}
-
-		if (build_is_static) {
-			ha_warning("parsing [%s:%d] : haproxy is built statically, the "
-			              "libc might crash when resolving \"group %s\", "
-			              "please use \"gid\" instead\n",
-			               file, linenum, args[1]);
-			err_code |= ERR_WARN;
-		}
-
-
-		errno = 0;
-		ha_group = getgrnam(args[1]);
-		if (ha_group != NULL) {
-			global.gid = (int)ha_group->gr_gid;
-		}
-		else {
-			ha_alert("parsing [%s:%d] : cannot find group id for '%s' (%d:%s)\n", file, linenum, args[1], errno, strerror(errno));
-			err_code |= ERR_ALERT | ERR_FATAL;
-		}
-	}
-	/* end of user/group name handling*/
-	else if (strcmp(args[0], "maxconn") == 0) {
-		char *stop;
-
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
-		if (global.maxconn != 0) {
-			ha_alert("parsing [%s:%d] : '%s' already specified. Continuing.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT;
-			goto out;
-		}
-		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' expects an integer argument.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		global.maxconn = strtol(args[1], &stop, 10);
-		if (*stop != '\0') {
-			ha_alert("parsing [%s:%d] : cannot parse '%s' value '%s', an integer is expected.\n", file, linenum, args[0], args[1]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-#ifdef SYSTEM_MAXCONN
-		if (global.maxconn > SYSTEM_MAXCONN && cfg_maxconn <= SYSTEM_MAXCONN) {
-			ha_alert("parsing [%s:%d] : maxconn value %d too high for this system.\nLimiting to %d. Please use '-n' to force the value.\n", file, linenum, global.maxconn, SYSTEM_MAXCONN);
-			global.maxconn = SYSTEM_MAXCONN;
-			err_code |= ERR_ALERT;
-		}
-#endif /* SYSTEM_MAXCONN */
-	}
-	else if (strcmp(args[0], "ssl-server-verify") == 0) {
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
-		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' expects an integer argument.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		if (strcmp(args[1],"none") == 0)
-			global.ssl_server_verify = SSL_SERVER_VERIFY_NONE;
-		else if (strcmp(args[1],"required") == 0)
-			global.ssl_server_verify = SSL_SERVER_VERIFY_REQUIRED;
-		else {
-			ha_alert("parsing [%s:%d] : '%s' expects 'none' or 'required' as argument.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-	                goto out;
-		}
-	}
-	else if (strcmp(args[0], "maxconnrate") == 0) {
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
-		if (global.cps_lim != 0) {
-			ha_alert("parsing [%s:%d] : '%s' already specified. Continuing.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT;
-			goto out;
-		}
-		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' expects an integer argument.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		global.cps_lim = atol(args[1]);
-	}
-	else if (strcmp(args[0], "maxsessrate") == 0) {
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
-		if (global.sps_lim != 0) {
-			ha_alert("parsing [%s:%d] : '%s' already specified. Continuing.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT;
-			goto out;
-		}
-		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' expects an integer argument.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		global.sps_lim = atol(args[1]);
-	}
-	else if (strcmp(args[0], "maxsslrate") == 0) {
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
-		if (global.ssl_lim != 0) {
-			ha_alert("parsing [%s:%d] : '%s' already specified. Continuing.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT;
-			goto out;
-		}
-		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' expects an integer argument.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		global.ssl_lim = atol(args[1]);
-	}
-	else if (strcmp(args[0], "maxcomprate") == 0) {
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
-		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' expects an integer argument in kb/s.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		global.comp_rate_lim = atoi(args[1]) * 1024;
-	}
-	else if (strcmp(args[0], "maxpipes") == 0) {
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
-		if (global.maxpipes != 0) {
-			ha_alert("parsing [%s:%d] : '%s' already specified. Continuing.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT;
-			goto out;
-		}
-		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' expects an integer argument.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		global.maxpipes = atol(args[1]);
-	}
-	else if (strcmp(args[0], "maxzlibmem") == 0) {
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
-		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' expects an integer argument.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		global.maxzlibmem = atol(args[1]) * 1024L * 1024L;
-	}
-	else if (strcmp(args[0], "maxcompcpuusage") == 0) {
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
-		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' expects an integer argument between 0 and 100.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		compress_min_idle = 100 - atoi(args[1]);
-		if (compress_min_idle > 100) {
-			ha_alert("parsing [%s:%d] : '%s' expects an integer argument between 0 and 100.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-	}
-	else if (strcmp(args[0], "fd-hard-limit") == 0) {
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
-		if (global.fd_hard_limit != 0) {
-			ha_alert("parsing [%s:%d] : '%s' already specified. Continuing.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT;
-			goto out;
-		}
-		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' expects an integer argument.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		global.fd_hard_limit = atol(args[1]);
-	}
-	else if (strcmp(args[0], "ulimit-n") == 0) {
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
-		if (global.rlimit_nofile != 0) {
-			ha_alert("parsing [%s:%d] : '%s' already specified. Continuing.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT;
-			goto out;
-		}
-		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' expects an integer argument.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		global.rlimit_nofile = atol(args[1]);
-	}
-	else if (strcmp(args[0], "description") == 0) {
-		int i, len=0;
-		char *d;
-
-		if (!*args[1]) {
-			ha_alert("parsing [%s:%d]: '%s' expects a string argument.\n",
-				 file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		for (i = 1; *args[i]; i++)
-			len += strlen(args[i]) + 1;
-
-		free(global.desc);
-		global.desc = d = calloc(1, len);
-
-		d += snprintf(d, global.desc + len - d, "%s", args[1]);
-		for (i = 2; *args[i]; i++)
-			d += snprintf(d, global.desc + len - d, " %s", args[i]);
-	}
-	else if (strcmp(args[0], "node") == 0) {
-		int i;
-		char c;
-
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
-
-		for (i=0; args[1][i]; i++) {
-			c = args[1][i];
-			if (!isupper((unsigned char)c) && !islower((unsigned char)c) &&
-			    !isdigit((unsigned char)c) && c != '_' && c != '-' && c != '.')
-				break;
-		}
-
-		if (!i || args[1][i]) {
-			ha_alert("parsing [%s:%d]: '%s' requires valid node name - non-empty string"
-				 " with digits(0-9), letters(A-Z, a-z), dot(.), hyphen(-) or underscode(_).\n",
-				 file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		free(global.node);
-		global.node = strdup(args[1]);
-	}
-	else if (strcmp(args[0], "unix-bind") == 0) {
-		int cur_arg = 1;
-		while (*(args[cur_arg])) {
-			if (strcmp(args[cur_arg], "prefix") == 0) {
-				if (global.unix_bind.prefix != NULL) {
-					ha_alert("parsing [%s:%d] : unix-bind '%s' already specified. Continuing.\n", file, linenum, args[cur_arg]);
-					err_code |= ERR_ALERT;
-					cur_arg += 2;
-					continue;
-				}
-
-				if (*(args[cur_arg+1]) == 0) {
-		                        ha_alert("parsing [%s:%d] : unix_bind '%s' expects a path as an argument.\n", file, linenum, args[cur_arg]);
-					err_code |= ERR_ALERT | ERR_FATAL;
-					goto out;
-				}
-				global.unix_bind.prefix =  strdup(args[cur_arg+1]);
-				cur_arg += 2;
-				continue;
-			}
-
-			if (strcmp(args[cur_arg], "mode") == 0) {
-
-				global.unix_bind.ux.mode = strtol(args[cur_arg + 1], NULL, 8);
-                                cur_arg += 2;
-				continue;
-			}
-
-			if (strcmp(args[cur_arg], "uid") == 0) {
-
-				global.unix_bind.ux.uid = atol(args[cur_arg + 1 ]);
-                                cur_arg += 2;
-				continue;
-                        }
-
-			if (strcmp(args[cur_arg], "gid") == 0) {
-
-				global.unix_bind.ux.gid = atol(args[cur_arg + 1 ]);
-                                cur_arg += 2;
-				continue;
-                        }
-
-			if (strcmp(args[cur_arg], "user") == 0) {
-				struct passwd *user;
-
-				user = getpwnam(args[cur_arg + 1]);
-				if (!user) {
-					ha_alert("parsing [%s:%d] : '%s' : '%s' unknown user.\n",
-						 file, linenum, args[0], args[cur_arg + 1 ]);
-					err_code |= ERR_ALERT | ERR_FATAL;
-					goto out;
-				}
-
-				global.unix_bind.ux.uid = user->pw_uid;
-				cur_arg += 2;
-				continue;
-                        }
-
-			if (strcmp(args[cur_arg], "group") == 0) {
-				struct group *group;
-
-				group = getgrnam(args[cur_arg + 1]);
-				if (!group) {
-					ha_alert("parsing [%s:%d] : '%s' : '%s' unknown group.\n",
-						 file, linenum, args[0], args[cur_arg + 1 ]);
-					err_code |= ERR_ALERT | ERR_FATAL;
-					goto out;
-				}
-
-				global.unix_bind.ux.gid = group->gr_gid;
-				cur_arg += 2;
-				continue;
-			}
-
-			ha_alert("parsing [%s:%d] : '%s' only supports the 'prefix', 'mode', 'uid', 'gid', 'user' and 'group' options.\n",
-				 file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-                }
-	}
-	else if (strcmp(args[0], "log") == 0) { /* "no log" or "log ..." */
-		if (!parse_logger(args, &global.loggers, (kwm == KWM_NO), file, linenum, &errmsg)) {
-			ha_alert("parsing [%s:%d] : %s : %s\n", file, linenum, args[0], errmsg);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-	}
-	else if (strcmp(args[0], "log-send-hostname") == 0) { /* set the hostname in syslog header */
-		char *name;
-
-		if (global.log_send_hostname != NULL) {
-			ha_alert("parsing [%s:%d] : '%s' already specified. Continuing.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT;
-			goto out;
-		}
-
-		if (*(args[1]))
-			name = args[1];
-		else
-			name = hostname;
-
-		free(global.log_send_hostname);
-		global.log_send_hostname = strdup(name);
-	}
-	else if (strcmp(args[0], "server-state-base") == 0) { /* path base where HAProxy can find server state files */
-		if (global.server_state_base != NULL) {
-			ha_alert("parsing [%s:%d] : '%s' already specified. Continuing.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT;
-			goto out;
-		}
-
-		if (!*(args[1])) {
-			ha_alert("parsing [%s:%d] : '%s' expects one argument: a directory path.\n", file, linenum, args[0]);
-			err_code |= ERR_FATAL;
-			goto out;
-		}
-
-		global.server_state_base = strdup(args[1]);
-	}
-	else if (strcmp(args[0], "server-state-file") == 0) { /* path to the file where HAProxy can load the server states */
-		if (global.server_state_file != NULL) {
-			ha_alert("parsing [%s:%d] : '%s' already specified. Continuing.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT;
-			goto out;
-		}
-
-		if (!*(args[1])) {
-			ha_alert("parsing [%s:%d] : '%s' expect one argument: a file path.\n", file, linenum, args[0]);
-			err_code |= ERR_FATAL;
-			goto out;
-		}
-
-		global.server_state_file = strdup(args[1]);
-	}
-	else if (strcmp(args[0], "stats-file") == 0) { /* path to the file where HAProxy can load the server states */
-		if (global.stats_file != NULL) {
-			ha_alert("parsing [%s:%d] : '%s' already specified. Continuing.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT;
-			goto out;
-		}
-
-		if (!*(args[1])) {
-			ha_alert("parsing [%s:%d] : '%s' expect one argument: a file path.\n", file, linenum, args[0]);
-			err_code |= ERR_FATAL;
-			goto out;
-		}
-
-		global.stats_file = strdup(args[1]);
-	}
-	else if (strcmp(args[0], "log-tag") == 0) {  /* tag to report to syslog */
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
-		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d] : '%s' expects a tag for use in syslog.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		chunk_destroy(&global.log_tag);
-		chunk_initlen(&global.log_tag, strdup(args[1]), strlen(args[1]), strlen(args[1]));
-		if (b_orig(&global.log_tag) == NULL) {
-			chunk_destroy(&global.log_tag);
-			ha_alert("parsing [%s:%d]: cannot allocate memory for '%s'.\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-	}
-	else if (strcmp(args[0], "spread-checks") == 0) {  /* random time between checks (0-50) */
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
-		if (global.spread_checks != 0) {
-			ha_alert("parsing [%s:%d]: spread-checks already specified. Continuing.\n", file, linenum);
-			err_code |= ERR_ALERT;
-			goto out;
-		}
-		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d]: '%s' expects an integer argument (0..50).\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-		global.spread_checks = atol(args[1]);
-		if (global.spread_checks < 0 || global.spread_checks > 50) {
-			ha_alert("parsing [%s:%d]: 'spread-checks' needs a positive value in range 0..50.\n", file, linenum);
-			err_code |= ERR_ALERT | ERR_FATAL;
-		}
-	}
-	else if (strcmp(args[0], "max-spread-checks") == 0) {  /* maximum time between first and last check */
-		const char *err;
-		unsigned int val;
-
-		if (alertif_too_many_args(1, file, linenum, args, &err_code))
-			goto out;
-		if (*(args[1]) == 0) {
-			ha_alert("parsing [%s:%d]: '%s' expects an integer argument (0..50).\n", file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		err = parse_time_err(args[1], &val, TIME_UNIT_MS);
-		if (err == PARSE_TIME_OVER) {
-			ha_alert("parsing [%s:%d]: timer overflow in argument <%s> to <%s>, maximum value is 2147483647 ms (~24.8 days).\n",
-			         file, linenum, args[1], args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-		}
-		else if (err == PARSE_TIME_UNDER) {
-			ha_alert("parsing [%s:%d]: timer underflow in argument <%s> to <%s>, minimum non-null value is 1 ms.\n",
-			         file, linenum, args[1], args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-		}
-		else if (err) {
-			ha_alert("parsing [%s:%d]: unsupported character '%c' in '%s' (wants an integer delay).\n", file, linenum, *err, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-		}
-		global.max_spread_checks = val;
-	}
-	else if (strcmp(args[0], "cpu-map") == 0) {
-		/* map a process list to a CPU set */
-#ifdef USE_CPU_AFFINITY
-		char *slash;
-		unsigned long tgroup = 0, thread = 0;
-		int g, j, n, autoinc;
-		struct hap_cpuset cpus, cpus_copy;
-
-		if (!*args[1] || !*args[2]) {
-			ha_alert("parsing [%s:%d] : %s expects a thread group number "
-				 " ('all', 'odd', 'even', a number from 1 to %d or a range), "
-				 " followed by a list of CPU ranges with numbers from 0 to %d.\n",
-				 file, linenum, args[0], LONGBITS, LONGBITS - 1);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		if ((slash = strchr(args[1], '/')) != NULL)
-			*slash = 0;
-
-		/* note: we silently ignore thread group numbers over MAX_TGROUPS
-		 * and threads over MAX_THREADS so as not to make configurations a
-		 * pain to maintain.
-		 */
-		if (parse_process_number(args[1], &tgroup, LONGBITS, &autoinc, &errmsg)) {
-			ha_alert("parsing [%s:%d] : %s : %s\n", file, linenum, args[0], errmsg);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		if (slash) {
-			if (parse_process_number(slash+1, &thread, LONGBITS, NULL, &errmsg)) {
-				ha_alert("parsing [%s:%d] : %s : %s\n", file, linenum, args[0], errmsg);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			}
-			*slash = '/';
-		} else
-			thread = ~0UL; /* missing '/' = 'all' */
-
-		/* from now on, thread cannot be NULL anymore */
-
-		if (parse_cpu_set((const char **)args+2, &cpus, &errmsg)) {
-			ha_alert("parsing [%s:%d] : %s : %s\n", file, linenum, args[0], errmsg);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		if (autoinc &&
-		    my_popcountl(tgroup) != ha_cpuset_count(&cpus) &&
-		    my_popcountl(thread) != ha_cpuset_count(&cpus)) {
-			ha_alert("parsing [%s:%d] : %s : TGROUP/THREAD range and CPU sets "
-				 "must have the same size to be automatically bound\n",
-				 file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		/* we now have to deal with 3 real cases :
-		 *    cpu-map P-Q    => mapping for whole tgroups, numbers P to Q
-		 *    cpu-map P-Q/1  => mapping of first thread of groups P to Q
-		 *    cpu-map P/T-U  => mapping of threads T to U of tgroup P
-		 */
-		/* first tgroup, iterate on threads. E.g. cpu-map 1/1-4 0-3 */
-		for (g = 0; g < MAX_TGROUPS; g++) {
-			/* No mapping for this tgroup */
-			if (!(tgroup & (1UL << g)))
-				continue;
-
-			ha_cpuset_assign(&cpus_copy, &cpus);
-
-			/* a thread set is specified, apply the
-			 * CPU set to these threads.
-			 */
-			for (j = n = 0; j < MAX_THREADS_PER_GROUP; j++) {
-				/* No mapping for this thread */
-				if (!(thread & (1UL << j)))
-					continue;
-
-				if (!autoinc)
-					ha_cpuset_assign(&cpu_map[g].thread[j], &cpus);
-				else {
-					ha_cpuset_zero(&cpu_map[g].thread[j]);
-					n = ha_cpuset_ffs(&cpus_copy) - 1;
-					ha_cpuset_clr(&cpus_copy, n);
-					ha_cpuset_set(&cpu_map[g].thread[j], n);
-				}
-			}
-		}
-#else
-		ha_alert("parsing [%s:%d] : '%s' is not enabled, please check build options for USE_CPU_AFFINITY.\n",
-			 file, linenum, args[0]);
-		err_code |= ERR_ALERT | ERR_FATAL;
 		goto out;
-#endif /* ! USE_CPU_AFFINITY */
-	}
-	else if (strcmp(args[0], "quick-exit") == 0) {
-		if (alertif_too_many_args(0, file, linenum, args, &err_code))
-			goto out;
-		global.tune.options |= GTUNE_QUICK_EXIT;
-	}
-	else if (strcmp(args[0], "strict-limits") == 0) { /* "no strict-limits" or "strict-limits" */
-		if (alertif_too_many_args(0, file, linenum, args, &err_code))
-			goto out;
-		if (kwm == KWM_NO)
-			global.tune.options &= ~GTUNE_STRICT_LIMITS;
-	}
-	else if (strcmp(args[0], "numa-cpu-mapping") == 0) {
-		global.numa_cpu_mapping = (kwm == KWM_NO) ? 0 : 1;
-	}
-	else if (strcmp(args[0], "anonkey") == 0) {
-		long long tmp = 0;
 
-		if (*args[1] == 0) {
-			ha_alert("parsing [%s:%d]: a key is expected after '%s'.\n",
-				 file, linenum, args[0]);
-			err_code |= ERR_ALERT | ERR_FATAL;
-			goto out;
-		}
-
-		if (HA_ATOMIC_LOAD(&global.anon_key) == 0) {
-			tmp = atoll(args[1]);
-			if (tmp < 0 || tmp > UINT_MAX) {
-				ha_alert("parsing [%s:%d]: '%s' value must be within range %u-%u (was '%s').\n",
-					 file, linenum, args[0], 0, UINT_MAX, args[1]);
-				err_code |= ERR_ALERT | ERR_FATAL;
-				goto out;
-			}
-
-			HA_ATOMIC_STORE(&global.anon_key, tmp);
-		}
-	}
-	else {
-		struct cfg_kw_list *kwl;
-		const char *best;
-		int index;
-		int rc;
-discovery_kw:
-		list_for_each_entry(kwl, &cfg_keywords.list, list) {
-			for (index = 0; kwl->kw[index].kw != NULL; index++) {
-				if (kwl->kw[index].section != CFG_GLOBAL)
-					continue;
-				if (strcmp(kwl->kw[index].kw, args[0]) == 0) {
-
-					/* in MODE_DISCOVERY we read only the keywords, which contains the appropriate flag */
-					if ((global.mode & MODE_DISCOVERY) && ((kwl->kw[index].flags & KWF_DISCOVERY) == 0 ))
-						goto out;
-
-					if (check_kw_experimental(&kwl->kw[index], file, linenum, &errmsg)) {
-						ha_alert("%s\n", errmsg);
-						err_code |= ERR_ALERT | ERR_FATAL;
-						goto out;
-					}
-
-					rc = kwl->kw[index].parse(args, CFG_GLOBAL, NULL, NULL, file, linenum, &errmsg);
-					if (rc < 0) {
-						ha_alert("parsing [%s:%d] : %s\n", file, linenum, errmsg);
-						err_code |= ERR_ALERT | ERR_FATAL;
-					}
-					else if (rc > 0) {
-						ha_warning("parsing [%s:%d] : %s\n", file, linenum, errmsg);
-						err_code |= ERR_WARN;
-					}
-					goto out;
-				}
-			}
-		}
-
-		if (global.mode & MODE_DISCOVERY)
-			goto out;
-
-		best = cfg_find_best_match(args[0], &cfg_keywords.list, CFG_GLOBAL, common_kw_list);
-		if (best)
-			ha_alert("parsing [%s:%d] : unknown keyword '%s' in '%s' section; did you mean '%s' maybe ?\n", file, linenum, args[0], cursection, best);
-		else
-			ha_alert("parsing [%s:%d] : unknown keyword '%s' in '%s' section\n", file, linenum, args[0], "global");
-		err_code |= ERR_ALERT | ERR_FATAL;
-	}
+	best = cfg_find_best_match(args[0], &cfg_keywords.list, CFG_GLOBAL);
+	if (best)
+		ha_alert("parsing [%s:%d] : unknown keyword '%s' in '%s' section; did you mean '%s' maybe ?\n", file, linenum, args[0], cursection, best);
+	else
+		ha_alert("parsing [%s:%d] : unknown keyword '%s' in '%s' section\n", file, linenum, args[0], "global");
+	err_code |= ERR_ALERT | ERR_FATAL;
 
  out:
 	free(errmsg);
@@ -970,10 +175,13 @@ static int cfg_parse_global_master_worker(char **args, int section_type,
 		return -1;
 
 	if (!*args[1]) {
-		if (global.mode & MODE_MWORKER) {
-			ha_warning("master-worker mode is already configured.\n");
-		}
-		ha_warning("The '%s' keyword is deprecated in 3.3 and will be removed in 3.5. Use -W or -Ws in the startup script instead.\n", args[0]);
+		memprintf(err, "support for '%s' was removed in version 3.5. Use -W or -Ws in the startup script instead.\n", args[0]);
+		return -1;
+	}
+
+	if (!(global.mode & (MODE_MWORKER | MODE_CHECK))) {
+		memprintf(err, "'%s %s' is only supported in master-worker mode. Use -W or -Ws in the startup script.\n", args[0], args[1]);
+		return -1;
 	}
 
 	if (*args[1]) {
@@ -985,7 +193,6 @@ static int cfg_parse_global_master_worker(char **args, int section_type,
 			return -1;
 		}
 	}
-	global.mode |= MODE_MWORKER;
 
 	return 0;
 }
@@ -1207,6 +414,8 @@ static int cfg_parse_global_tune_opts(char **args, int section_type,
 		return 0;
 	}
 	else if (strcmp(args[0], "tune.bufsize") == 0) {
+		uint old_bufsize = global.tune.bufsize;
+
 		if (*(args[1]) == 0) {
 			memprintf(err, "'%s' expects an integer argument", args[0]);
 			return -1;
@@ -1228,6 +437,18 @@ static int cfg_parse_global_tune_opts(char **args, int section_type,
 			return -1;
 		}
 
+		if (non_global_section_parsed) {
+			if (global.tune.bufsize < old_bufsize)
+				memprintf(err, "Shrinking '%s' after a non-global section will lead to runtime"
+				          " failures particularly in HTTP. As a general rule, only change this"
+				          " setting once and in the very first global section.", args[0]);
+			else
+				memprintf(err, "Changing '%s' after a non-global section will not affect parts"
+				          " that were already parsed with the earlier value. As a general rule,"
+				          " only change this setting once and in the very first global section.",
+				          args[0]);
+			return 1;
+		}
 		return 0;
 	}
 	else if (strcmp(args[0], "tune.maxrewrite") == 0) {
@@ -1241,6 +462,12 @@ static int cfg_parse_global_tune_opts(char **args, int section_type,
 			return -1;
 		}
 
+		if (non_global_section_parsed) {
+			memprintf(err, "Changing '%s' after a non-global section will lead to runtime"
+			          " failures particularly in HTTP. As a general rule, only change this"
+			          " setting once and in the very first global section.", args[0]);
+			return 1;
+		}
 		return 0;
 	}
 	else if (strcmp(args[0], "tune.idletimer") == 0) {
@@ -1415,6 +642,12 @@ static int cfg_parse_global_tune_opts(char **args, int section_type,
 			return -1;
 		}
 
+		if (non_global_section_parsed) {
+			memprintf(err, "Changing '%s' after a non-global section will lead to runtime"
+			          " failures particularly in HTTP. As a general rule, only change this"
+			          " setting once and in the very first global section.", args[0]);
+			return 1;
+		}
 		return 0;
 	}
 	else if (strcmp(args[0], "tune.comp.maxlevel") == 0) {
@@ -1431,7 +664,42 @@ static int cfg_parse_global_tune_opts(char **args, int section_type,
 		return 0;
 	}
 	else if (strcmp(args[0], "tune.defaults.purge") == 0) {
-		global.tune.options |= GTUNE_PURGE_DEFAULTS;
+		if (args[1]) {
+			struct ist arg = ist(args[1]);
+			/* First check exclusive values "all" and "none". */
+			if (isteq(arg, ist("all"))) {
+				global.tune.options |= GTUNE_PURGE_DEFAULTS|GTUNE_PURGE_DEF_SRV;
+			}
+			else if (isteq(arg, ist("none"))) {
+				global.tune.options &= ~(GTUNE_PURGE_DEFAULTS|GTUNE_PURGE_DEF_SRV);
+			}
+			else {
+				/* Treat argument value as a comma separated list. */
+				do {
+					struct ist token = istsplit(&arg, ',');
+
+					if (isteq(token, ist("proxies"))) {
+						global.tune.options |= GTUNE_PURGE_DEFAULTS;
+					}
+					else if (isteq(token, ist("servers"))) {
+						global.tune.options |= GTUNE_PURGE_DEF_SRV;
+					}
+					else if (isteq(token, ist("all")) ||
+					         isteq(token, ist("none"))) {
+						memprintf(err, "'%s' value '%s' is exclusive.", args[0], ist0(token));
+						return -1;
+					}
+					else {
+						memprintf(err, "'%s' unknown directive '%s'.", args[0], ist0(token));
+						return -1;
+					}
+				} while (istlen(arg));
+			}
+		}
+		else {
+			/* default value if no argument : purge defaults proxies. */
+			global.tune.options |= GTUNE_PURGE_DEFAULTS;
+		}
 	}
 	else if (strcmp(args[0], "tune.pattern.cache-size") == 0) {
 		if (*(args[1]) == 0) {
@@ -1455,6 +723,7 @@ static int cfg_parse_global_tune_opts(char **args, int section_type,
 		}
 	}
 	else if (strcmp(args[0], "tune.takeover-other-tg-connections") == 0) {
+		ha_warning("parsing [%s:%d]: '%s' is deprecated and will be removed in version 3.7. Please use 'tune.idle-pool.shared\n", file, line, args[0]);
 		if (*(args[1]) == 0) {
 			memprintf(err, "'%s' expects 'none', 'restricted', or 'full'", args[0]);
 			return -1;
@@ -1470,6 +739,17 @@ static int cfg_parse_global_tune_opts(char **args, int section_type,
 			return -1;
 		}
 	}
+	else if (strcmp(args[0], "tune.h2.fe.enabled") == 0) {
+		/* parsed here so that it is accepted even without USE_H2 */
+		if (strcmp(args[1], "on") == 0)
+			global.tune.options2 &= ~GTUNE2_DISABLE_H2_FE;
+		else if (strcmp(args[1], "off") == 0)
+			global.tune.options2 |= GTUNE2_DISABLE_H2_FE;
+		else {
+			memprintf(err, "'%s' expects 'on' or 'off'.", args[0]);
+			return -1;
+		}
+	}
 	else if (strcmp(args[0], "tune.glitches.kill.cpu-usage") == 0) {
 		if (*(args[1]) == 0) {
 			memprintf(err, "'%s' expects a numeric value between 0 and 100", args[0]);
@@ -1481,6 +761,22 @@ static int cfg_parse_global_tune_opts(char **args, int section_type,
 			return -1;
 		}
 		return 0;
+	}
+	else if (strcmp(args[0], "tune.fd.tables") == 0) {
+#ifdef HA_HAVE_UNSHARE
+		if (strcmp(args[1], "per-thread-group") == 0)
+			global.tune.options |= GTUNE_NO_TG_FD_SHARING;
+		else if (strcmp(args[1], "shared") == 0)
+			global.tune.options &= ~GTUNE_NO_TG_FD_SHARING;
+		else {
+			memprintf(err, "'%s' expects 'shared' or 'per-thread-group', got '%s'", args[0], args[1]);
+			return -1;
+		}
+		return 0;
+#else
+		memprintf(err, "'%s' is not supported on that platform", args[0]);
+		return -1;
+#endif
 	}
 	else {
 		BUG_ON(1, "Triggered in cfg_parse_global_tune_opts() by unsupported keyword.");
@@ -1516,6 +812,38 @@ static int cfg_parse_global_tune_forward_opts(char **args, int section_type,
 
 	return 0;
 
+}
+
+/* Parser for tune options related to the symbol resolution used for
+ * backtraces.
+ */
+static int cfg_parse_global_tune_debug_opts(char **args, int section_type,
+					    struct proxy *curpx, const struct proxy *defpx,
+					    const char *file, int line, char **err)
+{
+	if (strcmp(args[0], "tune.disable-elf-symbols") == 0) {
+		if (too_many_args(0, args, err, NULL))
+			return -1;
+		global.tune.debug |= GDBG_NO_ELF_SYMS;
+	}
+	else if (strcmp(args[0], "tune.debug-file-directory") == 0) {
+		if (too_many_args(1, args, err, NULL))
+			return -1;
+		if (!*args[1]) {
+			memprintf(err, "'%s' expects a directory path.", args[0]);
+			return -1;
+		}
+		if (sym_add_debug_dir(args[1]) < 0) {
+			memprintf(err, "out of memory while adding '%s' for '%s'.", args[1], args[0]);
+			return -1;
+		}
+	}
+	else {
+		BUG_ON(1, "Triggered in cfg_parse_global_tune_debug_opts() by unsupported keyword.");
+		return -1;
+	}
+
+	return 0;
 }
 
 static int cfg_parse_global_unsupported_opts(char **args, int section_type,
@@ -1810,7 +1138,7 @@ static int cfg_parse_global_localpeer(char **args, int section_type, struct prox
 	if (global.localpeer_cmdline != 0) {
 		memprintf(err, "'%s' ignored since it is already set by using the '-L' "
 			 "command line argument.\n", args[0]);
-		return -1;
+		return 1;
 	}
 
 	free(localpeer);
@@ -1849,38 +1177,966 @@ static int cfg_parse_global_stress_level(char **args, int section_type, struct p
 	return 0;
 }
 
+/* Parses the "worker-id" keyword, which assigns a unique identifier to this
+ * worker process. It is preset to a UUID v7 generated at boot (see
+ * init_worker_id()). It is parsed only by the worker and the environment
+ * variable is set on the fly so that its value is instantly known from next
+ * directives making use of "$HAPROXY_WORKER_ID" (e.g. log-format).
+ */
+static int cfg_parse_global_worker_id(char **args, int section_type, struct proxy *curpx,
+                                      const struct proxy *defpx, const char *file, int line,
+                                      char **err)
+{
+	char *errmsg = NULL;
+
+	if (too_many_args(1, args, err, NULL))
+		return -1;
+
+	if (*(args[1]) == 0) {
+		memprintf(err, "'%s' expects an identifier as an argument.", args[0]);
+		return -1;
+	}
+
+	if (!guid_is_valid_fmt(args[1], &errmsg)) {
+		memprintf(err, "'%s': %s.", args[0], errmsg);
+		free(errmsg);
+		return -1;
+	}
+
+	if (setenv("HAPROXY_WORKER_ID", args[1], 1) != 0) {
+		memprintf(err, "'%s' failed to set HAPROXY_WORKER_ID to '%s' : %s.\n",
+			  args[0], args[1], strerror(errno));
+		return -1;
+	}
+
+	ha_free(&global.worker_id);
+	global.worker_id = strdup(args[1]);
+	if (!global.worker_id) {
+		memprintf(err, "cannot allocate memory for '%s'.", args[0]);
+		return -1;
+	}
+
+	return 0;
+}
+
+/* Parses the global keywords which take no argument and only set or clear a
+ * boolean, most often one of the GTUNE_* options. Some of them also support
+ * the "no" modifier, which is checked via cfg_curr_kwm.
+ */
+static int cfg_parse_global_bool_opts(char **args, int section_type, struct proxy *curpx,
+                                      const struct proxy *defpx, const char *file, int line,
+                                      char **err)
+{
+	if (too_many_args(0, args, err, NULL))
+		return -1;
+
+	if (strcmp(args[0], "busy-polling") == 0) {
+		if (cfg_curr_kwm == KWM_NO)
+			global.tune.options &= ~GTUNE_BUSY_POLLING;
+		else
+			global.tune.options |=  GTUNE_BUSY_POLLING;
+	}
+	else if (strcmp(args[0], "h2-workaround-bogus-websocket-clients") == 0) {
+		if (cfg_curr_kwm == KWM_NO)
+			global.tune.options &= ~GTUNE_DISABLE_H2_WEBSOCKET;
+		else
+			global.tune.options |=  GTUNE_DISABLE_H2_WEBSOCKET;
+	}
+	else if (strcmp(args[0], "insecure-fork-wanted") == 0) {
+		if (cfg_curr_kwm == KWM_NO)
+			global.tune.options &= ~GTUNE_INSECURE_FORK;
+		else
+			global.tune.options |=  GTUNE_INSECURE_FORK;
+	}
+	else if (strcmp(args[0], "insecure-setuid-wanted") == 0) {
+		if (cfg_curr_kwm == KWM_NO)
+			global.tune.options &= ~GTUNE_INSECURE_SETUID;
+		else
+			global.tune.options |=  GTUNE_INSECURE_SETUID;
+	}
+	else if (strcmp(args[0], "limited-quic") == 0) {
+		global.tune.options |= GTUNE_LIMITED_QUIC;
+	}
+	else if (strcmp(args[0], "nogetaddrinfo") == 0) {
+		global.tune.options &= ~GTUNE_USE_GAI;
+	}
+	else if (strcmp(args[0], "noreuseport") == 0) {
+		protocol_clrf_all(PROTO_F_REUSEPORT_SUPPORTED);
+	}
+	else if (strcmp(args[0], "nosplice") == 0) {
+		global.tune.options &= ~GTUNE_USE_SPLICE;
+	}
+	else if (strcmp(args[0], "numa-cpu-mapping") == 0) {
+		global.numa_cpu_mapping = (cfg_curr_kwm == KWM_NO) ? 0 : 1;
+	}
+	else if (strcmp(args[0], "quick-exit") == 0) {
+		global.tune.options |= GTUNE_QUICK_EXIT;
+	}
+	else if (strcmp(args[0], "strict-limits") == 0) {
+		if (cfg_curr_kwm == KWM_NO)
+			global.tune.options &= ~GTUNE_STRICT_LIMITS;
+	}
+	else {
+		BUG_ON(1, "unhandled keyword in cfg_parse_global_bool_opts().");
+		return -1;
+	}
+
+	return 0;
+}
+
+/* Parses the "set-dumpable" keyword, which also supports the "no" modifier. */
+static int cfg_parse_global_set_dumpable(char **args, int section_type, struct proxy *curpx,
+                                         const struct proxy *defpx, const char *file, int line,
+                                         char **err)
+{
+	if (too_many_args(1, args, err, NULL))
+		return -1;
+
+	if (cfg_curr_kwm == KWM_NO) {
+		global.tune.options &= ~GTUNE_SET_DUMPABLE;
+		return 0;
+	}
+
+	if (!*args[1] || strcmp(args[1], "on") == 0)
+		global.tune.options |= GTUNE_SET_DUMPABLE;
+	else if (strcmp(args[1], "libs") == 0)
+		global.tune.options |= GTUNE_SET_DUMPABLE | GTUNE_COLLECT_LIBS;
+	else if (strcmp(args[1], "off") == 0)
+		global.tune.options &= ~GTUNE_SET_DUMPABLE;
+	else {
+		memprintf(err, "'%s' only supports 'on' and 'off' as an argument, found '%s'.", args[0], args[1]);
+		return -1;
+	}
+
+	return 0;
+}
+
+/* Parses the "uid", "gid", "user" and "group" keywords, which all end up
+ * setting global.uid or global.gid, either from a number or from a system
+ * user or group name.
+ */
+static int cfg_parse_global_uid_gid(char **args, int section_type, struct proxy *curpx,
+                                    const struct proxy *defpx, const char *file, int line,
+                                    char **err)
+{
+	if (too_many_args(1, args, err, NULL))
+		return -1;
+
+	if (strcmp(args[0], "uid") == 0) {
+		if (global.uid >= 0) {
+			ha_alert("parsing [%s:%d] : user/uid already specified. Continuing.\n", file, line);
+			return 0;
+		}
+		if (*(args[1]) == 0) {
+			memprintf(err, "'%s' expects an integer argument.", args[0]);
+			return -1;
+		}
+		if (strl2irc(args[1], strlen(args[1]), &global.uid) != 0) {
+			memprintf(err, "uid: string '%s' is not a number.\n"
+				  "   | You might want to use the 'user' parameter to use a system user name.",
+				  args[1]);
+			return 1;
+		}
+	}
+	else if (strcmp(args[0], "gid") == 0) {
+		if (global.gid >= 0) {
+			ha_alert("parsing [%s:%d] : group/gid already specified. Continuing.\n", file, line);
+			return 0;
+		}
+		if (*(args[1]) == 0) {
+			memprintf(err, "'%s' expects an integer argument.", args[0]);
+			return -1;
+		}
+		if (strl2irc(args[1], strlen(args[1]), &global.gid) != 0) {
+			memprintf(err, "gid: string '%s' is not a number.\n"
+				  "   | You might want to use the 'group' parameter to use a system group name.",
+				  args[1]);
+			return 1;
+		}
+	}
+	else if (strcmp(args[0], "user") == 0) {
+		struct passwd *ha_user;
+
+		if (global.uid >= 0) {
+			ha_alert("parsing [%s:%d] : user/uid already specified. Continuing.\n", file, line);
+			return 0;
+		}
+
+		if (build_is_static)
+			ha_warning("parsing [%s:%d] : haproxy is built statically, the "
+				   "libc might crash when resolving \"user %s\", "
+				   "please use \"uid\" instead\n",
+				   file, line, args[1]);
+
+		errno = 0;
+		ha_user = getpwnam(args[1]);
+		if (!ha_user) {
+			memprintf(err, "cannot find user id for '%s' (%d:%s)", args[1], errno, strerror(errno));
+			return -1;
+		}
+		global.uid = (int)ha_user->pw_uid;
+	}
+	else if (strcmp(args[0], "group") == 0) {
+		struct group *ha_group;
+
+		if (global.gid >= 0) {
+			ha_alert("parsing [%s:%d] : gid/group was already specified. Continuing.\n", file, line);
+			return 0;
+		}
+
+		if (build_is_static)
+			ha_warning("parsing [%s:%d] : haproxy is built statically, the "
+				   "libc might crash when resolving \"group %s\", "
+				   "please use \"gid\" instead\n",
+				   file, line, args[1]);
+
+		errno = 0;
+		ha_group = getgrnam(args[1]);
+		if (!ha_group) {
+			memprintf(err, "cannot find group id for '%s' (%d:%s)", args[1], errno, strerror(errno));
+			return -1;
+		}
+		global.gid = (int)ha_group->gr_gid;
+	}
+	else {
+		BUG_ON(1, "unhandled keyword in cfg_parse_global_uid_gid().");
+		return -1;
+	}
+
+	return 0;
+}
+
+/* Parses the "external-check" keyword. */
+static int cfg_parse_global_external_check(char **args, int section_type, struct proxy *curpx,
+                                           const struct proxy *defpx, const char *file, int line,
+                                           char **err)
+{
+	if (too_many_args(1, args, err, NULL))
+		return -1;
+
+	global.external_check = 1;
+	if (strcmp(args[1], "preserve-env") == 0)
+		global.external_check = 2;
+	else if (*args[1]) {
+		memprintf(err, "'%s' only supports 'preserve-env' as an argument, found '%s'.", args[0], args[1]);
+		return -1;
+	}
+
+	return 0;
+}
+
+/* Parses the "cluster-secret" keyword. The secret is not stored as-is, only
+ * its SHA1 digest is kept.
+ */
+static int cfg_parse_global_cluster_secret(char **args, int section_type, struct proxy *curpx,
+                                           const struct proxy *defpx, const char *file, int line,
+                                           char **err)
+{
+	blk_SHA_CTX sha1_ctx;
+	unsigned char sha1_out[20];
+
+	if (too_many_args(1, args, err, NULL))
+		return -1;
+
+	if (*args[1] == 0) {
+		memprintf(err, "'%s' expects an ASCII string argument.", args[0]);
+		return -1;
+	}
+
+	if (cluster_secret_isset) {
+		ha_warning("parsing [%s:%d] : '%s' already specified. Continuing.\n", file, line, args[0]);
+		return 0;
+	}
+
+	blk_SHA1_Init(&sha1_ctx);
+	blk_SHA1_Update(&sha1_ctx, args[1], strlen(args[1]));
+	blk_SHA1_Final(sha1_out, &sha1_ctx);
+	BUG_ON(sizeof sha1_out < sizeof global.cluster_secret);
+	memcpy(global.cluster_secret, sha1_out, sizeof global.cluster_secret);
+	cluster_secret_isset = 1;
+
+	return 0;
+}
+
+/* Parses the global keywords which set one of the process-wide limits, such
+ * as "maxconn" or "ulimit-n". They all take a single integer argument and may
+ * only be specified once.
+ */
+static int cfg_parse_global_limits(char **args, int section_type, struct proxy *curpx,
+                                   const struct proxy *defpx, const char *file, int line,
+                                   char **err)
+{
+	if (too_many_args(1, args, err, NULL))
+		return -1;
+
+	if (strcmp(args[0], "maxconn") == 0) {
+		char *stop;
+
+		if (global.maxconn != 0)
+			goto already_set;
+		if (*(args[1]) == 0)
+			goto expect_integer;
+
+		global.maxconn = strtol(args[1], &stop, 10);
+		if (*stop != '\0') {
+			memprintf(err, "cannot parse '%s' value '%s', an integer is expected.", args[0], args[1]);
+			return -1;
+		}
+#ifdef SYSTEM_MAXCONN
+		if (global.maxconn > SYSTEM_MAXCONN && cfg_maxconn <= SYSTEM_MAXCONN) {
+			ha_alert("parsing [%s:%d] : maxconn value %d too high for this system.\n"
+				 "Limiting to %d. Please use '-n' to force the value.\n",
+				 file, line, global.maxconn, SYSTEM_MAXCONN);
+			global.maxconn = SYSTEM_MAXCONN;
+		}
+#endif /* SYSTEM_MAXCONN */
+	}
+	else if (strcmp(args[0], "maxconnrate") == 0) {
+		if (global.cps_lim != 0)
+			goto already_set;
+		if (*(args[1]) == 0)
+			goto expect_integer;
+		global.cps_lim = atol(args[1]);
+	}
+	else if (strcmp(args[0], "maxsessrate") == 0) {
+		if (global.sps_lim != 0)
+			goto already_set;
+		if (*(args[1]) == 0)
+			goto expect_integer;
+		global.sps_lim = atol(args[1]);
+	}
+	else if (strcmp(args[0], "maxsslrate") == 0) {
+		if (global.ssl_lim != 0)
+			goto already_set;
+		if (*(args[1]) == 0)
+			goto expect_integer;
+		global.ssl_lim = atol(args[1]);
+	}
+	else if (strcmp(args[0], "maxpipes") == 0) {
+		if (global.maxpipes != 0)
+			goto already_set;
+		if (*(args[1]) == 0)
+			goto expect_integer;
+		global.maxpipes = atol(args[1]);
+	}
+	else if (strcmp(args[0], "fd-hard-limit") == 0) {
+		if (global.fd_hard_limit != 0)
+			goto already_set;
+		if (*(args[1]) == 0)
+			goto expect_integer;
+		global.fd_hard_limit = atol(args[1]);
+	}
+	else if (strcmp(args[0], "ulimit-n") == 0) {
+		if (global.rlimit_nofile != 0)
+			goto already_set;
+		if (*(args[1]) == 0)
+			goto expect_integer;
+		global.rlimit_nofile = atol(args[1]);
+	}
+	else {
+		BUG_ON(1, "unhandled keyword in cfg_parse_global_limits().");
+		return -1;
+	}
+
+	return 0;
+
+ already_set:
+	ha_warning("parsing [%s:%d] : '%s' already specified. Continuing.\n", file, line, args[0]);
+	return 0;
+
+ expect_integer:
+	memprintf(err, "'%s' expects an integer argument.", args[0]);
+	return -1;
+}
+
+/* Parses the global keywords which limit the resources dedicated to the
+ * compression: "maxcomprate", "maxzlibmem" and "maxcompcpuusage".
+ */
+static int cfg_parse_global_comp_limits(char **args, int section_type, struct proxy *curpx,
+                                        const struct proxy *defpx, const char *file, int line,
+                                        char **err)
+{
+	if (too_many_args(1, args, err, NULL))
+		return -1;
+
+	if (strcmp(args[0], "maxcomprate") == 0) {
+		if (*(args[1]) == 0) {
+			memprintf(err, "'%s' expects an integer argument in kb/s.", args[0]);
+			return -1;
+		}
+		global.comp_rate_lim = atoi(args[1]) * 1024;
+	}
+	else if (strcmp(args[0], "maxzlibmem") == 0) {
+		if (*(args[1]) == 0) {
+			memprintf(err, "'%s' expects an integer argument.", args[0]);
+			return -1;
+		}
+		global.maxzlibmem = atol(args[1]) * 1024L * 1024L;
+	}
+	else if (strcmp(args[0], "maxcompcpuusage") == 0) {
+		if (*(args[1]) == 0)
+			goto expect_percent;
+
+		compress_min_idle = 100 - atoi(args[1]);
+		if (compress_min_idle > 100)
+			goto expect_percent;
+	}
+	else {
+		BUG_ON(1, "unhandled keyword in cfg_parse_global_comp_limits().");
+		return -1;
+	}
+
+	return 0;
+
+ expect_percent:
+	memprintf(err, "'%s' expects an integer argument between 0 and 100.", args[0]);
+	return -1;
+}
+
+/* Parses the "ssl-server-verify" keyword. */
+static int cfg_parse_global_ssl_server_verify(char **args, int section_type, struct proxy *curpx,
+                                              const struct proxy *defpx, const char *file, int line,
+                                              char **err)
+{
+	if (too_many_args(1, args, err, NULL))
+		return -1;
+
+	if (*(args[1]) == 0) {
+		memprintf(err, "'%s' expects an integer argument.", args[0]);
+		return -1;
+	}
+
+	if (strcmp(args[1], "none") == 0)
+		global.ssl_server_verify = SSL_SERVER_VERIFY_NONE;
+	else if (strcmp(args[1], "required") == 0)
+		global.ssl_server_verify = SSL_SERVER_VERIFY_REQUIRED;
+	else {
+		memprintf(err, "'%s' expects 'none' or 'required' as argument.", args[0]);
+		return -1;
+	}
+
+	return 0;
+}
+
+/* Parses the "node" and "description" keywords, which sets the name and
+ * description for this node.
+ */
+static int cfg_parse_global_node_desc(char **args, int section_type, struct proxy *curpx,
+                                      const struct proxy *defpx, const char *file, int line,
+                                      char **err)
+{
+	if (strcmp(args[0], "description") == 0) {
+		int i, len = 0;
+		char *d;
+
+		if (!*args[1]) {
+			memprintf(err, "'%s' expects a string argument.", args[0]);
+			return -1;
+		}
+
+		for (i = 1; *args[i]; i++)
+			len += strlen(args[i]) + 1;
+
+		d = calloc(1, len);
+		if (!d) {
+			memprintf(err, "cannot allocate memory for '%s'.", args[0]);
+			return -1;
+		}
+
+		free(global.desc);
+		global.desc = d;
+
+		d += snprintf(d, global.desc + len - d, "%s", args[1]);
+		for (i = 2; *args[i]; i++)
+			d += snprintf(d, global.desc + len - d, " %s", args[i]);
+	}
+	else if (strcmp(args[0], "node") == 0) {
+		char *node;
+		int i;
+		char c;
+
+		if (too_many_args(1, args, err, NULL))
+			return -1;
+
+		for (i = 0; args[1][i]; i++) {
+			c = args[1][i];
+			if (!isupper((unsigned char)c) && !islower((unsigned char)c) &&
+			    !isdigit((unsigned char)c) && c != '_' && c != '-' && c != '.')
+				break;
+		}
+
+		if (!i || args[1][i]) {
+			memprintf(err, "'%s' requires valid node name - non-empty string"
+				  " with digits(0-9), letters(A-Z, a-z), dot(.), hyphen(-) or underscode(_).",
+				  args[0]);
+			return -1;
+		}
+
+		node = strdup(args[1]);
+		if (!node) {
+			memprintf(err, "cannot allocate memory for '%s'.", args[0]);
+			return -1;
+		}
+
+		free(global.node);
+		global.node = node;
+	}
+	else {
+		BUG_ON(1, "unhandled keyword in cfg_parse_global_node_desc().");
+		return -1;
+	}
+
+	return 0;
+}
+
+/* Parses the "unix-bind" keyword, which sets the default ownership and
+ * permissions of the UNIX sockets, as well as an optional path prefix.
+ */
+static int cfg_parse_global_unix_bind(char **args, int section_type, struct proxy *curpx,
+                                      const struct proxy *defpx, const char *file, int line,
+                                      char **err)
+{
+	int cur_arg = 1;
+
+	while (*(args[cur_arg])) {
+		if (strcmp(args[cur_arg], "prefix") == 0) {
+			char *prefix;
+
+			if (global.unix_bind.prefix != NULL) {
+				ha_warning("parsing [%s:%d] : unix-bind '%s' already specified. Continuing.\n",
+					   file, line, args[cur_arg]);
+				cur_arg += 2;
+				continue;
+			}
+
+			if (*(args[cur_arg+1]) == 0) {
+				memprintf(err, "unix_bind '%s' expects a path as an argument.", args[cur_arg]);
+				return -1;
+			}
+
+			prefix = strdup(args[cur_arg+1]);
+			if (!prefix) {
+				memprintf(err, "cannot allocate memory for '%s %s'.", args[0], args[cur_arg]);
+				return -1;
+			}
+			global.unix_bind.prefix = prefix;
+			cur_arg += 2;
+		}
+		else if (strcmp(args[cur_arg], "mode") == 0) {
+			global.unix_bind.ux.mode = strtol(args[cur_arg + 1], NULL, 8);
+			cur_arg += 2;
+		}
+		else if (strcmp(args[cur_arg], "uid") == 0) {
+			global.unix_bind.ux.uid = atol(args[cur_arg + 1]);
+			cur_arg += 2;
+		}
+		else if (strcmp(args[cur_arg], "gid") == 0) {
+			global.unix_bind.ux.gid = atol(args[cur_arg + 1]);
+			cur_arg += 2;
+		}
+		else if (strcmp(args[cur_arg], "user") == 0) {
+			struct passwd *user;
+
+			user = getpwnam(args[cur_arg + 1]);
+			if (!user) {
+				memprintf(err, "'%s' : '%s' unknown user.", args[0], args[cur_arg + 1]);
+				return -1;
+			}
+
+			global.unix_bind.ux.uid = user->pw_uid;
+			cur_arg += 2;
+		}
+		else if (strcmp(args[cur_arg], "group") == 0) {
+			struct group *group;
+
+			group = getgrnam(args[cur_arg + 1]);
+			if (!group) {
+				memprintf(err, "'%s' : '%s' unknown group.", args[0], args[cur_arg + 1]);
+				return -1;
+			}
+
+			global.unix_bind.ux.gid = group->gr_gid;
+			cur_arg += 2;
+		}
+		else {
+			memprintf(err, "'%s' only supports the 'prefix', 'mode', 'uid', 'gid', 'user' and 'group' options.",
+				  args[0]);
+			return -1;
+		}
+	}
+
+	return 0;
+}
+
+/* Parses the log-related global keywords: "log", "log-send-hostname" and
+ * "log-tag".
+ */
+static int cfg_parse_global_log_opts(char **args, int section_type, struct proxy *curpx,
+                                     const struct proxy *defpx, const char *file, int line,
+                                     char **err)
+{
+	if (strcmp(args[0], "log") == 0) { /* "no log" or "log ..." */
+		char *errmsg = NULL;
+
+		if (!parse_logger(args, &global.loggers, (cfg_curr_kwm == KWM_NO), file, line, &errmsg)) {
+			memprintf(err, "%s : %s", args[0], errmsg);
+			free(errmsg);
+			return -1;
+		}
+	}
+	else if (strcmp(args[0], "log-send-hostname") == 0) { /* set the hostname in syslog header */
+		char *name;
+
+		if (global.log_send_hostname != NULL) {
+			ha_warning("parsing [%s:%d] : '%s' already specified. Continuing.\n", file, line, args[0]);
+			return 0;
+		}
+
+		if (*(args[1]))
+			name = args[1];
+		else
+			name = hostname;
+
+		name = strdup(name);
+		if (!name) {
+			memprintf(err, "cannot allocate memory for '%s'.", args[0]);
+			return -1;
+		}
+
+		global.log_send_hostname = name;
+	}
+	else if (strcmp(args[0], "log-tag") == 0) {  /* tag to report to syslog */
+		if (too_many_args(1, args, err, NULL))
+			return -1;
+
+		if (*(args[1]) == 0) {
+			memprintf(err, "'%s' expects a tag for use in syslog.", args[0]);
+			return -1;
+		}
+
+		chunk_destroy(&global.log_tag);
+		chunk_initlen(&global.log_tag, strdup(args[1]), strlen(args[1]), strlen(args[1]));
+		if (b_orig(&global.log_tag) == NULL) {
+			chunk_destroy(&global.log_tag);
+			memprintf(err, "cannot allocate memory for '%s'.", args[0]);
+			return -1;
+		}
+	}
+	else {
+		BUG_ON(1, "unhandled keyword in cfg_parse_global_log_opts().");
+		return -1;
+	}
+
+	return 0;
+}
+
+/* Parses the global keywords which designate a file or a directory used to
+ * preload the state at boot: "server-state-base", "server-state-file" and
+ * "stats-file".
+ */
+static int cfg_parse_global_state_files(char **args, int section_type, struct proxy *curpx,
+                                        const struct proxy *defpx, const char *file, int line,
+                                        char **err)
+{
+	char **dst;
+	char *path;
+
+	if (strcmp(args[0], "server-state-base") == 0)
+		dst = &global.server_state_base;
+	else if (strcmp(args[0], "server-state-file") == 0)
+		dst = &global.server_state_file;
+	else if (strcmp(args[0], "stats-file") == 0)
+		dst = &global.stats_file;
+	else {
+		BUG_ON(1, "unhandled keyword in cfg_parse_global_state_files().");
+		return -1;
+	}
+
+	if (*dst) {
+		ha_warning("parsing [%s:%d] : '%s' already specified. Continuing.\n", file, line, args[0]);
+		return 0;
+	}
+
+	if (!*(args[1])) {
+		memprintf(err, "'%s' expects one argument: a %s path.", args[0],
+			  (dst == &global.server_state_base) ? "directory" : "file");
+		return -1;
+	}
+
+	path = strdup(args[1]);
+	if (!path) {
+		memprintf(err, "cannot allocate memory for '%s'.", args[0]);
+		return -1;
+	}
+
+	*dst = path;
+	return 0;
+}
+
+/* Parses the "spread-checks" and "max-spread-checks" keywords, which control
+ * the spreading of the health checks over time.
+ */
+static int cfg_parse_global_spread_checks(char **args, int section_type, struct proxy *curpx,
+                                          const struct proxy *defpx, const char *file, int line,
+                                          char **err)
+{
+	if (too_many_args(1, args, err, NULL))
+		return -1;
+
+	if (strcmp(args[0], "spread-checks") == 0) {  /* random time between checks (0-50) */
+		if (global.spread_checks != 0) {
+			ha_warning("parsing [%s:%d] : '%s' already specified. Continuing.\n", file, line, args[0]);
+			return 0;
+		}
+		if (*(args[1]) == 0) {
+			memprintf(err, "'%s' expects an integer argument (0..50).", args[0]);
+			return -1;
+		}
+		global.spread_checks = atol(args[1]);
+		if (global.spread_checks < 0 || global.spread_checks > 50) {
+			memprintf(err, "'%s' needs a positive value in range 0..50.", args[0]);
+			return -1;
+		}
+	}
+	else if (strcmp(args[0], "max-spread-checks") == 0) {  /* maximum time between first and last check */
+		const char *res;
+		unsigned int val;
+
+		if (*(args[1]) == 0) {
+			memprintf(err, "'%s' expects an integer argument (0..50).", args[0]);
+			return -1;
+		}
+
+		res = parse_time_err(args[1], &val, TIME_UNIT_MS);
+		if (res == PARSE_TIME_OVER) {
+			memprintf(err, "timer overflow in argument <%s> to <%s>, maximum value is 2147483647 ms (~24.8 days).",
+				  args[1], args[0]);
+			return -1;
+		}
+		else if (res == PARSE_TIME_UNDER) {
+			memprintf(err, "timer underflow in argument <%s> to <%s>, minimum non-null value is 1 ms.",
+				  args[1], args[0]);
+			return -1;
+		}
+		else if (res) {
+			memprintf(err, "unsupported character '%c' in '%s' (wants an integer delay).", *res, args[0]);
+			return -1;
+		}
+		global.max_spread_checks = val;
+	}
+	else {
+		BUG_ON(1, "unhandled keyword in cfg_parse_global_spread_checks().");
+		return -1;
+	}
+
+	return 0;
+}
+
+/* Parses the "cpu-map" keyword, which maps a thread group and/or thread range
+ * to a CPU set.
+ */
+static int cfg_parse_global_cpu_map(char **args, int section_type, struct proxy *curpx,
+                                    const struct proxy *defpx, const char *file, int line,
+                                    char **err)
+{
+#ifdef USE_CPU_AFFINITY
+	char *errmsg = NULL;
+	char *slash;
+	unsigned long tgroup = 0, thread = 0;
+	int g, j, n, autoinc;
+	struct hap_cpuset cpus, cpus_copy;
+
+	if (!*args[1] || !*args[2]) {
+		memprintf(err, "%s expects a thread group number "
+			  " ('all', 'odd', 'even', a number from 1 to %d or a range), "
+			  " followed by a list of CPU ranges with numbers from 0 to %d.",
+			  args[0], LONGBITS, LONGBITS - 1);
+		return -1;
+	}
+
+	if ((slash = strchr(args[1], '/')) != NULL)
+		*slash = 0;
+
+	/* note: we silently ignore thread group numbers over MAX_TGROUPS
+	 * and threads over MAX_THREADS so as not to make configurations a
+	 * pain to maintain.
+	 */
+	if (parse_process_number(args[1], &tgroup, LONGBITS, &autoinc, &errmsg) != 0)
+		goto err_with_msg;
+
+	if (slash) {
+		if (parse_process_number(slash+1, &thread, LONGBITS, NULL, &errmsg) != 0)
+			goto err_with_msg;
+
+		*slash = '/';
+	} else
+		thread = ~0UL; /* missing '/' = 'all' */
+
+	/* from now on, thread cannot be NULL anymore */
+
+	if (parse_cpu_set((const char **)args+2, &cpus, &errmsg) != 0)
+		goto err_with_msg;
+
+	if (autoinc &&
+	    my_popcountl(tgroup) != ha_cpuset_count(&cpus) &&
+	    my_popcountl(thread) != ha_cpuset_count(&cpus)) {
+		memprintf(err, "%s : TGROUP/THREAD range and CPU sets "
+			  "must have the same size to be automatically bound", args[0]);
+		return -1;
+	}
+
+	/* we now have to deal with 3 real cases :
+	 *    cpu-map P-Q    => mapping for whole tgroups, numbers P to Q
+	 *    cpu-map P-Q/1  => mapping of first thread of groups P to Q
+	 *    cpu-map P/T-U  => mapping of threads T to U of tgroup P
+	 */
+	/* first tgroup, iterate on threads. E.g. cpu-map 1/1-4 0-3 */
+	for (g = 0; g < MAX_TGROUPS; g++) {
+		/* No mapping for this tgroup */
+		if (!(tgroup & (1UL << g)))
+			continue;
+
+		ha_cpuset_assign(&cpus_copy, &cpus);
+
+		/* a thread set is specified, apply the
+		 * CPU set to these threads.
+		 */
+		for (j = n = 0; j < MAX_THREADS_PER_GROUP; j++) {
+			/* No mapping for this thread */
+			if (!(thread & (1UL << j)))
+				continue;
+
+			if (!autoinc)
+				ha_cpuset_assign(&cpu_map[g].thread[j], &cpus);
+			else {
+				ha_cpuset_zero(&cpu_map[g].thread[j]);
+				n = ha_cpuset_ffs(&cpus_copy) - 1;
+				ha_cpuset_clr(&cpus_copy, n);
+				ha_cpuset_set(&cpu_map[g].thread[j], n);
+			}
+		}
+	}
+
+	return 0;
+
+ err_with_msg:
+	/* reports errmsg, frees it and returns a failure */
+	memprintf(err, "%s : %s", args[0], errmsg);
+	free(errmsg);
+	return -1;
+#else
+	memprintf(err, "'%s' is not enabled, please check build options for USE_CPU_AFFINITY.", args[0]);
+	return -1;
+#endif /* ! USE_CPU_AFFINITY */
+}
+
+/* Parses the "anonkey" keyword, which sets the key used to anonymize the
+ * configuration and the dumps. It is ignored if a key was already set, e.g.
+ * from the command line.
+ */
+static int cfg_parse_global_anonkey(char **args, int section_type, struct proxy *curpx,
+                                    const struct proxy *defpx, const char *file, int line,
+                                    char **err)
+{
+	long long key;
+
+	if (too_many_args(1, args, err, NULL))
+		return -1;
+
+	if (*args[1] == 0) {
+		memprintf(err, "a key is expected after '%s'.", args[0]);
+		return -1;
+	}
+
+	if (HA_ATOMIC_LOAD(&global.anon_key) != 0)
+		return 0;
+
+	key = atoll(args[1]);
+	if (key < 0 || key > UINT_MAX) {
+		memprintf(err, "'%s' value must be within range %u-%u (was '%s').",
+			  args[0], 0, UINT_MAX, args[1]);
+		return -1;
+	}
+
+	HA_ATOMIC_STORE(&global.anon_key, key);
+
+	return 0;
+}
+
 static struct cfg_kw_list cfg_kws = {ILH, {
+	{ CFG_GLOBAL, "anonkey", cfg_parse_global_anonkey },
+	{ CFG_GLOBAL, "busy-polling", cfg_parse_global_bool_opts },
 	{ CFG_GLOBAL, "chroot", cfg_parse_global_chroot },
+	{ CFG_GLOBAL, "cluster-secret", cfg_parse_global_cluster_secret },
+	{ CFG_GLOBAL, "cpu-map", cfg_parse_global_cpu_map },
 	{ CFG_GLOBAL, "daemon", cfg_parse_global_mode, KWF_DISCOVERY } ,
+	{ CFG_GLOBAL, "external-check", cfg_parse_global_external_check },
+	{ CFG_GLOBAL, "description", cfg_parse_global_node_desc },
 	{ CFG_GLOBAL, "expose-deprecated-directives", cfg_parse_global_non_std_directives, KWF_DISCOVERY },
-	{ CFG_GLOBAL, "expose-experimental-directives", cfg_parse_global_non_std_directives },
+	{ CFG_GLOBAL, "expose-experimental-directives", cfg_parse_global_non_std_directives, KWF_DISCOVERY },
+	{ CFG_GLOBAL, "fd-hard-limit", cfg_parse_global_limits },
 	{ CFG_GLOBAL, "force-cfg-parser-pause", cfg_parse_global_parser_pause, KWF_EXPERIMENTAL },
+	{ CFG_GLOBAL, "h2-workaround-bogus-websocket-clients", cfg_parse_global_bool_opts },
 	{ CFG_GLOBAL, "harden.reject-privileged-ports.quic", cfg_parse_reject_privileged_ports },
 	{ CFG_GLOBAL, "harden.reject-privileged-ports.tcp",  cfg_parse_reject_privileged_ports },
+	{ CFG_GLOBAL, "gid", cfg_parse_global_uid_gid },
+	{ CFG_GLOBAL, "group", cfg_parse_global_uid_gid },
+	{ CFG_GLOBAL, "insecure-fork-wanted", cfg_parse_global_bool_opts },
+	{ CFG_GLOBAL, "insecure-setuid-wanted", cfg_parse_global_bool_opts },
+	{ CFG_GLOBAL, "limited-quic", cfg_parse_global_bool_opts },
+	{ CFG_GLOBAL, "log", cfg_parse_global_log_opts },
+	{ CFG_GLOBAL, "log-send-hostname", cfg_parse_global_log_opts },
+	{ CFG_GLOBAL, "log-tag", cfg_parse_global_log_opts },
 	{ CFG_GLOBAL, "localpeer", cfg_parse_global_localpeer, KWF_DISCOVERY },
 	{ CFG_GLOBAL, "master-worker", cfg_parse_global_master_worker, KWF_DISCOVERY },
+	{ CFG_GLOBAL, "max-spread-checks", cfg_parse_global_spread_checks },
+	{ CFG_GLOBAL, "maxconn", cfg_parse_global_limits },
+	{ CFG_GLOBAL, "maxconnrate", cfg_parse_global_limits },
+	{ CFG_GLOBAL, "maxcompcpuusage", cfg_parse_global_comp_limits },
+	{ CFG_GLOBAL, "maxcomprate", cfg_parse_global_comp_limits },
+	{ CFG_GLOBAL, "maxpipes", cfg_parse_global_limits },
+	{ CFG_GLOBAL, "maxsessrate", cfg_parse_global_limits },
+	{ CFG_GLOBAL, "maxsslrate", cfg_parse_global_limits },
+	{ CFG_GLOBAL, "maxzlibmem", cfg_parse_global_comp_limits },
 	{ CFG_GLOBAL, "nbproc", cfg_parse_global_unsupported_opts },
+	{ CFG_GLOBAL, "nogetaddrinfo", cfg_parse_global_bool_opts },
+	{ CFG_GLOBAL, "node", cfg_parse_global_node_desc },
 	{ CFG_GLOBAL, "noepoll", cfg_parse_global_disable_poller, KWF_DISCOVERY },
 	{ CFG_GLOBAL, "noevports", cfg_parse_global_disable_poller, KWF_DISCOVERY },
 	{ CFG_GLOBAL, "nokqueue", cfg_parse_global_disable_poller, KWF_DISCOVERY },
 	{ CFG_GLOBAL, "noktls", cfg_parse_global_disable_ktls, KWF_DISCOVERY },
 	{ CFG_GLOBAL, "nopoll", cfg_parse_global_disable_poller, KWF_DISCOVERY },
+	{ CFG_GLOBAL, "noreuseport", cfg_parse_global_bool_opts },
+	{ CFG_GLOBAL, "nosplice", cfg_parse_global_bool_opts },
+	{ CFG_GLOBAL, "numa-cpu-mapping", cfg_parse_global_bool_opts },
 	{ CFG_GLOBAL, "pidfile", cfg_parse_global_pidfile, KWF_DISCOVERY },
 	{ CFG_GLOBAL, "prealloc-fd", cfg_parse_prealloc_fd },
 	{ CFG_GLOBAL, "presetenv", cfg_parse_global_env_opts, KWF_DISCOVERY },
+	{ CFG_GLOBAL, "quick-exit", cfg_parse_global_bool_opts },
 	{ CFG_GLOBAL, "quiet", cfg_parse_global_mode, KWF_DISCOVERY },
 	{ CFG_GLOBAL, "resetenv", cfg_parse_global_env_opts, KWF_DISCOVERY },
+	{ CFG_GLOBAL, "server-state-base", cfg_parse_global_state_files },
+	{ CFG_GLOBAL, "server-state-file", cfg_parse_global_state_files },
 	{ CFG_GLOBAL, "setenv", cfg_parse_global_env_opts, KWF_DISCOVERY },
+	{ CFG_GLOBAL, "set-dumpable", cfg_parse_global_set_dumpable },
 	{ CFG_GLOBAL, "shm-stats-file", cfg_parse_global_shm_stats_file },
 	{ CFG_GLOBAL, "shm-stats-file-max-objects", cfg_parse_global_shm_stats_file_max_objects },
+	{ CFG_GLOBAL, "spread-checks", cfg_parse_global_spread_checks },
+	{ CFG_GLOBAL, "ssl-server-verify", cfg_parse_global_ssl_server_verify },
+	{ CFG_GLOBAL, "stats-file", cfg_parse_global_state_files },
 	{ CFG_GLOBAL, "stress-level", cfg_parse_global_stress_level },
+	{ CFG_GLOBAL, "strict-limits", cfg_parse_global_bool_opts },
 	{ CFG_GLOBAL, "tune.bufsize", cfg_parse_global_tune_opts },
 	{ CFG_GLOBAL, "tune.chksize", cfg_parse_global_unsupported_opts },
 	{ CFG_GLOBAL, "tune.comp.maxlevel", cfg_parse_global_tune_opts },
+	{ CFG_GLOBAL, "tune.debug-file-directory", cfg_parse_global_tune_debug_opts },
 	{ CFG_GLOBAL, "tune.defaults.purge", cfg_parse_global_tune_opts },
+	{ CFG_GLOBAL, "tune.disable-elf-symbols", cfg_parse_global_tune_debug_opts },
 	{ CFG_GLOBAL, "tune.disable-fast-forward", cfg_parse_global_tune_forward_opts },
 	{ CFG_GLOBAL, "tune.disable-zero-copy-forwarding", cfg_parse_global_tune_forward_opts },
+	{ CFG_GLOBAL, "tune.fd.tables", cfg_parse_global_tune_opts, KWF_EXPERIMENTAL },
 	{ CFG_GLOBAL, "tune.glitches.kill.cpu-usage", cfg_parse_global_tune_opts },
+	{ CFG_GLOBAL, "tune.h2.fe.enabled", cfg_parse_global_tune_opts },
 	{ CFG_GLOBAL, "tune.http.cookielen", cfg_parse_global_tune_opts },
 	{ CFG_GLOBAL, "tune.http.logurilen", cfg_parse_global_tune_opts },
 	{ CFG_GLOBAL, "tune.http.maxhdr", cfg_parse_global_tune_opts },
@@ -1903,7 +2159,12 @@ static struct cfg_kw_list cfg_kws = {ILH, {
 	{ CFG_GLOBAL, "tune.sndbuf.server", cfg_parse_global_tune_opts },
 	{ CFG_GLOBAL, "tune.streams-elasticity", cfg_parse_global_tune_opts },
 	{ CFG_GLOBAL, "tune.takeover-other-tg-connections", cfg_parse_global_tune_opts },
+	{ CFG_GLOBAL, "uid", cfg_parse_global_uid_gid },
+	{ CFG_GLOBAL, "ulimit-n", cfg_parse_global_limits },
+	{ CFG_GLOBAL, "unix-bind", cfg_parse_global_unix_bind },
 	{ CFG_GLOBAL, "unsetenv", cfg_parse_global_env_opts, KWF_DISCOVERY },
+	{ CFG_GLOBAL, "worker-id", cfg_parse_global_worker_id },
+	{ CFG_GLOBAL, "user", cfg_parse_global_uid_gid },
 	{ CFG_GLOBAL, "zero-warning", cfg_parse_global_mode, KWF_DISCOVERY },
 	{ 0, NULL, NULL },
 }};

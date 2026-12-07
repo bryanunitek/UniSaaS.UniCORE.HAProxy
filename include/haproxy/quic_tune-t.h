@@ -18,6 +18,8 @@
 #define QUIC_DFLT_BE_MAX_IDLE_TIMEOUT   30000 /* milliseconds */
 /* Default Retry threshold */
 #define QUIC_DFLT_SEC_RETRY_THRESHOLD     100 /* in connection openings */
+/* Default Stateless Reset rate limit */
+#define QUIC_DFLT_SEC_STATELESS_RESET_RATE 1000 /* packets/s, all threads */
 /* Default settings related to flow-control */
 #define QUIC_DFLT_FE_STREAM_DATA_RATIO     90
 #define QUIC_DFLT_BE_STREAM_DATA_RATIO     90
@@ -31,6 +33,7 @@
 #define QUIC_TUNE_FB_TX_PACING  0x00000001
 #define QUIC_TUNE_FB_TX_UDP_GSO 0x00000002
 #define QUIC_TUNE_FB_CC_HYSTART 0x00000004
+#define QUIC_TUNE_FB_INTEROP    0x00000008
 
 struct quic_tune {
 	struct {
@@ -63,6 +66,7 @@ struct quic_tune {
 	} be;
 
 	uint64_t mem_tx_max;
+	uint sec_stateless_reset_rate; /* max total Stateless Reset pkts/s, all threads (0 = unlimited) */
 };
 
 #endif /* USE_QUIC */

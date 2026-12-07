@@ -78,6 +78,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/types.h>
 #include <sys/resource.h>
 #include <sys/uio.h>
@@ -94,13 +95,16 @@
 #include <haproxy/global.h>
 #include <haproxy/log.h>
 #include <haproxy/port_range.h>
+#include <haproxy/thread.h>
 #include <haproxy/ticks.h>
-#include <haproxy/tools.h>
 
 
-struct fdtab *fdtab             __read_mostly = NULL;  /* array of all the file descriptors */
-struct polled_mask *polled_mask __read_mostly = NULL;  /* Array for the polled_mask of each fd */
-struct fdinfo *fdinfo           __read_mostly = NULL;  /* less-often used infos for file descriptors */
+THREAD_LOCAL struct fdtab *fdtab = NULL;  /* array of all the file descriptors */
+static struct fdtab *_fdtab;
+static size_t fdtab_alloc_size;  /* size of the mmap() area backing _fdtab, for munmap() */
+THREAD_LOCAL struct polled_mask *polled_mask = NULL;  /* Array for the polled_mask of each fd */
+static struct polled_mask *_polled_mask;
+static size_t polled_mask_alloc_size;  /* size of the mmap() area backing _polled_mask, for munmap() */
 int totalconn;                  /* total # of terminated sessions */
 int actconn;                    /* # of active sessions */
 
@@ -340,7 +344,23 @@ void _fd_delete_orphan(int fd)
 	if (fd_nbupdt > 0 && fd_updt[fd_nbupdt - 1] == fd)
 		fd_nbupdt--;
 
-	port_range_release_port(fdinfo[fd].port_range, fdinfo[fd].local_port);
+	if (unlikely(fdtab[fd].state & FD_HAS_PORT)) {
+		struct sockaddr_storage sa;
+		socklen_t addrlen = sizeof(sa);
+		int port;
+
+		BUG_ON(!(fdtab[fd].state & FD_OWNER_PR));
+		/*
+		 * We have to release the port, let's use getsockname()
+		 * to figure out what the port was.
+		 */
+		BUG_ON(getsockname(fd, (struct sockaddr *)&sa, &addrlen) != 0);
+		port = get_host_port(&sa);
+		if (!port)
+			ABORT_NOW();
+		port_range_release_port(fdtab[fd].owner, port);
+	}
+
 	polled_mask[fd].poll_recv = polled_mask[fd].poll_send = 0;
 
 	fdtab[fd].state = 0;
@@ -348,7 +368,6 @@ void _fd_delete_orphan(int fd)
 #ifdef DEBUG_FD
 	fdtab[fd].event_count = 0;
 #endif
-	fdinfo[fd].port_range = NULL;
 	fdtab[fd].owner = NULL;
 
 	/* perform the close() call last as it's what unlocks the instant reuse
@@ -363,10 +382,10 @@ void _fd_delete_orphan(int fd)
 
 /* Deletes an FD from the fdsets. The file descriptor is also closed, possibly
  * asynchronously. It is safe to call it from another thread from the same
- * group as the FD's or from a thread from a different group. However if called
- * from a thread from another group, there is an extra cost involved because
- * the operation is performed under thread isolation, so doing so must be
- * reserved for ultra-rare cases (e.g. stopping a listener).
+ * group as the FD's or from a thread from a different group.
+ * Calling from a thread from another group is handled by grabbing the
+ * reference count, adding the FD_MUST_CLOSE and doing the close ourselves
+ * only if there is no other thread currently using the fd.
  */
 void fd_delete(int fd)
 {
@@ -387,23 +406,33 @@ void fd_delete(int fd)
 	 * face the situation where we try to close an fd that was reassigned.
 	 * However there is one corner case where this happens, it's when an
 	 * attempt to pause a listener fails (e.g. abns), leaving the listener
-	 * in fault state and it is forcefully stopped. This needs to be done
-	 * under isolation, and it's quite rare (i.e. once per such FD per
-	 * process). Since we'll be isolated we can clear the thread mask and
-	 * close the FD ourselves.
+	 * in fault state and it is forcefully stopped.
+	 * To make it work when the fd does not belong to our thread group,
+	 * first increase the tgid refcount, so that we're sure nobody will
+	 * close it before we figure out if we should, then set the
+	 * FD_MUST_CLOSE bit, so that any running thread will take care
+	 * of closing it.
+	 * Once we set the thread_mask to 0, we know for sure that if
+	 * nobody is running, nobody ever will, so at this point, if
+	 * there is no running thread, and the FD_MUST_CLOSE bit is still
+	 * set, we know it is safe to actually close the fd.
 	 */
 	if (unlikely(fd_tgid(fd) != ti->tgid)) {
-		int must_isolate = !thread_isolated() && !(global.mode & MODE_STOPPING);
+		uint tgrp;
 
-		if (must_isolate)
-			thread_isolate();
+		tgrp = fd_take_tgid(fd);
 
+		HA_ATOMIC_OR(&fdtab[fd].state, FD_MUST_CLOSE);
 		HA_ATOMIC_STORE(&fdtab[fd].thread_mask, 0);
-		HA_ATOMIC_STORE(&fdtab[fd].running_mask, 0);
-		_fd_delete_orphan(fd);
 
-		if (must_isolate)
-			thread_release();
+		if (!HA_ATOMIC_LOAD(&fdtab[fd].running_mask) &&
+		    HA_ATOMIC_BTR(&fdtab[fd].state, FD_MUST_CLOSE_BIT)) {
+			if (tgrp)
+				fd_drop_tgid(fd);
+			_fd_delete_orphan(fd);
+		}
+		else if (tgrp)
+			fd_drop_tgid(fd);
 		return;
 	}
 
@@ -523,6 +552,8 @@ int fd_takeover(int fd, void *expected_owner)
 
 	/* We're taking a connection from a different thread group */
 	if ((fdtab[fd].refc_tgid & 0x7fff) != tgid) {
+		BUG_ON(global.tune.options & GTUNE_NO_TG_FD_SHARING);
+
 		changing_tgid = 1;
 
 		old_tgid = fd_tgid(fd);
@@ -938,26 +969,32 @@ ssize_t fd_write_frag_line(int fd, size_t maxlen, const struct ist pfx[], size_t
 	/* make sure we never interleave writes and we never block. This means
 	 * we prefer to fail on collision than to block. But we don't want to
 	 * lose too many logs so we just perform a few lock attempts then give
-	 * up.
+	 * up. Note that fdtab may not be allocated yet during the earliest
+	 * boot stages (before init_pollers()), where traces may already be
+	 * emitted (e.g. via "-dt" or a "traces" section). In this case the
+	 * process is still single-threaded, so writes cannot be interleaved
+	 * and the per-fd lock is not needed.
 	 */
-
-	while (HA_ATOMIC_BTS(&fdtab[fd].state, FD_EXCL_SYSCALL_BIT)) {
-		if (++attempts >= 200) {
-			/* so that the caller knows the message couldn't be delivered */
-			sent = -1;
-			errno = EAGAIN;
-			goto leave;
+	if (fdtab) {
+		while (HA_ATOMIC_BTS(&fdtab[fd].state, FD_EXCL_SYSCALL_BIT)) {
+			if (++attempts >= 200) {
+				/* so that the caller knows the message couldn't be delivered */
+				sent = -1;
+				errno = EAGAIN;
+				goto leave;
+			}
+			ha_thread_relax();
 		}
-		ha_thread_relax();
-	}
 
-	if (unlikely(!(fdtab[fd].state & FD_INITIALIZED))) {
-		HA_ATOMIC_OR(&fdtab[fd].state, FD_INITIALIZED);
-		if (!isatty(fd))
-			fd_set_nonblock(fd);
+		if (unlikely(!(fdtab[fd].state & FD_INITIALIZED))) {
+			HA_ATOMIC_OR(&fdtab[fd].state, FD_INITIALIZED);
+			if (!isatty(fd))
+				fd_set_nonblock(fd);
+		}
 	}
 	sent = writev(fd, iovec, vec);
-	HA_ATOMIC_BTR(&fdtab[fd].state, FD_EXCL_SYSCALL_BIT);
+	if (fdtab)
+		HA_ATOMIC_BTR(&fdtab[fd].state, FD_EXCL_SYSCALL_BIT);
 
  leave:
 	/* sent > 0 if the message was delivered */
@@ -1069,7 +1106,7 @@ int compute_poll_timeout(int next)
 		wait_time = 0;
 	}
 	else {
-		wait_time = TICKS_TO_MS(tick_remain(now_ms, next)) + 1;
+		wait_time = TICKS_TO_MS(tick_remain(now_ms, next));
 		if (wait_time > MAX_DELAY_MS)
 			wait_time = MAX_DELAY_MS;
 	}
@@ -1118,12 +1155,37 @@ static int alloc_pollers_per_thread()
 	return fd_updt != NULL;
 }
 
+static int precreated_poller_pipes[MAX_THREADS][2];
+
+/*
+ * Create the pipes before we create the threads, as they may not share
+ * their file descriptor tables.
+ */
+int fd_precreate_poller_pipes(void)
+{
+	int i;
+
+	for (i = 0; i < global.nbthread; i++) {
+		if (pipe(precreated_poller_pipes[i]) < 0)
+			return 0;
+	}
+	return 1;
+}
+
 /* Initialize the pollers per thread.*/
 static int init_pollers_per_thread()
 {
 	int mypipe[2];
 
-	if (pipe(mypipe) < 0)
+	/*
+	 * The master does not get to pre-create pipes, so do it
+	 * now.
+	 */
+	if (!master) {
+		mypipe[0] = precreated_poller_pipes[tid][0];
+		mypipe[1] = precreated_poller_pipes[tid][1];
+	}
+	else if (pipe(mypipe) < 0)
 		return 0;
 
 	poller_rd_pipe = mypipe[0];
@@ -1162,27 +1224,82 @@ static void free_pollers_per_thread()
  */
 int init_pollers()
 {
+	size_t fdtab_stride;
+	size_t pm_stride;
 	int p;
 	struct poller *bp;
+	int nbfdtab;
+	ulong page_size;
 
-	/* always provide an aligned fdtab */
-	if ((fdtab = ha_aligned_zalloc(64, array_size_or_fail(global.maxsock, sizeof(*fdtab)))) == NULL) {
+
+	if (global.tune.options & GTUNE_NO_TG_FD_SHARING) {
+		nbfdtab = global.nbtgroups;
+	} else
+		nbfdtab = 1;
+	page_size = sysconf(_SC_PAGESIZE);
+	/* Always provide an aligned fdtab, allocated with mmap() and not
+	 * with a zeroing allocator on purpose: the pages must only be
+	 * faulted in when they are first written, from each group's CPUs,
+	 * so that the kernel's first-touch placement keeps every group's
+	 * table local to its own NUMA node (see below and
+	 * setup_extra_threads()). Each thread group's table starts on a
+	 * page boundary, so that no page is shared between two groups.
+	 */
+	fdtab_stride = (array_size_or_fail(global.maxsock, sizeof(*fdtab)) + page_size - 1) & ~(page_size - 1);
+	fdtab_alloc_size = array_size_or_fail(nbfdtab, fdtab_stride);
+	_fdtab = mmap(NULL, fdtab_alloc_size, PROT_READ | PROT_WRITE,
+	              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (_fdtab == MAP_FAILED) {
+		_fdtab = NULL;
 		ha_alert("Not enough memory to allocate %d entries for fdtab!\n", global.maxsock);
 		goto fail_tab;
 	}
-	vma_set_name(fdtab, global.maxsock * sizeof(*fdtab), "fd", "fdtab");
 
-	if ((polled_mask = calloc(global.maxsock, sizeof(*polled_mask))) == NULL) {
+	for (p = 0; p < global.nbtgroups; p++) {
+		if (global.tune.options & GTUNE_NO_TG_FD_SHARING) {
+			ha_tgroup_ctx[p].fdtab = (void *)((char *)(void *)_fdtab + p * fdtab_stride);
+		} else
+			ha_tgroup_ctx[p].fdtab = _fdtab;
+	}
+	/*
+	 * Immediately set the fdtab for our thread, as we'll need it soon
+	 */
+	fdtab = ha_tgroup_ctx[0].fdtab;
+
+	/* The boot thread is thread 1 of group 0: bind it to group 0's CPUs
+	 * before any FD is inserted, so that its writes are what place group
+	 * 0's table on that group's NUMA node. The other groups' tables are
+	 * placed when they are copied, see setup_extra_threads().
+	 */
+	thread_bind_to_cpu_map(0, 0);
+	vma_set_name(_fdtab, fdtab_alloc_size, "fd", "fdtab");
+
+	/* as the fdtab, allocate the polled_mask with mmap() and slice it
+	 * at the page size, so that each page is only accessed by the
+	 * thread group that owns it.
+	 */
+	pm_stride = (array_size_or_fail(global.maxsock, sizeof(*polled_mask)) + page_size - 1) & ~(page_size - 1);
+	polled_mask_alloc_size = array_size_or_fail(nbfdtab, pm_stride);
+	_polled_mask = mmap(NULL, polled_mask_alloc_size, PROT_READ | PROT_WRITE,
+	                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (_polled_mask == MAP_FAILED) {
+		_polled_mask = NULL;
 		ha_alert("Not enough memory to allocate %d entries for polled_mask!\n", global.maxsock);
 		goto fail_polledmask;
 	}
-	vma_set_name(polled_mask, global.maxsock * sizeof(*polled_mask), "fd", "polled_mask");
 
-	if ((fdinfo = calloc(global.maxsock, sizeof(*fdinfo))) == NULL) {
-		ha_alert("Not enough memory to allocate %d entries for fdinfo!\n", global.maxsock);
-		goto fail_info;
+	/*
+	 * As for fdtab, get on polled_mask per thread group, if needed.
+	 */
+	for (p = 0; p < global.nbtgroups; p++) {
+		if (global.tune.options & GTUNE_NO_TG_FD_SHARING)
+			ha_tgroup_ctx[p].polled_mask = (struct polled_mask *)((char *)_polled_mask + p * pm_stride);
+		else
+			ha_tgroup_ctx[p].polled_mask = _polled_mask;
 	}
-	vma_set_name(fdinfo, global.maxsock * sizeof(*fdinfo), "fd", "fdinfo");
+	/* immediately set it for the boot thread as well */
+	polled_mask = ha_tgroup_ctx[0].polled_mask;
+	vma_set_name(_polled_mask, polled_mask_alloc_size, "fd", "polled_mask");
 
 	for (p = 0; p < MAX_TGROUPS; p++)
 		update_list[p].first = update_list[p].last = -1;
@@ -1194,6 +1311,7 @@ int init_pollers()
 
 	do {
 		bp = NULL;
+redo:
 		for (p = 0; p < nbpollers; p++)
 			if (!bp || (pollers[p].pref > bp->pref))
 				bp = &pollers[p];
@@ -1201,17 +1319,25 @@ int init_pollers()
 		if (!bp || bp->pref == 0)
 			break;
 
+		if ((global.tune.options & GTUNE_NO_TG_FD_SHARING) &&
+		    !(bp->flags & HAP_POLL_F_NO_FD_SHARING)) {
+			ha_alert("Can't use poller '%s' with per-thread-group FD tables\n", bp->name);
+			bp->pref = 0;
+			goto redo;
+		}
+
 		if (bp->init(bp)) {
 			memcpy(&cur_poller, bp, sizeof(*bp));
 			return 1;
 		}
 	} while (!bp || bp->pref == 0);
 
-	free(fdinfo);
  fail_info:
-	free(polled_mask);
+	munmap(_polled_mask, polled_mask_alloc_size);
+	_polled_mask = polled_mask = NULL;
  fail_polledmask:
-	ha_aligned_free(fdtab);
+	munmap(_fdtab, fdtab_alloc_size);
+	_fdtab = fdtab = NULL;
  fail_tab:
 	return 0;
 }
@@ -1231,9 +1357,13 @@ void deinit_pollers() {
 			bp->term(bp);
 	}
 
-	ha_free(&fdinfo);
-	ha_aligned_free(fdtab);
-	ha_free(&polled_mask);
+	/* free the backing areas, not the (possibly per-group) thread-local
+	 * pointers which may not point to the start of the allocations.
+	 */
+	munmap(_fdtab, fdtab_alloc_size);
+	_fdtab = fdtab = NULL;
+	munmap(_polled_mask, polled_mask_alloc_size);
+	_polled_mask = polled_mask = NULL;
 }
 
 /*

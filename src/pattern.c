@@ -28,7 +28,6 @@
 #include <haproxy/pattern.h>
 #include <haproxy/regex.h>
 #include <haproxy/sample.h>
-#include <haproxy/tools.h>
 #include <haproxy/xxhash.h>
 
 
@@ -408,13 +407,24 @@ int pat_parse_dotted_ver(const char *text, struct pattern *pattern, int mflags, 
  */
 int pat_parse_ip(const char *text, struct pattern *pattern, int mflags, char **err)
 {
-	if (str2net(text, !(mflags & PAT_MF_NO_DNS) && (global.mode & MODE_STARTING),
-	            &pattern->val.ipv4.addr, &pattern->val.ipv4.mask)) {
+	/* Try literal parsing of both address families first, and only then
+	 * fall back to a DNS resolution attempt for the IPv4 case. Resolving
+	 * before trying the IPv6 literal parsing would cost a useless blocking
+	 * DNS round trip for every IPv6 entry of a pattern file, since an IPv6
+	 * literal can never be a valid host name (colons are not permitted in
+	 * DNS labels).
+	 */
+	if (str2net(text, 0, &pattern->val.ipv4.addr, &pattern->val.ipv4.mask)) {
 		pattern->type = SMP_T_IPV4;
 		return 1;
 	}
 	else if (str62net(text, &pattern->val.ipv6.addr, &pattern->val.ipv6.mask)) {
 		pattern->type = SMP_T_IPV6;
+		return 1;
+	}
+	else if (!(mflags & PAT_MF_NO_DNS) && (global.mode & MODE_STARTING) &&
+	         str2net(text, 1, &pattern->val.ipv4.addr, &pattern->val.ipv4.mask)) {
+		pattern->type = SMP_T_IPV4;
 		return 1;
 	}
 	else {
@@ -488,12 +498,15 @@ struct pattern *pat_match_str(struct sample *smp, struct pattern_expr *expr, int
 	struct pattern *ret = NULL;
 	struct lru64 *lru = NULL;
 
+	if (!smp->data.u.str.data)
+		return ret;
+
 	/* Lookup a string in the expression's pattern tree. */
 	if (!eb_is_empty(&expr->pattern_tree)) {
 		if (!pat_match_ensure_str(smp))
 			return NULL;
 
-		node = ebst_lookup(&expr->pattern_tree, smp->data.u.str.area);
+		node = ebst_lookup_len(&expr->pattern_tree, smp->data.u.str.area, smp->data.u.str.data);
 
 		while (node) {
 			elt = ebmb_entry(node, struct pattern_tree, node);
@@ -556,6 +569,9 @@ struct pattern *pat_match_bin(struct sample *smp, struct pattern_expr *expr, int
 	struct pattern *ret = NULL;
 	struct lru64 *lru = NULL;
 
+	if (!smp->data.u.str.data)
+		return ret;
+
 	if (pat_lru_tree && !LIST_ISEMPTY(&expr->patterns) && expr->ref->entry_cnt >= 20) {
 		unsigned long long seed = pat_lru_seed ^ (long)expr;
 
@@ -598,6 +614,9 @@ struct pattern *pat_match_regm(struct sample *smp, struct pattern_expr *expr, in
 	struct pattern *pattern;
 	struct pattern *ret = NULL;
 
+	if (!smp->data.u.str.data)
+		return ret;
+
 	list_for_each_entry(lst, &expr->patterns, list) {
 		pattern = &lst->pat;
 
@@ -607,7 +626,6 @@ struct pattern *pat_match_regm(struct sample *smp, struct pattern_expr *expr, in
 		if (regex_exec_match2(pattern->ptr.reg, smp->data.u.str.area, smp->data.u.str.data,
 		                      MAX_MATCH, pmatch, 0)) {
 			ret = pattern;
-			smp->ctx.a[0] = pmatch;
 			break;
 		}
 	}
@@ -624,6 +642,9 @@ struct pattern *pat_match_reg(struct sample *smp, struct pattern_expr *expr, int
 	struct pattern *pattern;
 	struct pattern *ret = NULL;
 	struct lru64 *lru = NULL;
+
+	if (!smp->data.u.str.data)
+		return ret;
 
 	if (pat_lru_tree && !LIST_ISEMPTY(&expr->patterns) && expr->ref->entry_cnt >= 5) {
 		unsigned long long seed = pat_lru_seed ^ (long)expr;
@@ -664,6 +685,9 @@ struct pattern *pat_match_beg(struct sample *smp, struct pattern_expr *expr, int
 	struct pattern *pattern;
 	struct pattern *ret = NULL;
 	struct lru64 *lru = NULL;
+
+	if (!smp->data.u.str.data)
+		return ret;
 
 	/* Lookup a string in the expression's pattern tree. */
 	if (!eb_is_empty(&expr->pattern_tree)) {
@@ -735,6 +759,9 @@ struct pattern *pat_match_end(struct sample *smp, struct pattern_expr *expr, int
 	struct pattern *ret = NULL;
 	struct lru64 *lru = NULL;
 
+	if (!smp->data.u.str.data)
+		return ret;
+
 	if (pat_lru_tree && !LIST_ISEMPTY(&expr->patterns) && expr->ref->entry_cnt >= 20) {
 		unsigned long long seed = pat_lru_seed ^ (long)expr;
 
@@ -782,6 +809,9 @@ struct pattern *pat_match_sub(struct sample *smp, struct pattern_expr *expr, int
 	struct pattern *pattern;
 	struct pattern *ret = NULL;
 	struct lru64 *lru = NULL;
+
+	if (!smp->data.u.str.data)
+		return ret;
 
 	if (pat_lru_tree && !LIST_ISEMPTY(&expr->patterns) && expr->ref->entry_cnt >= 20) {
 		unsigned long long seed = pat_lru_seed ^ (long)expr;
@@ -896,6 +926,9 @@ struct pattern *pat_match_dir(struct sample *smp, struct pattern_expr *expr, int
 	struct pattern_list *lst;
 	struct pattern *pattern;
 
+	if (!smp->data.u.str.data)
+		return NULL;
+
 	list_for_each_entry(lst, &expr->patterns, list) {
 		pattern = &lst->pat;
 
@@ -916,6 +949,9 @@ struct pattern *pat_match_dom(struct sample *smp, struct pattern_expr *expr, int
 {
 	struct pattern_list *lst;
 	struct pattern *pattern;
+
+	if (!smp->data.u.str.data)
+		return NULL;
 
 	list_for_each_entry(lst, &expr->patterns, list) {
 		pattern = &lst->pat;
@@ -1383,15 +1419,17 @@ int pat_idx_tree_str(struct pattern_expr *expr, struct pattern *pat, char **err)
 		return 0;
 	}
 
-	/* If the flag PAT_F_IGNORE_CASE is set, we cannot use trees */
-	if (expr->mflags & PAT_MF_IGNORE_CASE)
+	/* the len was already filled by pat_parse_str() */
+	len = pat->len;
+
+	/* If the flag PAT_F_IGNORE_CASE is set, or if the string is longer
+	 * than what ebtrees may index (32767 bits) we cannot use trees.
+	 */
+	if (expr->mflags & PAT_MF_IGNORE_CASE || len >= 4095)
 		return pat_idx_list_str(expr, pat, err);
 
-	/* Process the key len */
-	len = strlen(pat->ptr.str) + 1;
-
 	/* node memory allocation */
-	node = calloc(1, sizeof(*node) + len);
+	node = calloc(1, sizeof(*node) + len + 1);
 	if (!node) {
 		memprintf(err, "out of memory while loading pattern");
 		return 0;
@@ -1402,7 +1440,7 @@ int pat_idx_tree_str(struct pattern_expr *expr, struct pattern *pat, char **err)
 	node->ref = pat->ref;
 
 	/* copy the string */
-	memcpy(node->node.key, pat->ptr.str, len);
+	memcpy(node->node.key, pat->ptr.str, len + 1);
 
 	/* index the new node */
 	ebst_insert(&expr->pattern_tree, &node->node);
@@ -1434,7 +1472,13 @@ int pat_idx_tree_pfx(struct pattern_expr *expr, struct pattern *pat, char **err)
 		return pat_idx_list_str(expr, pat, err);
 
 	/* Process the key len */
-	len = strlen(pat->ptr.str);
+	len = pat->len;
+
+	/* If the string is longer than what ebtrees may index (32767 bits) we
+	 * cannot use trees.
+	 */
+	if (len >= 4095)
+		return pat_idx_list_str(expr, pat, err);
 
 	/* node memory allocation */
 	node = calloc(1, sizeof(*node) + len + 1);
@@ -2414,6 +2458,9 @@ int pat_ref_read_from_file_smp(struct pat_ref *ref, char **err)
 	char *c;
 	int ret = 0;
 	int line = 0;
+	char *buf = NULL;
+	size_t buf_size = 0;
+	int rd;
 	char *key_beg;
 	char *key_end;
 	char *value_beg;
@@ -2435,9 +2482,9 @@ int pat_ref_read_from_file_smp(struct pat_ref *ref, char **err)
 	 * followed by one value per line. The start spaces, separator spaces
 	 * and and spaces are stripped. Each can contain comment started by '#'
 	 */
-	while (fgets(trash.area, trash.size, file) != NULL) {
+	while ((rd = read_line_to_mem(file, &buf, &buf_size)) > 0) {
 		line++;
-		c = trash.area;
+		c = buf;
 
 		/* ignore lines beginning with a dash */
 		if (*c == '#')
@@ -2483,6 +2530,11 @@ int pat_ref_read_from_file_smp(struct pat_ref *ref, char **err)
 		}
 	}
 
+	if (rd < 0) {
+		memprintf(err, "out of memory");
+		goto out_close;
+	}
+
 	if (ferror(file)) {
 		memprintf(err, "error encountered while reading  <%s> : %s",
 				ref->reference, strerror(errno));
@@ -2492,6 +2544,7 @@ int pat_ref_read_from_file_smp(struct pat_ref *ref, char **err)
 	ret = 1;
 
  out_close:
+	free(buf);
 	fclose(file);
 	return ret;
 }
@@ -2506,6 +2559,9 @@ int pat_ref_read_from_file(struct pat_ref *ref, char **err)
 	char *arg;
 	int ret = 0;
 	int line = 0;
+	char *buf = NULL;
+	size_t buf_size = 0;
+	int rd;
 
 	file = fopen(ref->reference, "r");
 	if (!file) {
@@ -2522,9 +2578,9 @@ int pat_ref_read_from_file(struct pat_ref *ref, char **err)
 	 * line. If the line contains spaces, they will be part of the pattern.
 	 * The pattern stops at the first CR, LF or EOF encountered.
 	 */
-	while (fgets(trash.area, trash.size, file) != NULL) {
+	while ((rd = read_line_to_mem(file, &buf, &buf_size)) > 0) {
 		line++;
-		c = trash.area;
+		c = buf;
 
 		/* ignore lines beginning with a dash */
 		if (*c == '#')
@@ -2550,6 +2606,11 @@ int pat_ref_read_from_file(struct pat_ref *ref, char **err)
 		}
 	}
 
+	if (rd < 0) {
+		memprintf(err, "out of memory when loading patterns from file <%s>", ref->reference);
+		goto out_close;
+	}
+
 	if (ferror(file)) {
 		memprintf(err, "error encountered while reading  <%s> : %s",
 				ref->reference, strerror(errno));
@@ -2558,6 +2619,7 @@ int pat_ref_read_from_file(struct pat_ref *ref, char **err)
 	ret = 1; /* success */
 
  out_close:
+	free(buf);
 	fclose(file);
 	return ret;
 }
@@ -2719,16 +2781,17 @@ struct pattern *pattern_exec_match(struct pattern_head *head, struct sample *smp
 		HA_RWLOCK_RDLOCK(PATEXP_LOCK, &list->expr->lock);
 		pat = head->match(smp, list->expr, fill);
 		if (pat) {
-			/* We duplicate the pattern cause it could be modified
-			   by another thread */
-			if (pat != &static_pattern) {
+			/* If the caller wants a copy of the pattern (fill), we
+			 * duplicate it because it could be modified by another
+			 * thread.
+			 */
+			if (fill && pat != &static_pattern) {
 				memcpy(&static_pattern, pat, sizeof(struct pattern));
 				pat = &static_pattern;
 			}
 
-			/* We also duplicate the sample data for
-			   same reason */
-			if (pat->data && (pat->data != &static_sample_data)) {
+			/* We also duplicate the sample data for same reason */
+			if (fill && pat->data && (pat->data != &static_sample_data)) {
 				switch(pat->data->type) {
 					case SMP_T_STR:
 						static_sample_data.type = SMP_T_STR;

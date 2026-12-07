@@ -53,7 +53,7 @@ extern const char sess_fin_state[];
 extern unsigned int dropped_logs;
 
 /* lof forward proxy list */
-extern struct proxy *cfg_log_forward;
+extern struct list cfg_log_forward;
 
 extern THREAD_LOCAL char *logline;
 extern THREAD_LOCAL char *logline_rfc5424;
@@ -142,6 +142,8 @@ static inline void sess_log_embryonic(struct session *sess)
 void app_log(struct list *loggers, struct buffer *tag, int level, const char *format, ...)
 	__attribute__ ((format(printf, 4, 5)));
 
+void app_log_raw(struct list *loggers, struct buffer *tag, int level, char *msg, size_t len);
+
 /*
  * add to the logformat linked list
  */
@@ -172,6 +174,8 @@ int parse_logger(char **args, struct list *loggers, int do_del, const char *file
  */
 void send_log(struct proxy *p, int level, const char *format, ...)
 	__attribute__ ((format(printf, 3, 4)));
+
+void send_log_raw(struct proxy *p, int level, char *msg, size_t len);
 
 /*
  * returns log format for <fmt> or LOG_FORMAT_UNSPEC if not found.
@@ -233,14 +237,32 @@ struct ist *build_log_header(struct log_header hdr, size_t *nbelem);
  */
 static inline struct proxy *log_forward_by_name(const char *name)
 {
-	struct proxy *px = cfg_log_forward;
+	struct proxy *px;
 
-	while (px) {
+	list_for_each_entry(px, &cfg_log_forward, el) {
 		if (strcmp(px->id, name) == 0)
 			return px;
-		px = px->next;
 	}
 	return NULL;
+}
+
+/* Returns the name of the directive which assigned the proxy's current log
+ * format, for use in the warning emitted when it is overridden. Defaults to
+ * "log-format" for a format which is not one of the built-in ones.
+ */
+static inline const char *proxy_logformat_origin(const struct proxy *px)
+{
+	if (px->logformat.str == default_http_log_format)
+		return "option httplog";
+	if (px->logformat.str == default_tcp_log_format)
+		return "option tcplog";
+	if (px->logformat.str == clf_tcp_log_format)
+		return "option tcplog clf";
+	if (px->logformat.str == clf_http_log_format)
+		return "option httplog clf";
+	if (px->logformat.str == default_https_log_format)
+		return "option httpslog";
+	return "log-format";
 }
 
 #endif /* _HAPROXY_LOG_H */

@@ -31,7 +31,6 @@
 #include <haproxy/ssl_sock.h>
 #include <haproxy/ssl_utils.h>
 #include <haproxy/stconn.h>
-#include <haproxy/tools.h>
 #include <haproxy/vars.h>
 #ifdef USE_ECH
 #include <haproxy/ech.h>
@@ -328,11 +327,19 @@ int aes_process(struct buffer *data, struct buffer *nonce, struct buffer *key, i
 	EVP_CIPHER_CTX *ctx = NULL;
 	int size;
 	int ret;
+	int outlen = 0;
 	size_t blksize;
 
 	ctx = EVP_CIPHER_CTX_new();
 
 	if (!ctx)
+		goto err;
+
+	/* The key size may be dictated by the input (e.g. the "alg" field of a
+	 * JWE token), so make sure the configured key is large enough for the
+	 * selected cipher, otherwise OpenSSL would read past its end.
+	 */
+	if (b_data(key) < key_size / 8)
 		goto err;
 
 	switch(key_size) {
@@ -388,28 +395,35 @@ int aes_process(struct buffer *data, struct buffer *nonce, struct buffer *key, i
 		goto err;
 
 	if (aad && b_data(aad)) {
-		if (!sample_conv_aes_update(decrypt, ctx, NULL, (int*)&out->data,
+		if (!sample_conv_aes_update(decrypt, ctx, NULL, &outlen,
 		                            (unsigned char*)b_orig(aad), (int)b_data(aad)))
 			goto err;
 	}
 
 	if (!sample_conv_aes_update(decrypt, ctx, (unsigned char*)b_orig(out),
-	                            (int*)&out->data, (unsigned char*)b_orig(data), (int)b_data(data)))
+	                            &outlen, (unsigned char*)b_orig(data), (int)b_data(data)))
 		goto err;
 
+	out->data = outlen;
 	size = out->data;
 
 	if (decrypt && gcm) {
+		/* the tag length is provided by the caller, hence often by the
+		 * input itself; OpenSSL happily verifies tags as short as one
+		 * byte, so require the full length that the encrypt path emits.
+		 */
+		if (b_data(aead_tag) != 16)
+			goto err;
 		if (!EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, b_data(aead_tag), b_orig(aead_tag)))
 			goto err;
 	}
 
 	ret = sample_conv_aes_final(decrypt, ctx, (unsigned char*)out->area + out->data,
-	                            (int *)&out->data);
+	                            &outlen);
 	if (ret <= 0)
 		goto err;
 
-	out->data += size;
+	out->data = (size_t)outlen + size;
 
 	if (!decrypt && gcm) {
 		if (!EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG, 16, b_orig(aead_tag)))
@@ -1262,6 +1276,86 @@ out:
 	return ret;
 }
 
+#ifdef HAVE_CERTIFICATEPOLICIES
+/* string, returns a comma separated list of the OIDs found in the
+ * "Certificate Policies" X509v3 extension of the certificate presented by
+ * the client. If the optional <oid> argument is given, instead of building
+ * the list, it only reports whether this specific policy OID is present,
+ * which allows the "found" match method to be used to take decisions based
+ * on it, eg: "http-request deny unless { ssl_c_policies(0.4.0.1862.1.4) -m found }"
+ * (id-etsi-qcp-legal-qscd, i.e. the certificate's private key is held in a
+ * QSCD).
+ */
+static int
+smp_fetch_ssl_c_policies(const struct arg *args, struct sample *smp, const char *kw, void *private)
+{
+	CERTIFICATEPOLICIES *policies;
+	X509 *crt = NULL;
+	int ret = 0;
+	int filter = (args[0].type == ARGT_STR && args[0].data.str.data > 0);
+	struct buffer *smp_trash;
+	struct connection *conn;
+	SSL *ssl;
+	int i;
+
+	conn = objt_conn(smp->sess->origin);
+	ssl = ssl_sock_get_ssl_object(conn);
+	if (!ssl)
+		return 0;
+
+	if (conn->flags & CO_FL_WAIT_XPRT && !conn->err_code) {
+		smp->flags |= SMP_F_MAY_CHANGE;
+		return 0;
+	}
+
+	crt = ssl_sock_get_peer_certificate(ssl);
+	if (!crt)
+		goto out;
+
+	policies = X509_get_ext_d2i(crt, NID_certificate_policies, NULL, NULL);
+	if (!policies)
+		goto out;
+
+	smp_trash = get_trash_chunk();
+
+	for (i = 0; i < sk_POLICYINFO_num(policies); i++) {
+		POLICYINFO *policy = sk_POLICYINFO_value(policies, i);
+		char oid_str[128];
+		int len;
+
+		len = OBJ_obj2txt(oid_str, sizeof(oid_str), policy->policyid, 1);
+		if (len <= 0 || len >= sizeof(oid_str))
+			continue;
+
+		if (filter) {
+			if ((size_t)len != args[0].data.str.data ||
+			    memcmp(oid_str, args[0].data.str.area, len) != 0)
+				continue;
+			chunk_appendf(smp_trash, "%s", oid_str);
+			break;
+		}
+
+		if (smp_trash->data)
+			chunk_appendf(smp_trash, ", ");
+		chunk_appendf(smp_trash, "%s", oid_str);
+	}
+
+	sk_POLICYINFO_pop_free(policies, POLICYINFO_free);
+
+	if (smp_trash->data) {
+		smp->flags = SMP_F_VOL_SESS;
+		smp->data.type = SMP_T_STR;
+		smp->data.u.str = *smp_trash;
+		ret = 1;
+	}
+out:
+	/* SSL_get_peer_certificate, it increase X509 * ref count */
+	if (crt)
+		X509_free(crt);
+	return ret;
+}
+#endif /* HAVE_CERTIFICATEPOLICIES */
+
 /* string, returns notbefore date in ASN1_UTCTIME format.
  * The 5th keyword char is used to know if SSL_get_certificate or SSL_get_peer_certificate
  * should be use.
@@ -1631,16 +1725,17 @@ smp_fetch_ssl_fc_is_resumed(const struct arg *args, struct sample *smp, const ch
  * string, returns the EC curve used for key agreement on the
  * front and backend connection.
  *
- * The function to get the curve name (SSL_get_negotiated_group) is only available
- * in OpenSSLv3 onwards and not for previous versions, and in AWS-LC >= 1.57.0.
+ * SSL_get_negotiated_group is available in OpenSSL >= 3.0 and AWS-LC API >= 35.
+ * AWS-LC API 30-34 (including 3.0.0) provides SSL_get_group_id/name instead.
  */
-#if (HA_OPENSSL_VERSION_NUMBER >= 0x3000000fL) || (defined(OPENSSL_IS_AWSLC) && AWSLC_API_VERSION >= 35)
+#if (HA_OPENSSL_VERSION_NUMBER >= 0x3000000fL) || (defined(OPENSSL_IS_AWSLC) && AWSLC_API_VERSION >= 30)
 static int
 smp_fetch_ssl_fc_ec(const struct arg *args, struct sample *smp, const char *kw, void *private)
 {
 	struct connection *conn;
 	SSL *ssl;
 	int __maybe_unused nid;
+	uint16_t __maybe_unused group;
 	char *curve_name;
 
 	if (obj_type(smp->sess->origin) == OBJ_TYPE_CHECK)
@@ -1660,22 +1755,30 @@ smp_fetch_ssl_fc_ec(const struct arg *args, struct sample *smp, const char *kw, 
 	 */
 # if (HA_OPENSSL_VERSION_NUMBER >= 0x3020000fL)
 	curve_name = (char *)SSL_get0_group_name(ssl);
-	if (curve_name == NULL) {
+	if (curve_name == NULL)
 		return 0;
-	} else {
-		/*
-		 * The curve name returned by SSL_get0_group_name is in lowercase whereas the curve
-		 * name returned when we use `SSL_get_negotiated_group` and `OBJ_nid2sn` is the
-		 * short name and is in upper case. To make the return value consistent across the
-		 * different functional calls and to make it consistent while upgrading OpenSSL versions,
-		 * will convert the curve name returned by SSL_get0_group_name to upper case.
-		 */
-		int i;
+# elif defined(OPENSSL_IS_AWSLC) && AWSLC_API_VERSION < 35
+	group = SSL_get_group_id(ssl);
 
-		for (i = 0; curve_name[i]; i++)
-			curve_name[i] = toupper((unsigned char)curve_name[i]);
+	/* Match the NIST curve short names returned by the NID-based API in
+	 * newer AWS-LC versions. Other groups, including PQ/hybrid groups,
+	 * retain their native names. TLS group IDs are not OpenSSL NIDs.
+	 */
+	switch (group) {
+		case SSL_GROUP_SECP224R1: nid = NID_secp224r1;        break;
+		case SSL_GROUP_SECP256R1: nid = NID_X9_62_prime256v1; break;
+		case SSL_GROUP_SECP384R1: nid = NID_secp384r1;        break;
+		case SSL_GROUP_SECP521R1: nid = NID_secp521r1;        break;
+		default:                  nid = NID_undef;            break;
 	}
+	if (nid != NID_undef)
+		curve_name = (char *)OBJ_nid2sn(nid);
+	else
+		curve_name = (char *)SSL_get_group_name(group);
+	if (!curve_name)
+		return 0;
 # else
+	/* for OpenSSL < 3.2 and AWS-LC API >= 35 */
 	nid = SSL_get_negotiated_group(ssl);
 	if (!nid)
 		return 0;
@@ -2713,7 +2816,7 @@ static struct sample_fetch_kw_list sample_fetch_keywords = {ILH, {
 	{ "ssl_bc_alpn",            smp_fetch_ssl_fc_alpn,        0,                   NULL,    SMP_T_STR,  SMP_USE_L5SRV },
 #endif
 	{ "ssl_bc_cipher",          smp_fetch_ssl_fc_cipher,      0,                   NULL,    SMP_T_STR,  SMP_USE_L5SRV },
-#if (HA_OPENSSL_VERSION_NUMBER >= 0x3000000fL) || (defined(OPENSSL_IS_AWSLC) && AWSLC_API_VERSION >= 35)
+#if (HA_OPENSSL_VERSION_NUMBER >= 0x3000000fL) || (defined(OPENSSL_IS_AWSLC) && AWSLC_API_VERSION >= 30)
         { "ssl_bc_curve",           smp_fetch_ssl_fc_ec,          0,                   NULL,    SMP_T_STR,  SMP_USE_L5SRV },
 #endif
 #if defined(OPENSSL_NPN_NEGOTIATED) && !defined(OPENSSL_NO_NEXTPROTONEG)
@@ -2752,6 +2855,9 @@ static struct sample_fetch_kw_list sample_fetch_keywords = {ILH, {
 	{ "ssl_c_key_alg",          smp_fetch_ssl_x_key_alg,      0,                   NULL,    SMP_T_STR,  SMP_USE_L5CLI },
 	{ "ssl_c_notafter",         smp_fetch_ssl_x_notafter,     0,                   NULL,    SMP_T_STR,  SMP_USE_L5CLI },
 	{ "ssl_c_notbefore",        smp_fetch_ssl_x_notbefore,    0,                   NULL,    SMP_T_STR,  SMP_USE_L5CLI },
+#ifdef HAVE_CERTIFICATEPOLICIES
+	{ "ssl_c_policies",         smp_fetch_ssl_c_policies,     ARG1(0,STR),         NULL,    SMP_T_STR,  SMP_USE_L5CLI },
+#endif
 #ifdef HAVE_SSL_get0_verified_chain
 	{ "ssl_c_r_dn",             smp_fetch_ssl_r_dn,           ARG3(0,STR,SINT,STR),val_dnfmt,    SMP_T_STR,  SMP_USE_L5CLI },
 #endif
@@ -2776,7 +2882,7 @@ static struct sample_fetch_kw_list sample_fetch_keywords = {ILH, {
 	{ "ssl_fc",                 smp_fetch_ssl_fc,             0,                   NULL,    SMP_T_BOOL, SMP_USE_L5CLI },
 	{ "ssl_fc_alg_keysize",     smp_fetch_ssl_fc_alg_keysize, 0,                   NULL,    SMP_T_SINT, SMP_USE_L5CLI },
 	{ "ssl_fc_cipher",          smp_fetch_ssl_fc_cipher,      0,                   NULL,    SMP_T_STR,  SMP_USE_L5CLI },
-#if (HA_OPENSSL_VERSION_NUMBER >= 0x3000000fL) || (defined(OPENSSL_IS_AWSLC) && AWSLC_API_VERSION >= 35)
+#if (HA_OPENSSL_VERSION_NUMBER >= 0x3000000fL) || (defined(OPENSSL_IS_AWSLC) && AWSLC_API_VERSION >= 30)
         { "ssl_fc_curve",           smp_fetch_ssl_fc_ec,          0,                   NULL,    SMP_T_STR,  SMP_USE_L5CLI },
 #endif
 	{ "ssl_fc_early_rcvd",      smp_fetch_ssl_fc_early_rcvd,  0,                   NULL,    SMP_T_BOOL, SMP_USE_L5CLI },

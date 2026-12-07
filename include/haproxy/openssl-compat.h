@@ -23,6 +23,13 @@
 #include <openssl/rand.h>
 #include <openssl/hmac.h>
 #include <openssl/rsa.h>
+
+#ifdef OPENSSL_IS_AWSLC
+#if !defined(USE_OPENSSL_AWSLC)
+#error "AWSLC detected but USE_OPENSSL_AWSLC=1 is not set on the make line"
+#endif
+#endif
+
 #if (defined SSL_CTRL_SET_TLSEXT_STATUS_REQ_CB && !defined OPENSSL_NO_OCSP)
 #include <openssl/ocsp.h>
 #endif
@@ -116,8 +123,15 @@ enum ssl_encryption_level_t {
 #define HAVE_SSL_CLIENT_HELLO_CB
 #endif
 
-#if ((OPENSSL_VERSION_NUMBER >= 0x1000200fL) && !defined(OPENSSL_NO_TLSEXT) && !defined(LIBRESSL_VERSION_NUMBER) && !defined(OPENSSL_IS_BORINGSSL))
+#if ((OPENSSL_VERSION_NUMBER >= 0x1000200fL) && !defined(OPENSSL_NO_TLSEXT) && \
+     !defined(LIBRESSL_VERSION_NUMBER) && !defined(OPENSSL_IS_BORINGSSL) && \
+     !defined(OPENSSL_IS_AWSLC) && !defined(USE_OPENSSL_WOLFSSL))
 #define HAVE_SSL_CTX_ADD_SERVER_CUSTOM_EXT
+#endif
+
+#if (defined(OPENSSL_IS_AWSLC))
+/* AWS-LC owns extension 18; its native SCT API is available in all releases. */
+#define HAVE_SSL_CTX_SET_SIGNED_CERT_TIMESTAMP_LIST
 #endif
 
 #if ((OPENSSL_VERSION_NUMBER >= 0x10002000L) && !defined(LIBRESSL_VERSION_NUMBER))
@@ -134,7 +148,12 @@ enum ssl_encryption_level_t {
 #define HAVE_VANILLA_OPENSSL
 #endif
 
-#if (defined(SN_ct_cert_scts) && !defined(OPENSSL_NO_TLSEXT))
+#if defined(HAVE_VANILLA_OPENSSL) && defined(HAVE_SSL_CTX_ADD_SERVER_CUSTOM_EXT) && (OPENSSL_VERSION_NUMBER >= 0x10101000L)
+#define HAVE_SSL_CTX_ADD_CUSTOM_EXT
+#endif
+
+#if ((defined(SN_ct_cert_scts) && !defined(OPENSSL_NO_TLSEXT)) || defined(OPENSSL_IS_AWSLC))
+/* AWS-LC supports SCT lists without defining the CT OID SN_ct_cert_scts. */
 #define HAVE_SSL_SCTL
 #endif
 
@@ -145,6 +164,11 @@ enum ssl_encryption_level_t {
 /* minimum OpenSSL 1.1.1 & libreSSL 3.3.6 */
 #if (defined(LIBRESSL_VERSION_NUMBER) && (LIBRESSL_VERSION_NUMBER >= 0x3030600L)) || (HA_OPENSSL_VERSION_NUMBER >= 0x10101000L) || defined(USE_OPENSSL_WOLFSSL)
 #define HAVE_SSL_get0_verified_chain
+#endif
+
+/* wolfSSL does not provide the CERTIFICATEPOLICIES API */
+#if !defined(USE_OPENSSL_WOLFSSL)
+#define HAVE_CERTIFICATEPOLICIES
 #endif
 
 #if defined(SSL_OP_NO_ANTI_REPLAY) || defined(OPENSSL_IS_BORINGSSL) || defined(OPENSSL_IS_AWSLC)
@@ -400,6 +424,12 @@ static inline unsigned long ERR_peek_error_func(const char **func)
 #define __X509_NAME_CONST__
 #endif
 
+/* ASN1_STRING_length() was deprecated in OpenSSL 4.1 */
+#if (HA_OPENSSL_VERSION_NUMBER >= 0x40100000L) && !defined(OPENSSL_IS_AWSLC) && \
+    !defined(LIBRESSL_VERSION_NUMBER) && !defined(USE_OPENSSL_WOLFSSL)
+#define ASN1_STRING_length(x) ASN1_STRING_get_length(x)
+#endif
+
 /* ERR_remove_state() was deprecated in 1.0.0 in favor of
  * ERR_remove_thread_state(), which was in turn deprecated in
  * 1.1.0 and does nothing anymore. Let's simply silently kill
@@ -595,6 +625,17 @@ static inline unsigned long ERR_peek_error_func(const char **func)
 #include <openssl/hkdf.h>
 #define HA_USE_KTLS
 #endif /* OPENSSL_IS_BORINGSSL || OPENSSL_IS_AWSLC */
+
+/* OpenSSL 3.4.6 and 3.5.7 fixed a kTLS bug where a blocked send kept
+ * referencing the caller's buffer; earlier versions corrupt streams.
+ */
+#if defined(OPENSSL_IS_BORINGSSL) || defined(OPENSSL_IS_AWSLC)
+#define HAVE_KTLS_TX_RETRY_FIX
+#elif defined(HAVE_VANILLA_OPENSSL) && \
+      (OPENSSL_VERSION_NUMBER >= 0x30500070L || \
+       (OPENSSL_VERSION_NUMBER >= 0x30400060L && OPENSSL_VERSION_NUMBER < 0x30500000L))
+#define HAVE_KTLS_TX_RETRY_FIX
+#endif
 
 #endif /* USE_KTLS */
 

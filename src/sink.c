@@ -37,12 +37,11 @@
 #include <haproxy/sink.h>
 #include <haproxy/stconn.h>
 #include <haproxy/time.h>
-#include <haproxy/tools.h>
 
 struct list sink_list = LIST_HEAD_INIT(sink_list);
 
 /* sink proxies list */
-struct proxy *sink_proxies_list;
+struct list sink_proxies_list = LIST_HEAD_INIT(sink_proxies_list);
 
 struct sink *cfg_sink;
 
@@ -356,14 +355,40 @@ leave:
 static int cli_parse_show_events(char **args, char *payload, struct appctx *appctx, void *private)
 {
 	struct sink *sink;
+	const char *name = NULL;
 	uint ring_flags;
-	int arg;
+	int arg, ret, unintr = 0;
 
-	args++; // make args[1] the 1st arg
+	ring_flags = 0;
+	for (arg = 2; *args[arg]; arg++) {
+		const char *p = args[arg];
 
-	if (!*args[1]) {
+		if (*p != '-') {
+			/* that's a sink name */
+			if (name)
+				return cli_err(appctx, "only one sink name may be specified.");
+			name = p;
+			continue;
+		}
+
+		while (*++p) {
+			switch (*p) {
+			case '0' : ring_flags |= RING_WF_END_ZERO;  break;
+			case 'n' : ring_flags |= RING_WF_SEEK_NEW;  break;
+			case 'w' : ring_flags |= RING_WF_WAIT_MODE; break;
+			case 'u' : ring_flags |= RING_WF_WAIT_MODE; unintr = 1; break;
+			case 's' : ring_flags |= RING_WF_SANITIZE;  break;
+			case 'r' : ring_flags &= ~RING_WF_SANITIZE; break;
+			case 'h' : goto show_help;
+			default: return cli_err(appctx, "unknown option");
+			}
+		}
+	}
+
+	if (!name) {
 		/* no arg => report the list of supported sink */
-		chunk_printf(&trash, "Supported events sinks are listed below. Add -0(zero), -w(wait), -n(new). Any key to stop.\n");
+	show_help:
+		chunk_printf(&trash, "Supported events sinks are listed below. Add combinations of -0(zero), -w(wait), -u(ninterruptible), -n(new), -r(raw), -s(anitize). Any key to stop.\n");
 		list_for_each_entry(sink, &sink_list, sink_list) {
 			chunk_appendf(&trash, "    %-10s : type=%s, %u dropped, %s\n",
 				      sink->name,
@@ -380,27 +405,22 @@ static int cli_parse_show_events(char **args, char *payload, struct appctx *appc
 	if (!cli_has_level(appctx, ACCESS_LVL_OPER))
 		return 1;
 
-	sink = sink_find(args[1]);
+	sink = sink_find(name);
 	if (!sink)
 		return cli_err(appctx, "No such event sink");
 
 	if (sink->type != SINK_TYPE_BUFFER)
 		return cli_msg(appctx, LOG_NOTICE, "Nothing to report for this sink");
 
-	ring_flags = 0;
-	for (arg = 2; *args[arg]; arg++) {
-		if (strcmp(args[arg], "-w") == 0)
-			ring_flags |= RING_WF_WAIT_MODE;
-		else if (strcmp(args[arg], "-n") == 0)
-			ring_flags |= RING_WF_SEEK_NEW;
-		else if (strcmp(args[arg], "-0") == 0)
-			ring_flags |= RING_WF_END_ZERO;
-		else if (strcmp(args[arg], "-nw") == 0 || strcmp(args[arg], "-wn") == 0)
-			ring_flags |= RING_WF_WAIT_MODE | RING_WF_SEEK_NEW;
-		else
-			return cli_err(appctx, "unknown option");
+	if (unintr && cli_inc_unintr(appctx))
+		return cli_err(appctx, "Cannot start a new uninterruptible job");
+
+	ret = ring_attach_cli(sink->ctx.ring, appctx, ring_flags);
+	if (ret && unintr) {
+		/* attach failure, decrement uninterruptible job counter */
+		cli_dec_unintr(appctx);
 	}
-	return ring_attach_cli(sink->ctx.ring, appctx, ring_flags);
+	return ret;
 }
 
 /* Pre-configures a ring proxy to emit connections */
@@ -408,18 +428,13 @@ void sink_setup_proxy(struct proxy *px)
 {
 	px->mode = PR_MODE_SYSLOG;
 	px->maxconn = 0;
-	px->conn_retries = 1; /* FIXME ignored since 91e785ed
-	                       * ("MINOR: stream: Rely on a per-stream max connection retries value")
-	                       * If this is really expected this should be set on the stream directly
-	                       * because the proxy lacks the CAP_FE so this setting is not considered
-	                       */
+	px->conn_retries = 1;
 	px->timeout.server = TICK_ETERNITY;
 	px->timeout.client = TICK_ETERNITY;
 	px->timeout.connect = TICK_ETERNITY;
 	px->accept = NULL;
 	px->options2 |= PR_O2_INDEPSTR | PR_O2_SMARTCON | PR_O2_SMARTACC;
-	px->next = sink_proxies_list;
-	sink_proxies_list = px;
+	LIST_INSERT(&sink_proxies_list, &px->el);
 }
 
 static void _sink_forward_io_handler(struct appctx *appctx,
@@ -453,13 +468,22 @@ static void _sink_forward_io_handler(struct appctx *appctx,
 		goto out;
 	}
 
+	MT_LIST_DELETE(&appctx->wait_entry);
+
+	/* The lock must not be held across ring_dispatch_messages(), which may
+	 * isolate the thread when attaching to the ring. A thread spinning on
+	 * a lock never becomes harmless, so isolating while holding this lock
+	 * would deadlock against process_sink_forward(). It is not needed
+	 * either: sft->ofs and sft->e_processed are only ever accessed from
+	 * this applet, which is bound to a single thread, and the lists are
+	 * mt_lists which protect themselves.
+	 */
+	ret = ring_dispatch_messages(ring, appctx, &sft->ofs, &last_ofs, 0,
+	                             msg_handler, '\n', &processed);
+
 	HA_SPIN_LOCK(SFT_LOCK, &sft->lock);
 	BUG_ON(appctx != sft->appctx);
 
-	MT_LIST_DELETE(&appctx->wait_entry);
-
-	ret = ring_dispatch_messages(ring, appctx, &sft->ofs, &last_ofs, 0,
-	                             msg_handler, '\n', &processed);
 	sft->e_processed += processed;
 
 	/* if server's max-reuse is set (>= 0), destroy the applet once the
@@ -601,6 +625,7 @@ static void sink_forward_session_release(struct appctx *appctx)
 	HA_SPIN_LOCK(SFT_LOCK, &sft->lock);
 	BUG_ON(sft->appctx != appctx);
 	__sink_forward_session_deinit(sft);
+	sft->last_close = now_ms;
 	HA_SPIN_UNLOCK(SFT_LOCK, &sft->lock);
 }
 
@@ -675,7 +700,6 @@ static struct appctx *sink_forward_session_create(struct sink *sink, struct sink
 		goto out_close;
 	appctx->svcctx = (void *)sft;
 	appctx_wakeup(appctx);
-	sft->last_conn = now_ms;
 	return appctx;
 
 	/* Error unrolling */
@@ -703,11 +727,19 @@ static struct task *process_sink_forward(struct task * task, void *context, unsi
 			 *
 			 * We enforce a tempo to ensure we don't perform more than 1 session
 			 * establishment attempt per second.
+			 *
+			 * Note: last_close will wrap after 24.85 days, which may happen if
+			 * the server remains unavailable for that long, in that case it will
+			 * cause the tick_is_expired() test to always fail since tempo will be
+			 * in the future. This means the applet will stop trying to reconnect
+			 * to the server. We accept this pitfall because a server that was
+			 * unavailable for that long can be considered as definitely dead, but
+			 * this is something to keep in mind.
 			 */
 			if (!sft->appctx) {
-				int tempo = tick_add(sft->last_conn, MS_TO_TICKS(1000));
+				int tempo = tick_add(sft->last_close, MS_TO_TICKS(1000));
 
-				if (sft->last_conn == TICK_ETERNITY || tick_is_expired(tempo, now_ms))
+				if (sft->last_close == TICK_ETERNITY || tick_is_expired(tempo, now_ms))
 					sft->appctx = sink_forward_session_create(sink, sft);
 				else if (task->expire == TICK_ETERNITY)
 					task->expire = tempo;
@@ -930,13 +962,11 @@ static int sink_finalize(struct sink *sink)
 		/* prepare forward server descriptors */
 		if (sink->forward_px) {
 			/* sink proxy is set: register all servers from the proxy */
-			srv = sink->forward_px->srv;
-			while (srv) {
+			list_for_each_entry(srv, &sink->forward_px->servers, el_px) {
 				if (!sink_add_srv(sink, srv)) {
 					err_code |= ERR_ALERT | ERR_FATAL;
 					break;
 				}
-				srv = srv->next;
 			}
 		}
 		/* init forwarding if at least one sft is registered */
@@ -1234,6 +1264,7 @@ struct sink *sink_new_from_logger(struct logger *logger)
 	struct sink *sink = NULL;
 	struct server *srv = NULL;
 	char *err_msg = NULL;
+	int err_code = ERR_NONE;
 
 	/* prepare description for the sink */
 	chunk_reset(&trash);
@@ -1269,6 +1300,9 @@ struct sink *sink_new_from_logger(struct logger *logger)
 	if (!srv)
 		goto error;
 
+	/* there will be no defaults, we must initialize settings */
+	srv_settings_init(srv);
+
 	/* init server */
 	srv->id = strdup(logger->target.ring_name);
 	srv->conf.file = strdup(logger->conf.file);
@@ -1276,6 +1310,26 @@ struct sink *sink_new_from_logger(struct logger *logger)
 	srv->addr = *logger->target.addr;
 	srv->svc_port = get_host_port(logger->target.addr);
 	HA_SPIN_INIT(&srv->lock);
+
+	/* This server is created from a POST_CHECK hook, that is after
+	 * check_config_validity() has run srv_preinit() over all the servers
+	 * known at that point, so it would never be initialized otherwise.
+	 */
+	if (srv_preinit(srv) & ERR_CODE)
+		goto error;
+
+	/* No need to stay in <servers_to_init> as srv_preinit() is manually called. */
+	LIST_DEL_INIT(&srv->el_alt);
+
+	/* Same thing for the forward proxy: check_config_validity() has
+	 * already walked over sink_proxies_list, so this one is never
+	 * initialized nor finalized. Keep the same order as there, as the
+	 * load-balancing setup performed by proxy_finalize() relies on the
+	 * per-thread-group areas allocated by proxy_init_per_thr().
+	 */
+	proxy_init_per_thr(sink->forward_px);
+	if (proxy_finalize(sink->forward_px, &err_code) || (err_code & ERR_CODE))
+		goto error;
 
 	if (sink_finalize(sink) & ERR_CODE)
 		goto error;
@@ -1385,7 +1439,14 @@ int sink_resolve_logger_buffer(struct logger *logger, char **msg)
 
 	BUG_ON(target->type != LOG_TARGET_BUFFER || (target->flags & LOG_TARGET_FL_RESOLVED));
 	if (target->addr) {
-		sink = sink_new_from_logger(logger);
+		/* The same "log" directive may exist as multiple logger copies:
+		 * dup_logger() is used for "log global", either directly or via
+		 * a defaults section, as well as for internal proxies. Let's be
+		 * careful not to re-create a new ring for each reference!
+		 */
+		sink = sink_find(target->ring_name);
+		if (!sink)
+			sink = sink_new_from_logger(logger);
 		if (!sink) {
 			memprintf(msg, "cannot be initialized (failed to create implicit ring)");
 			err_code |= ERR_ALERT | ERR_FATAL;
@@ -1459,7 +1520,7 @@ REGISTER_POST_CHECK(sink_postcheck);
 REGISTER_POST_DEINIT(sink_deinit);
 
 static struct cli_kw_list cli_kws = {{ },{
-	{ { "show", "events", NULL }, "show events [<sink>] [-w] [-n] [-0]     : show event sink state", cli_parse_show_events, NULL, NULL },
+	{ { "show", "events", NULL }, "show events [-0hnrswu]* [<sink>]        : show event sink state", cli_parse_show_events, NULL, NULL },
 	{{},}
 }};
 

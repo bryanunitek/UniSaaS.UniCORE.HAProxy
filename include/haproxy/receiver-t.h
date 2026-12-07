@@ -30,6 +30,7 @@
 #include <haproxy/proto_rhttp-t.h>
 #include <haproxy/quic_sock-t.h>
 #include <haproxy/thread.h>
+#include <haproxy/twork-t.h>
 
 /* Bit values for receiver->flags */
 #define RX_F_BOUND              0x00000001  /* receiver already bound */
@@ -68,6 +69,14 @@ struct shard_info {
 	struct receiver **members; /* all members of the shard (one per thread group) */
 };
 
+/* one-shot operations pending on a receiver, run by its owner group's agent */
+#define RX_AGENT_OP_ENABLE      0x00000001  /* enable_listener() */
+
+/* last listening state requested on a receiver, applied by its owner group */
+#define RX_AGENT_ST_NONE        0           /* nothing requested */
+#define RX_AGENT_ST_PAUSED      1           /* suspend_listener() */
+#define RX_AGENT_ST_READY       2           /* resume_listener() (includes rebind) */
+
 /* This describes a receiver with all its characteristics (address, options, etc) */
 struct receiver {
 	int fd;                          /* handle we receive from (fd only for now) */
@@ -79,6 +88,15 @@ struct receiver {
 	uint bind_tgroup;                /* thread group ID: 0=global IDs, non-zero=local IDs */
 	struct rx_settings *settings;    /* points to the settings used by this receiver */
 	struct shard_info *shard_info;   /* points to info about the owning shard, NULL if single rx */
+	struct {
+		struct twork twk;            /* posts the pending operations to the owner group */
+		int close_fd;                /* FD to release, -1 if none */
+		uint ops;                    /* pending one-shot RX_AGENT_OP_* */
+		uint want_state;             /* last requested RX_AGENT_ST_* */
+		uint getsocks_grp;           /* group requesting an FD copy for _getsocks */
+		int xfer_fd;                 /* FD copy received for a rebind, -1 if none */
+		int getsocks_fd;             /* FD copy received for _getsocks, -1 if none */
+	} agent;                         /* only used with per-tgroup FD tables */
 	struct list proto_list;          /* list in the protocol header */
 #ifdef USE_QUIC
 	enum quic_sock_mode quic_mode;   /* QUIC socket allocation strategy */

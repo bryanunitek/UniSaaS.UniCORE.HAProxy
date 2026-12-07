@@ -36,12 +36,13 @@
 #include <haproxy/base64.h>
 #include <haproxy/cfgparse.h>
 #include <haproxy/errors.h>
+#include <haproxy/global.h>
 #include <haproxy/listener.h>
 #include <haproxy/openssl-compat.h>
 #include <haproxy/quic_ssl-t.h>
+#include <haproxy/quic_tune.h>
 #include <haproxy/ssl_sock.h>
 #include <haproxy/ssl_utils.h>
-#include <haproxy/tools.h>
 #include <haproxy/ssl_ckch.h>
 #include <haproxy/ssl_crtlist.h>
 #include <haproxy/ssl_ocsp.h>
@@ -520,6 +521,64 @@ static int ssl_parse_global_keylog(char **args, int section_type, struct proxy *
 	return -1;
 }
 #endif
+
+/* parse "ssl-workaround-bogus-keylogfile" */
+static int ssl_parse_global_bogus_keylogfile(char **args, int section_type,
+                                             struct proxy *curpx,
+                                             const struct proxy *defpx,
+                                             const char *file, int line,
+                                             char **err)
+{
+	if (too_many_args(1, args, err, NULL))
+		return -1;
+
+	if (strcmp(args[1], "on") == 0)
+		global_ssl.bogus_keylogfile = 1;
+	else if (strcmp(args[1], "off") == 0)
+		global_ssl.bogus_keylogfile = 0;
+	else {
+		memprintf(err, "'%s' expects either 'on' or 'off' but got '%s'.", args[0], args[1]);
+		return -1;
+	}
+	return 0;
+}
+
+/*
+ *  parse "tune.ssl.keyupdate-rate-limit" : max received TLS1.3 KeyUpdate
+ * messages per second and per connection. 0 disables the limit.
+ */
+static int ssl_parse_global_keyupdate_ratelimit(char **args, int section_type, struct proxy *curpx,
+                                                 const struct proxy *defpx, const char *file, int line,
+                                                 char **err)
+{
+	int val;
+
+	if (too_many_args(1, args, err, NULL))
+		return -1;
+
+	if (!*args[1]) {
+		memprintf(err, "'%s' expects a number (KeyUpdates/s, 0 to disable).", args[0]);
+		return -1;
+	}
+	val = atoi(args[1]);
+	if (val < 0) {
+		memprintf(err, "'%s' expects a positive number.", args[0]);
+		return -1;
+	}
+	global_ssl.keyupdate_max = val;
+	return 0;
+}
+
+static int ssl_parse_global_ktls_unsafe(char **args, int section_type, struct proxy *curpx,
+                                         const struct proxy *defpx, const char *file, int line,
+                                         char **err)
+{
+	if (too_many_args(0, args, err, NULL))
+		return -1;
+
+	global_ssl.ktls_unsafe = 1;
+	return 0;
+}
 
 /* Allow to explicitly disable certificate compression when set to "off" */
 #ifdef SSL_OP_NO_RX_CERTIFICATE_COMPRESSION
@@ -1004,7 +1063,7 @@ static int ssl_bind_parse_ktls(char **args, int cur_arg, struct proxy *px, struc
 		return ERR_ALERT | ERR_FATAL;
 	}
 	if (strcasecmp(args[cur_arg + 1], "on") == 0) {
-		conf->ktls = 1;
+		conf->ktls = ssl_sock_ktls_allowed();
 	} else if (strcasecmp(args[cur_arg + 1], "off") == 0) {
 		conf->ktls = 0;
 	} else {
@@ -1396,8 +1455,25 @@ static int ssl_bind_parse_alpn(char **args, int cur_arg, struct proxy *px, struc
 	free(conf->alpn_str);
 
 	ret = ssl_sock_parse_alpn(args[cur_arg + 1], &conf->alpn_str, &conf->alpn_len, err);
-	if (ret)
+	if (ret) {
 		memprintf(err, "'%s' : %s", args[cur_arg], *err);
+	}
+	else {
+		if (global.tune.options2 & GTUNE2_DISABLE_H2_FE)
+			alpn_remove_token(conf->alpn_str, &conf->alpn_len, ist("h2"), 0);
+
+#ifdef USE_QUIC
+		if (!(quic_tune.fe.fb_opts & QUIC_TUNE_FB_INTEROP)) {
+			if (alpn_remove_token(conf->alpn_str, &conf->alpn_len, ist("hq-interop"), 1)) {
+				if (!from_cli) {
+					memprintf(err, "'hq-interop' found in ALPN, forbidden unless QUIC interop testing is active.\n");
+					ret |= ERR_ALERT | ERR_FATAL;
+				}
+			}
+		}
+#endif /* USE_QUIC */
+	}
+
 	return ret;
 #else
 	memprintf(err, "'%s' : library does not support TLS ALPN extension", args[cur_arg]);
@@ -1525,6 +1601,7 @@ static int bind_parse_tls_ticket_keys(char **args, int cur_arg, struct proxy *px
 			thisline[--len] = 0;
 
 		dec_size = base64dec(thisline, len, (char *) (keys_ref->tlskeys + i % TLS_TICKETS_NO), sizeof(union tls_sess_key));
+		ha_memset_s(thisline, 0, sizeof(thisline));
 		if (dec_size < 0) {
 			memprintf(err, "'%s' : unable to decode base64 key on line %d", args[cur_arg+1], i + 1);
 			goto fail;
@@ -1564,11 +1641,16 @@ static int bind_parse_tls_ticket_keys(char **args, int cur_arg, struct proxy *px
 	return 0;
 
   fail:
+	ha_memset_s(thisline, 0, sizeof(thisline));
 	if (f)
 		fclose(f);
 	if (keys_ref) {
 		free(keys_ref->filename);
-		free(keys_ref->tlskeys);
+		if (keys_ref->tlskeys) {
+			ha_memset_s(keys_ref->tlskeys, 0,
+			            sizeof(*keys_ref->tlskeys) * TLS_TICKETS_NO);
+			free(keys_ref->tlskeys);
+		}
 		free(keys_ref);
 	}
 	return ERR_ALERT | ERR_FATAL;
@@ -1799,7 +1881,7 @@ static int srv_parse_renegotiate(char **args, int *cur_arg, struct proxy *px,
 }
 
 /* common function to init ssl_ctx */
-static int ssl_sock_init_srv(struct server *s)
+int ssl_sock_init_srv(struct server *s)
 {
 	if (global_ssl.connect_default_ciphers && !s->ssl_ctx.ciphers)
 		s->ssl_ctx.ciphers = strdup(global_ssl.connect_default_ciphers);
@@ -1933,6 +2015,7 @@ static int srv_parse_client_sigalgs(char **args, int *cur_arg, struct proxy *px,
 		memprintf(err, "'%s' : missing signature algorithm list", args[*cur_arg]);
 		return ERR_ALERT | ERR_FATAL;
 	}
+	ha_free(&newsrv->ssl_ctx.client_sigalgs);
 	newsrv->ssl_ctx.client_sigalgs = strdup(arg);
 	if (!newsrv->ssl_ctx.client_sigalgs) {
 		memprintf(err, "out of memory");
@@ -1984,6 +2067,7 @@ static int srv_parse_curves(char **args, int *cur_arg, struct proxy *px, struct 
 		memprintf(err, "'%s' : missing curves list", args[*cur_arg]);
 		return ERR_ALERT | ERR_FATAL;
 	}
+	ha_free(&newsrv->ssl_ctx.curves);
 	newsrv->ssl_ctx.curves = strdup(arg);
 	if (!newsrv->ssl_ctx.curves) {
 		memprintf(err, "out of memory");
@@ -2082,7 +2166,8 @@ static int srv_parse_ktls(char **args, int *cur_arg, struct proxy *px, struct se
 	}
 
 	if (strcasecmp(args[*cur_arg + 1], "on") == 0) {
-		newsrv->ssl_ctx.options |= SRV_SSL_O_KTLS;
+		if (ssl_sock_ktls_allowed())
+			newsrv->ssl_ctx.options |= SRV_SSL_O_KTLS;
 	} else if (strcasecmp(args[*cur_arg + 1], "off") == 0) {
 		newsrv->ssl_ctx.options &= ~SRV_SSL_O_KTLS;
 	} else {
@@ -2113,6 +2198,24 @@ static int srv_parse_no_tls_tickets(char **args, int *cur_arg, struct proxy *px,
 {
 	newsrv->ssl_ctx.options |= SRV_SSL_O_NO_TLS_TICKETS;
 	return 0;
+}
+
+/* parse the "pha" server keyword */
+static int srv_parse_pha(char **args, int *cur_arg, struct proxy *px, struct server *newsrv, char **err)
+{
+#if !defined(OPENSSL_IS_AWSLC) && !defined(USE_OPENSSL_WOLFSSL)
+	if (*args[*cur_arg] == 'n') {
+		/* "no-pha" */
+		newsrv->ssl_ctx.options &= ~SRV_SSL_O_PHA;
+	} else {
+		/* "pha" */
+		newsrv->ssl_ctx.options |= SRV_SSL_O_PHA;
+	}
+	return 0;
+#else
+	memprintf(err, "'%s' : library does not support post handshake authentication", args[*cur_arg]);
+	return ERR_ALERT | ERR_FATAL;
+#endif
 }
 /* parse the "send-proxy-v2-ssl" server keyword */
 static int srv_parse_send_proxy_ssl(char **args, int *cur_arg, struct proxy *px, struct server *newsrv, char **err)
@@ -2145,6 +2248,7 @@ static int srv_parse_sigalgs(char **args, int *cur_arg, struct proxy *px, struct
 		memprintf(err, "'%s' : missing signature algorithm list", args[*cur_arg]);
 		return ERR_ALERT | ERR_FATAL;
 	}
+	ha_free(&newsrv->ssl_ctx.sigalgs);
 	newsrv->ssl_ctx.sigalgs = strdup(arg);
 	if (!newsrv->ssl_ctx.sigalgs) {
 		memprintf(err, "out of memory");
@@ -2649,6 +2753,21 @@ end:
 REGISTER_CONFIG_POST_SECTION("listen",   post_section_frontend_crt_init);
 REGISTER_CONFIG_POST_SECTION("frontend", post_section_frontend_crt_init);
 
+static int cfgparse_ssl_post_check(void)
+{
+	int err_code = 0;
+
+	if (global_ssl.async && (global.tune.options & GTUNE_NO_TG_FD_SHARING) &&
+	    (global.nbtgroups > 1)) {
+		err_code |= ERR_FATAL | ERR_ALERT;
+		ha_alert("tune.fd.tables per-thread-group is incompatible with ssl-mode-async\n");
+		goto out;
+	}
+out:
+	return err_code;
+}
+
+REGISTER_POST_CHECK(cfgparse_ssl_post_check);
 
 /* Note: must not be declared <const> as its list will be overwritten.
  * Please take care of keeping this list alphabetically sorted, doing so helps
@@ -2767,6 +2886,7 @@ static struct srv_kw_list srv_kws = { "SSL", { }, {
 	{ "ktls",                    srv_parse_ktls,               1, 1, 1 }, /* enable or disable kTLS */
 	{ "no-check-sni-auto",       srv_parse_no_check_sni_auto,  0, 1, 1 }, /* disable automatic SNI selection for health checks */
 	{ "no-check-ssl",            srv_parse_no_check_ssl,       0, 1, 0 }, /* disable SSL for health checks */
+	{ "no-pha",                  srv_parse_pha,                0, 1, 1 }, /* Disable Post Handshake Authentication */
 	{ "no-renegotiate",          srv_parse_renegotiate,        0, 1, 1 }, /* Disable renegotiation */
 	{ "no-send-proxy-v2-ssl",    srv_parse_no_send_proxy_ssl,  0, 1, 0 }, /* do not send PROXY protocol header v2 with SSL info */
 	{ "no-send-proxy-v2-ssl-cn", srv_parse_no_send_proxy_cn,   0, 1, 0 }, /* do not send PROXY protocol header v2 with CN */
@@ -2780,6 +2900,7 @@ static struct srv_kw_list srv_kws = { "SSL", { }, {
 	{ "no-tlsv13",               srv_parse_tls_method_options, 0, 0, 1 }, /* disable TLSv13 */
 	{ "no-tls-tickets",          srv_parse_no_tls_tickets,     0, 1, 1 }, /* disable session resumption tickets */
 	{ "npn",                     srv_parse_npn,                1, 1, 1 }, /* Set NPN supported protocols */
+	{ "pha",                     srv_parse_pha,                0, 1, 1 }, /* Allow Post Handshake Authentication */
 	{ "renegotiate",             srv_parse_renegotiate,        0, 1, 1 }, /* Allow secure renegotiation */
 	{ "send-proxy-v2-ssl",       srv_parse_send_proxy_ssl,     0, 1, 1 }, /* send PROXY protocol header v2 with SSL info */
 	{ "send-proxy-v2-ssl-cn",    srv_parse_send_proxy_cn,      0, 1, 1 }, /* send PROXY protocol header v2 with CN */
@@ -2799,6 +2920,7 @@ static struct srv_kw_list srv_kws = { "SSL", { }, {
 INITCALL1(STG_REGISTER, srv_register_keywords, &srv_kws);
 
 static struct cfg_kw_list cfg_kws = {ILH, {
+	{ CFG_GLOBAL, "ssl-workaround-bogus-keylogfile", ssl_parse_global_bogus_keylogfile, KWF_EXPERIMENTAL | KWF_DISCOVERY },
 	{ CFG_GLOBAL, "ca-base",  ssl_parse_global_path_base },
 	{ CFG_GLOBAL, "crt-base", ssl_parse_global_path_base },
 	{ CFG_GLOBAL, "key-base", ssl_parse_global_path_base },
@@ -2824,7 +2946,9 @@ static struct cfg_kw_list cfg_kws = {ILH, {
 	{ CFG_GLOBAL, "tune.ssl.ssl-ctx-cache-size", ssl_parse_global_int },
 	{ CFG_GLOBAL, "tune.ssl.capture-cipherlist-size", ssl_parse_global_capture_buffer },
 	{ CFG_GLOBAL, "tune.ssl.capture-buffer-size", ssl_parse_global_capture_buffer },
+	{ CFG_GLOBAL, "tune.ssl.ktls-unsafe", ssl_parse_global_ktls_unsafe },
 	{ CFG_GLOBAL, "tune.ssl.keylog", ssl_parse_global_keylog },
+	{ CFG_GLOBAL, "tune.ssl.keyupdate-rate-limit", ssl_parse_global_keyupdate_ratelimit },
 	{ CFG_GLOBAL, "ssl-default-bind-ciphers", ssl_parse_global_ciphers },
 	{ CFG_GLOBAL, "ssl-default-server-ciphers", ssl_parse_global_ciphers },
 	{ CFG_GLOBAL, "ssl-default-bind-curves", ssl_parse_global_curves },

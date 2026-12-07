@@ -35,13 +35,12 @@
 #include <haproxy/sc_strm.h>
 #include <haproxy/stconn.h>
 #include <haproxy/stream.h>
-#include <haproxy/tools.h>
 
 static THREAD_LOCAL char *dns_msg_trash;
 
 DECLARE_STATIC_TYPED_POOL(dns_session_pool, "dns_session", struct dns_session);
 DECLARE_STATIC_TYPED_POOL(dns_query_pool, "dns_query", struct dns_query);
-DECLARE_STATIC_POOL(dns_msg_buf, "dns_msg_buf", DNS_TCP_MSG_RING_MAX_SIZE);
+DECLARE_STATIC_POOL(dns_msg_buf, "dns_msg_buf", DNS_MSG_RING_MAX_SIZE);
 
 /* Opens an UDP socket on the namesaver's IP/Port, if required. Returns 0 on
  * success, -1 otherwise. ns->dgram must be defined.
@@ -132,16 +131,16 @@ static int dns_connect_nameserver(struct dns_nameserver *ns)
 	return 0;
 }
 
-/* Sends a message to a name server
+/* Sends a message using server type <type> on nameserver <ns>.
  * It returns message length on success
  * or -1 in error case
  * 0 is returned in case of output ring buffer is full
  */
-int dns_send_nameserver(struct dns_nameserver *ns, void *buf, size_t len)
+int dns_send_nameserver(struct dns_nameserver *ns, enum dns_server_type type, void *buf, size_t len)
 {
 	int ret = -1;
 
-	if (ns->dgram) {
+	if (dns_server_type_is_dgram(type) && ns->dgram) {
 		struct dgram_conn *dgram = &ns->dgram->conn;
 		int fd;
 
@@ -171,7 +170,7 @@ int dns_send_nameserver(struct dns_nameserver *ns, void *buf, size_t len)
 				struct ist myist;
 
 				myist = ist2(buf, len);
-				ret = dns_ring_write(ns->dgram->ring_req, DNS_TCP_MSG_MAX_SIZE, NULL, 0, &myist, 1);
+				ret = dns_ring_write(ns->dgram->ring_req, DNS_MAX_MSG_SIZE, NULL, 0, &myist, 1);
 				if (!ret) {
 					ns->counters->snd_error++;
 					HA_SPIN_UNLOCK(DNS_LOCK, &dgram->lock);
@@ -190,11 +189,11 @@ int dns_send_nameserver(struct dns_nameserver *ns, void *buf, size_t len)
 		ns->counters->sent++;
 		HA_SPIN_UNLOCK(DNS_LOCK, &dgram->lock);
 	}
-	else if (ns->stream) {
+	else if (dns_server_type_is_stream(type) && ns->stream) {
 		struct ist myist;
 
 		myist = ist2(buf, len);
-		ret = dns_ring_write(ns->stream->ring_req, DNS_TCP_MSG_MAX_SIZE, NULL, 0, &myist, 1);
+		ret = dns_ring_write(ns->stream->ring_req, DNS_MAX_MSG_SIZE, NULL, 0, &myist, 1);
 		if (!ret) {
 			ns->counters->snd_error++;
 			return -1;
@@ -208,16 +207,16 @@ int dns_send_nameserver(struct dns_nameserver *ns, void *buf, size_t len)
 
 void dns_session_free(struct dns_session *);
 
-/* Receives a dns message
+/* Receives a DNS message using server type <type> on nameserver <ns>.
  * Returns message length
  * 0 is returned if no more message available
  * -1 in error case
  */
-ssize_t dns_recv_nameserver(struct dns_nameserver *ns, void *data, size_t size)
+ssize_t dns_recv_nameserver(struct dns_nameserver *ns, enum dns_server_type type, void *data, size_t size)
 {
 	ssize_t ret = -1;
 
-	if (ns->dgram) {
+	if (dns_server_type_is_dgram(type) && ns->dgram) {
 		struct dgram_conn *dgram = &ns->dgram->conn;
 		struct sockaddr_storage from = {0};
 		socklen_t fromlen = sizeof(from);
@@ -249,7 +248,7 @@ ssize_t dns_recv_nameserver(struct dns_nameserver *ns, void *data, size_t size)
 		}
 		HA_SPIN_UNLOCK(DNS_LOCK, &dgram->lock);
 	}
-	else if (ns->stream) {
+	else if (dns_server_type_is_stream(type) && ns->stream) {
 		struct dns_stream_server *dss = ns->stream;
 		struct dns_session *ds;
 
@@ -353,7 +352,7 @@ static void dns_resolve_recv(struct dgram_conn *dgram)
 
 	HA_SPIN_UNLOCK(DNS_LOCK, &dgram->lock);
 
-	ns->process_responses(ns);
+	ns->process_responses(ns, DNS_SERVER_DGRAM);
 }
 
 /* Called when a dns network socket is ready to send data */
@@ -420,7 +419,7 @@ static void dns_resolve_send(struct dgram_conn *dgram)
 			break;
 		cnt += len;
 		BUG_ON(msg_len + ofs + cnt + 1 > b_data(buf));
-		if (unlikely(msg_len > DNS_TCP_MSG_MAX_SIZE)) {
+		if (unlikely(msg_len > DNS_MAX_MSG_SIZE)) {
 			/* too large a message to ever fit, let's skip it */
 			ofs += cnt + msg_len;
 			continue;
@@ -477,7 +476,7 @@ int dns_dgram_init(struct dns_nameserver *ns, struct sockaddr_storage *sk)
 	HA_SPIN_INIT(&dgram->conn.lock);
 
 	dgram->ofs_req = ~0; /* init ring offset */
-	dgram->ring_req = dns_ring_new(2*DNS_TCP_MSG_RING_MAX_SIZE);
+	dgram->ring_req = dns_ring_new(2*DNS_MSG_RING_MAX_SIZE);
 	if (!dgram->ring_req) {
 		ha_alert("memory allocation error initializing the ring for nameserver.\n");
 		goto out;
@@ -752,6 +751,10 @@ static void dns_session_io_handler(struct appctx *appctx)
 
 			if (applet_input_data(appctx) + ds->rx_msg.offset < ds->rx_msg.len) {
 				/* message only partially available */
+
+				/* the rest will never come once the server has shut */
+				if (se_fl_test(appctx->sedesc, SE_FL_SHW))
+					goto error;
 
 				/* read available data */
 				ret = applet_getblk(appctx, ds->rx_msg.area + ds->rx_msg.offset, applet_input_data(appctx), 0);
@@ -1068,7 +1071,9 @@ static struct appctx *dns_session_create(struct dns_session *ds, int tempo)
 static struct task *dns_process_query_exp(struct task *t, void *context, unsigned int state)
 {
 	struct dns_session *ds = (struct dns_session *)context;
+	struct dns_stream_server *dss = ds->dss;
 	struct dns_query *query, *queryb;
+	int expired = 0;
 
 	t->expire = TICK_ETERNITY;
 
@@ -1078,11 +1083,26 @@ static struct task *dns_process_query_exp(struct task *t, void *context, unsigne
 			LIST_DELETE(&query->list);
 			pool_free(dns_query_pool, query);
 			ds->onfly_queries--;
+			expired++;
 		}
 		else {
 			t->expire = query->expire;
 			break;
 		}
+	}
+
+	if (expired) {
+		/* no response will come, release the slots */
+		HA_SPIN_LOCK(DNS_LOCK, &dss->lock);
+		ds->nb_queries -= expired;
+		LIST_DEL_INIT(&ds->list);
+		if (ds->nb_queries)
+			LIST_INSERT(&dss->free_sess, &ds->list);
+		else {
+			LIST_INSERT(&dss->idle_sess, &ds->list);
+			dss->idle_conns++;
+		}
+		HA_SPIN_UNLOCK(DNS_LOCK, &dss->lock);
 	}
 
 	return t;
@@ -1166,7 +1186,7 @@ struct dns_session *dns_session_new(struct dns_stream_server *dss)
 	if (!ds->tx_ring_area)
 		goto error;
 
-	dns_ring_init(&ds->ring, ds->tx_ring_area, DNS_TCP_MSG_RING_MAX_SIZE);
+	dns_ring_init(&ds->ring, ds->tx_ring_area, DNS_MSG_RING_MAX_SIZE);
 	/* never fail because it is the first watcher attached to the ring */
 	DISGUISE(dns_ring_attach(&ds->ring));
 
@@ -1244,7 +1264,7 @@ static struct task *dns_process_req(struct task *t, void *context, unsigned int 
 			break;
 		cnt += len;
 		BUG_ON(msg_len + ofs + cnt + 1 > b_data(buf));
-		if (unlikely(msg_len > DNS_TCP_MSG_MAX_SIZE)) {
+		if (unlikely(msg_len > DNS_MAX_MSG_SIZE)) {
 			/* too large a message to ever fit, let's skip it */
 			ofs += cnt + msg_len;
 			continue;
@@ -1259,7 +1279,7 @@ static struct task *dns_process_req(struct task *t, void *context, unsigned int 
 		if (!LIST_ISEMPTY(&dss->free_sess)) {
 			ds = LIST_NEXT(&dss->free_sess, struct dns_session *, list);
 
-			if (dns_ring_write(&ds->ring, DNS_TCP_MSG_MAX_SIZE, NULL, 0, &myist, 1) > 0) {
+			if (dns_ring_write(&ds->ring, DNS_MAX_MSG_SIZE, NULL, 0, &myist, 1) > 0) {
 				ds->nb_queries++;
 				if (ds->nb_queries >= DNS_STREAM_MAX_PIPELINED_REQ)
 					LIST_DEL_INIT(&ds->list);
@@ -1280,7 +1300,7 @@ static struct task *dns_process_req(struct task *t, void *context, unsigned int 
 				ds = LIST_NEXT(&dss->idle_sess, struct dns_session *, list);
 
 				/* ring is empty so this dns_ring_write should never fail */
-				dns_ring_write(&ds->ring, DNS_TCP_MSG_MAX_SIZE, NULL, 0, &myist, 1);
+				dns_ring_write(&ds->ring, DNS_MAX_MSG_SIZE, NULL, 0, &myist, 1);
 				ds->nb_queries++;
 				LIST_DEL_INIT(&ds->list);
 
@@ -1305,7 +1325,7 @@ static struct task *dns_process_req(struct task *t, void *context, unsigned int 
 			ads = dns_session_new(dss);
 			if (ads) {
 				/* ring is empty so this dns_ring_write should never fail */
-				dns_ring_write(&ads->ring, DNS_TCP_MSG_MAX_SIZE, NULL, 0, &myist, 1);
+				dns_ring_write(&ads->ring, DNS_MAX_MSG_SIZE, NULL, 0, &myist, 1);
 				ads->nb_queries++;
 				LIST_INSERT(&dss->free_sess, &ads->list);
 			}
@@ -1336,7 +1356,7 @@ static struct task *dns_process_rsp(struct task *t, void *context, unsigned int 
 {
 	struct dns_nameserver *ns = (struct dns_nameserver *)context;
 
-	ns->process_responses(ns);
+	ns->process_responses(ns, DNS_SERVER_STREAM);
 
 	return t;
 }
@@ -1356,7 +1376,7 @@ int dns_stream_init(struct dns_nameserver *ns, struct server *srv)
 	dss->maxconn = srv->maxconn;
 
 	dss->ofs_req = ~0; /* init ring offset */
-	dss->ring_req = dns_ring_new(2*DNS_TCP_MSG_RING_MAX_SIZE);
+	dss->ring_req = dns_ring_new(2*DNS_MSG_RING_MAX_SIZE);
 	if (!dss->ring_req) {
 		ha_alert("memory allocation error initializing the ring for dns tcp server '%s'.\n", srv->id);
 		goto out;
@@ -1399,9 +1419,6 @@ int dns_stream_init(struct dns_nameserver *ns, struct server *srv)
 	dss->task_idle->context = dss;
 	dss->task_idle->expire = tick_add(now_ms, 5000);
 
-	/* let start the task to free idle conns immediately */
-	task_queue(dss->task_idle);
-
 	LIST_INIT(&dss->free_sess);
 	LIST_INIT(&dss->idle_sess);
 	LIST_INIT(&dss->wait_sess);
@@ -1420,9 +1437,28 @@ out:
 	return -1;
 }
 
+/* Releases transport allocations owned by <ns>. */
+void dns_nameserver_deinit(struct dns_nameserver *ns)
+{
+	if (ns->dgram) {
+		dns_ring_free(ns->dgram->ring_req);
+		free(ns->dgram);
+		ns->dgram = NULL;
+	}
+
+	if (ns->stream) {
+		dns_ring_free(ns->stream->ring_req);
+		task_destroy(ns->stream->task_req);
+		task_destroy(ns->stream->task_rsp);
+		task_destroy(ns->stream->task_idle);
+		free(ns->stream);
+		ns->stream = NULL;
+	}
+}
+
 int init_dns_buffers()
 {
-	dns_msg_trash = malloc(DNS_TCP_MSG_MAX_SIZE);
+	dns_msg_trash = malloc(DNS_MAX_MSG_SIZE);
 	if (!dns_msg_trash)
 		return 0;
 

@@ -23,6 +23,7 @@
 #include <haproxy/api.h>
 #include <haproxy/acl.h>
 #include <haproxy/activity.h>
+#include <haproxy/applet.h>
 #include <haproxy/arg.h>
 #include <haproxy/backend.h>
 #include <haproxy/channel.h>
@@ -59,7 +60,6 @@
 #include <haproxy/task.h>
 #include <haproxy/ticks.h>
 #include <haproxy/time.h>
-#include <haproxy/tools.h>
 #include <haproxy/trace.h>
 
 #define TRACE_SOURCE &trace_strm
@@ -127,7 +127,7 @@ void recount_servers(struct proxy *px)
 	px->srv_act = px->srv_bck = 0;
 	px->lbprm.tot_wact = px->lbprm.tot_wbck = 0;
 	px->lbprm.fbck = NULL;
-	for (srv = px->srv; srv != NULL; srv = srv->next) {
+	list_for_each_entry(srv, &px->servers, el_px) {
 		if (!srv_willbe_usable(srv))
 			continue;
 
@@ -584,7 +584,7 @@ struct server *get_server_rnd(struct stream *s, const struct server *avoid)
 	do {
 		prev = curr;
 		hash = statistical_prng();
-		curr = chash_get_server_hash(px, hash, avoid);
+		curr = chash_get_server_hash(px, hash, avoid ? avoid : prev);
 		if (!curr)
 			break;
 
@@ -668,7 +668,7 @@ int assign_server(struct stream *s)
 	 */
 
 	srv = NULL;
-	s->target = NULL;
+	stream_set_target(s, NULL);
 
 	if ((s->be->lbprm.algo & BE_LB_KIND) != BE_LB_KIND_HI &&
 	    ((s->sess->flags & SESS_FL_PREFER_LAST) ||
@@ -854,9 +854,6 @@ int assign_server(struct stream *s)
 		}
 		stream_set_srv_target(s, srv);
 	}
-	else if (s->be->options & (PR_O_DISPATCH | PR_O_TRANSP)) {
-		s->target = &s->be->obj_type;
-	}
 	else {
 		err = SRV_STATUS_NOSRV;
 		goto out;
@@ -950,22 +947,6 @@ static int alloc_dst_address(struct sockaddr_storage **ss,
 				set_host_port(*ss, base_port);
 			}
 		}
-	}
-	else if (s->be->options & PR_O_DISPATCH) {
-		if (!sockaddr_alloc(ss, NULL, 0))
-			return SRV_STATUS_INTERNAL;
-
-		/* connect to the defined dispatch addr */
-		**ss = s->be->dispatch_addr;
-	}
-	else if ((s->be->options & PR_O_TRANSP)) {
-		if (!sockaddr_alloc(ss, NULL, 0))
-			return SRV_STATUS_INTERNAL;
-
-		/* in transparent mode, use the original dest addr if no dispatch specified */
-		dst = sc_dst(s->scf);
-		if (dst && (dst->ss_family == AF_INET || dst->ss_family == AF_INET6))
-			**ss = *dst;
 	}
 	else {
 		/* no server and no LB algorithm ! */
@@ -1425,7 +1406,8 @@ check_tgid:
 
 	if (!found && (global.tune.tg_takeover == FULL_THREADGROUP_TAKEOVER ||
 	    (global.tune.tg_takeover == RESTRICTED_THREADGROUP_TAKEOVER &&
-	    srv->flags & (SRV_F_RHTTP | SRV_F_STRICT_MAXCONN)))) {
+	    srv->flags & (SRV_F_RHTTP | SRV_F_STRICT_MAXCONN))) &&
+	    !(global.tune.options & GTUNE_NO_TG_FD_SHARING)) {
 		curtgid = curtgid + 1;
 		if (curtgid == global.nbtgroups + 1)
 			curtgid = 1;
@@ -1532,14 +1514,26 @@ static int
 kill_random_idle_conn(struct server *srv)
 {
 	struct connection *conn = NULL;
+	uint base = 0, count = global.nbthread, start = tid;
 	int i;
 	int curtid;
 	/* No idle conn, then there is nothing we can do at this point */
 
 	if (srv->curr_idle_conns == 0)
 		return -1;
-	for (i = 0; i < global.nbthread; i++) {
-		curtid = (i + tid) % global.nbthread;
+
+	/*
+	 *  with per-thread-group fd tables, a connection cannot be taken over
+	 * from a thread of another group, as its fd is only valid in the
+	 * owner group's table, so only consider our own group's threads.
+	 */
+	if (global.tune.options & GTUNE_NO_TG_FD_SHARING) {
+		base = tg->base;
+		count = tg->count;
+		start = ti->ltid;
+	}
+	for (i = 0; i < count; i++) {
+		curtid = base + (start + i) % count;
 
 		if (HA_SPIN_TRYLOCK(IDLE_CONNS_LOCK, &idle_conns[curtid].idle_conns_lock) != 0)
 			continue;
@@ -1704,7 +1698,7 @@ int be_reuse_connection(int64_t hash, struct session *sess,
 	/* first, search for a matching connection in the session's idle conns */
 	srv_conn = session_get_conn(sess, target, hash);
 	if (srv_conn) {
-		//DBG_TRACE_STATE("reuse connection from session", STRM_EV_STRM_PROC|STRM_EV_CS_ST, strm);
+		//TRACE_STATE("reuse connection from session", STRM_EV_STRM_PROC|STRM_EV_CS_ST, strm);
 	}
 	else if (srv && reuse_mode != PR_O_REUSE_NEVR) {
 		/* Below we pick connections from the safe, idle  or
@@ -1730,7 +1724,7 @@ int be_reuse_connection(int64_t hash, struct session *sess,
 			if (srv_conn) {
 				/* connection cannot be in idle list if used as an avail idle conn. */
 				BUG_ON(LIST_INLIST(&srv_conn->idle_list));
-				//DBG_TRACE_STATE("reuse connection from avail", STRM_EV_STRM_PROC|STRM_EV_CS_ST, strm);
+				//TRACE_STATE("reuse connection from avail", STRM_EV_STRM_PROC|STRM_EV_CS_ST, strm);
 			}
 		}
 
@@ -1761,7 +1755,7 @@ int be_reuse_connection(int64_t hash, struct session *sess,
 			}
 
 			if (srv_conn) {
-				//DBG_TRACE_STATE("reuse connection from idle/safe", STRM_EV_STRM_PROC|STRM_EV_CS_ST, strm);
+				//TRACE_STATE("reuse connection from idle/safe", STRM_EV_STRM_PROC|STRM_EV_CS_ST, strm);
 			}
 		}
 	}
@@ -1826,6 +1820,7 @@ int connect_server(struct stream *s)
 	int reuse __maybe_unused = 0;
 	int may_use_early_data __maybe_unused = 1; // are we allowed to use early data ?
 	int may_start_mux_now = 1; // are we allowed to start the mux now ?
+	char cached_alpn[MAX_ALPN_SIZE];
 	int err;
 	struct sockaddr_storage *bind_addr = NULL;
 	int64_t hash = 0;
@@ -1834,6 +1829,8 @@ int connect_server(struct stream *s)
 	 * it can be NULL for dispatch mode or transparent backend */
 	srv = objt_server(s->target);
 	reuse_mode = be_reuse_mode(s->be, srv);
+
+	cached_alpn[0] = 0;
 
 	err = alloc_dst_address(&s->scb->dst, srv, s);
 	if (err != SRV_STATUS_OK)
@@ -1861,7 +1858,7 @@ int connect_server(struct stream *s)
 	 * same as the main protocol of the server.
 	 */
 	if (unlikely(s->flags & SF_WEBSOCKET) && srv && !srv_check_reuse_ws(srv)) {
-		DBG_TRACE_STATE("skip idle connections reuse: websocket stream", STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
+		TRACE_STATE("skip idle connections reuse: websocket stream", STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
 	}
 	else {
 		const int not_first_req = s->txn.http && s->txn.http->flags & TX_NOT_FIRST;
@@ -1940,7 +1937,7 @@ int connect_server(struct stream *s)
 		unsigned int total_conns;
 
 		if (srv && (srv->flags & SRV_F_RHTTP)) {
-			DBG_TRACE_USER("cannot open a new connection for reverse server", STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
+			TRACE_USER("cannot open a new connection for reverse server", STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
 			s->conn_err_type = STRM_ET_CONN_ERR;
 			return SF_ERR_INTERNAL;
 		}
@@ -1982,7 +1979,7 @@ int connect_server(struct stream *s)
 		}
 		srv_conn = conn_new(s->target);
 		if (srv_conn) {
-			DBG_TRACE_STATE("alloc new be connection", STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
+			TRACE_STATE("alloc new be connection", STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
 			srv_conn->owner = s->sess;
 
 			/* connection will be attached to the session if
@@ -2086,10 +2083,16 @@ int connect_server(struct stream *s)
 			 */
 			if (IS_HTX_STRM(s) && srv->use_ssl &&
 			    (srv->ssl_ctx.alpn_str || srv->ssl_ctx.npn_str)) {
-				HA_RWLOCK_RDLOCK(SERVER_LOCK, &srv->path_params.param_lock);
-				if (srv->path_params.srv_hash != hash || srv->path_params.nego_alpn[0] == 0)
+				if (!(srv->ssl_ctx.options & SRV_SSL_O_EARLY_DATA))
 					may_start_mux_now = 0;
-				HA_RWLOCK_RDUNLOCK(SERVER_LOCK, &srv->path_params.param_lock);
+				else {
+					HA_RWLOCK_RDLOCK(SERVER_LOCK, &srv->path_params.param_lock);
+					if (srv->path_params.srv_hash != hash || srv->path_params.nego_alpn[0] == 0)
+						may_start_mux_now = 0;
+					else
+						strlcpy2(cached_alpn, srv->path_params.nego_alpn, sizeof(cached_alpn));
+					HA_RWLOCK_RDUNLOCK(SERVER_LOCK, &srv->path_params.param_lock);
+				}
 			}
 #endif /* TLSEXT_TYPE_application_layer_protocol_negotiation */
 
@@ -2140,7 +2143,12 @@ int connect_server(struct stream *s)
 
 		if (may_start_mux_now) {
 			/* Delay MUX init if an XPRT handshake is required prior. */
-			mux_proto = conn_select_mux_be(srv_conn);
+			if (cached_alpn[0] && !srv->mux_proto)
+				mux_proto = conn_get_best_mux_entry(IST_NULL, ist(cached_alpn), PROTO_SIDE_BE,
+				                                    proto_is_quic(srv_conn->ctrl),
+				                                    conn_pr_mode_to_proto_mode(s->be->mode));
+			else
+				mux_proto = conn_select_mux_be(srv_conn);
 			if (mux_proto && mux_proto->init_xprt)
 				may_start_mux_now = 0;
 		}
@@ -2167,8 +2175,15 @@ int connect_server(struct stream *s)
 				break;
 			}
 
-			if (!conn_update_alpn(srv_conn, ist(alpn), force))
-				DBG_TRACE_STATE("update alpn for websocket", STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
+			if (!conn_update_alpn(srv_conn, ist(alpn), force)) {
+				/*
+				 * Possibly the ALPN will be different,
+				 * so don't use any cached value.
+				 */
+				may_start_mux_now = 0;
+				srv_conn->flags |= CO_FL_SSL_NO_CACHED_INFO;
+				TRACE_STATE("update alpn for websocket", STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
+			}
 		}
 #endif
 	}
@@ -2226,6 +2241,9 @@ int connect_server(struct stream *s)
 	if (may_start_mux_now) {
 		const struct mux_ops *alt_mux =
 		  likely(!(s->flags & SF_WEBSOCKET) || !srv) ? NULL : srv_get_ws_proto(srv);
+
+		if (!alt_mux && cached_alpn[0] && mux_proto)
+			alt_mux = mux_proto->mux;
 		if (conn_install_mux_be(srv_conn, s->scb, s->sess, alt_mux) < 0) {
 			conn_full_close(srv_conn);
 			return SF_ERR_INTERNAL;
@@ -2470,7 +2488,7 @@ void back_try_conn_req(struct stream *s)
 	struct stconn *sc = s->scb;
 	struct channel *req = &s->req;
 
-	DBG_TRACE_ENTER(STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
+	TRACE_ENTER(STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
 
 	if (sc->state == SC_ST_ASS) {
 		/* Server assigned to connection request, we have to try to connect now */
@@ -2481,7 +2499,7 @@ void back_try_conn_req(struct stream *s)
 		 */
 		if (back_may_abort_req(req, s)) {
 			s->conn_err_type |= STRM_ET_CONN_ABRT;
-			DBG_TRACE_STATE("connection aborted", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
+			TRACE_STATE("connection aborted", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
 			goto abort_connection;
 		}
 
@@ -2494,7 +2512,7 @@ void back_try_conn_req(struct stream *s)
 				srv_inc_sess_ctr(srv);
 			if (srv)
 				srv_set_sess_last(srv);
-			DBG_TRACE_STATE("connection attempt", STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
+			TRACE_STATE("connection attempt", STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
 			goto end;
 		}
 
@@ -2534,7 +2552,7 @@ void back_try_conn_req(struct stream *s)
 			sc->state = SC_ST_CLO;
 			if (s->srv_error)
 				s->srv_error(s, sc);
-			DBG_TRACE_STATE("internal error during connection", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
+			TRACE_STATE("internal error during connection", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
 			goto end;
 		}
 
@@ -2546,7 +2564,7 @@ void back_try_conn_req(struct stream *s)
 		sc->flags &= ~SC_FL_ERROR;
 		back_handle_st_cer(s);
 
-		DBG_TRACE_STATE("connection error, retry", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
+		TRACE_STATE("connection error, retry", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
 		/* now sc->state is one of SC_ST_CLO, SC_ST_TAR, SC_ST_ASS, SC_ST_REQ */
 	}
 	else if (sc->state == SC_ST_QUE) {
@@ -2564,7 +2582,7 @@ void back_try_conn_req(struct stream *s)
 				s->logs.t_queue = ns_to_ms(now_ns - s->logs.accept_ts);
 				sc->state = SC_ST_ASS;
 			}
-			DBG_TRACE_STATE("dequeue connection request", STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
+			TRACE_STATE("dequeue connection request", STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
 			goto end;
 		}
 
@@ -2590,7 +2608,7 @@ void back_try_conn_req(struct stream *s)
 			sc->state = SC_ST_CLO;
 			if (s->srv_error)
 				s->srv_error(s, sc);
-			DBG_TRACE_STATE("connection request still queued", STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
+			TRACE_STATE("connection request still queued", STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
 			goto end;
 		}
 
@@ -2602,7 +2620,7 @@ void back_try_conn_req(struct stream *s)
 			pendconn_cond_unlink(s->pend_pos);
 
 			s->conn_err_type |= STRM_ET_QUEUE_ABRT;
-			DBG_TRACE_STATE("abort queued connection request", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
+			TRACE_STATE("abort queued connection request", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
 			goto abort_connection;
 		}
 
@@ -2612,7 +2630,7 @@ void back_try_conn_req(struct stream *s)
 		/* Connection request might be aborted */
 		if (back_may_abort_req(req, s)) {
 			s->conn_err_type |= STRM_ET_CONN_ABRT;
-			DBG_TRACE_STATE("connection aborted", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
+			TRACE_STATE("connection aborted", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
 			goto abort_connection;
 		}
 
@@ -2631,11 +2649,11 @@ void back_try_conn_req(struct stream *s)
 		else
 			sc->state = SC_ST_REQ;
 
-		DBG_TRACE_STATE("retry connection now", STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
+		TRACE_STATE("retry connection now", STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
 	}
 
   end:
-	DBG_TRACE_LEAVE(STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
+	TRACE_LEAVE(STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
 	return;
 
 abort_connection:
@@ -2647,7 +2665,7 @@ abort_connection:
 	sc->state = SC_ST_CLO;
 	if (s->srv_error)
 		s->srv_error(s, sc);
-	DBG_TRACE_DEVEL("leaving on error", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
+	TRACE_DEVEL("leaving on error", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
 	return;
 }
 
@@ -2664,36 +2682,40 @@ void back_handle_st_req(struct stream *s)
 	if (sc->state != SC_ST_REQ)
 		return;
 
-	DBG_TRACE_ENTER(STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
+	TRACE_ENTER(STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
 
 	if (unlikely(obj_type(s->target) == OBJ_TYPE_APPLET)) {
-		struct appctx *appctx;
+		struct appctx *appctx = sc_appctx(sc);
 
-		/* The target is an applet but the SC is in SC_ST_REQ. Thus it
-		 * means no appctx are attached to the SC. Otherwise, it will be
-		 * in SC_ST_RDY state. So, try to create the appctx now.
-		 */
-		BUG_ON(sc_appctx(sc));
-		appctx = sc_applet_create(sc, objt_applet(s->target));
-		if (!appctx) {
-			/* No more memory, let's immediately abort. Force the
-			 * error code to ignore the ERR_LOCAL which is not a
-			 * real error.
-			 */
-			s->flags &= ~(SF_ERR_MASK | SF_FINST_MASK);
+		if (appctx == NULL) {
+			appctx = sc_applet_create(sc, objt_applet(s->target));
+			if (!appctx) {
+				/* No more memory, let's immediately abort. Force the
+				 * error code to ignore the ERR_LOCAL which is not a
+				 * real error.
+				 */
+				s->flags &= ~(SF_ERR_MASK | SF_FINST_MASK);
 
-			sc_abort(sc);
-			sc_shutdown(sc);
-			sc->flags |= SC_FL_ERROR;
-			s->conn_err_type = STRM_ET_CONN_RES;
-			sc->state = SC_ST_CLO;
-			if (s->srv_error)
-				s->srv_error(s, sc);
-			DBG_TRACE_STATE("failed to register applet", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
-			goto end;
+				sc_abort(sc);
+				sc_shutdown(sc);
+				sc->flags |= SC_FL_ERROR;
+				s->conn_err_type = STRM_ET_CONN_RES;
+				sc->state = SC_ST_CLO;
+				if (s->srv_error)
+					s->srv_error(s, sc);
+				TRACE_STATE("failed to register applet", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
+				goto end;
+			}
+			TRACE_STATE("applet registered", STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
 		}
 
-		DBG_TRACE_STATE("applet registered", STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
+		BUG_ON(appctx->applet != __objt_applet(s->target));
+
+		sc->state = SC_ST_RDY;
+		sc_will_read(sc);
+		applet_need_more_data(appctx);
+		appctx_wakeup(appctx);
+		TRACE_STATE("applet ready", STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
 		goto end;
 	}
 
@@ -2703,7 +2725,7 @@ void back_handle_st_req(struct stream *s)
 		 * connection request, or we encountered an error.
 		 */
 		if (sc->state == SC_ST_QUE) {
-			DBG_TRACE_STATE("connection request queued", STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
+			TRACE_STATE("connection request queued", STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
 			goto end;
 		}
 
@@ -2716,7 +2738,7 @@ void back_handle_st_req(struct stream *s)
 		sc->state = SC_ST_CLO;
 		if (s->srv_error)
 			s->srv_error(s, sc);
-		DBG_TRACE_STATE("connection request failed", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
+		TRACE_STATE("connection request failed", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
 		goto end;
 	}
 
@@ -2724,10 +2746,10 @@ void back_handle_st_req(struct stream *s)
 	s->logs.t_queue = ns_to_ms(now_ns - s->logs.accept_ts);
 	sc->state = SC_ST_ASS;
 	be_set_sess_last(s->be);
-	DBG_TRACE_STATE("connection request assigned to a server", STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
+	TRACE_STATE("connection request assigned to a server", STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
 
   end:
-	DBG_TRACE_LEAVE(STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
+	TRACE_LEAVE(STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
 }
 
 /* This function is called with (sc->state == SC_ST_CON) meaning that a
@@ -2742,7 +2764,7 @@ void back_handle_st_con(struct stream *s)
 	struct stconn *sc = s->scb;
 	struct channel *req = &s->req;
 
-	DBG_TRACE_ENTER(STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
+	TRACE_ENTER(STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
 
 	/* the client might want to abort */
 	if ((s->scf->flags & SC_FL_SHUT_DONE) ||
@@ -2754,7 +2776,7 @@ void back_handle_st_con(struct stream *s)
 		if (s->srv_error)
 			s->srv_error(s, sc);
 		/* Note: state = SC_ST_DIS now */
-		DBG_TRACE_STATE("client abort during connection attempt", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
+		TRACE_STATE("client abort during connection attempt", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
 		goto end;
 	}
 
@@ -2769,11 +2791,11 @@ void back_handle_st_con(struct stream *s)
 		}
 
 		sc->state  = SC_ST_CER;
-		DBG_TRACE_STATE("connection failed, retry", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
+		TRACE_STATE("connection failed, retry", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
 	}
 
  end:
-	DBG_TRACE_LEAVE(STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
+	TRACE_LEAVE(STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
 }
 
 /* This function is called with (sc->state == SC_ST_CER) meaning that a
@@ -2790,7 +2812,7 @@ void back_handle_st_cer(struct stream *s)
 	struct stconn *sc = s->scb;
 	int must_tar = !!(sc->flags & SC_FL_ERROR);
 
-	DBG_TRACE_ENTER(STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
+	TRACE_ENTER(STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
 
 	s->conn_exp = TICK_ETERNITY;
 	s->flags &= ~SF_CONN_EXP;
@@ -2825,7 +2847,7 @@ void back_handle_st_cer(struct stream *s)
 			 * client provoke retries.
 			 */
 			s->conn_retries = s->max_retries;
-			DBG_TRACE_DEVEL("Bad SSL cert, disable connection retries", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
+			TRACE_DEVEL("Bad SSL cert, disable connection retries", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
 		}
 	}
 
@@ -2851,7 +2873,7 @@ void back_handle_st_cer(struct stream *s)
 		if (s->srv_error)
 			s->srv_error(s, sc);
 
-		DBG_TRACE_STATE("connection failed", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
+		TRACE_STATE("connection failed", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
 		goto end;
 	}
 
@@ -2885,7 +2907,7 @@ void back_handle_st_cer(struct stream *s)
 		if (s->srv_error)
 			s->srv_error(s, sc);
 
-		DBG_TRACE_STATE("error resetting endpoint", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
+		TRACE_STATE("error resetting endpoint", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
 		goto end;
 	}
 
@@ -2917,11 +2939,11 @@ void back_handle_st_cer(struct stream *s)
 			sc->state = SC_ST_TAR;
 			s->conn_exp = tick_add(now_ms, MS_TO_TICKS(delay));
 		}
-		DBG_TRACE_STATE("retry a new connection", STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
+		TRACE_STATE("retry a new connection", STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
 	}
 
   end:
-	DBG_TRACE_LEAVE(STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
+	TRACE_LEAVE(STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
 }
 
 /* This function is called with (sc->state == SC_ST_RDY) meaning that a
@@ -2936,7 +2958,7 @@ void back_handle_st_rdy(struct stream *s)
 	struct stconn *sc = s->scb;
 	struct channel *req = &s->req;
 
-	DBG_TRACE_ENTER(STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
+	TRACE_ENTER(STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
 
 	if (unlikely(obj_type(s->target) == OBJ_TYPE_APPLET)) {
 		/* Here the appctx must exists because the SC was set to
@@ -2979,7 +3001,7 @@ void back_handle_st_rdy(struct stream *s)
 			s->conn_err_type |= STRM_ET_CONN_ABRT;
 			if (s->srv_error)
 				s->srv_error(s, sc);
-			DBG_TRACE_STATE("client abort during connection attempt", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
+			TRACE_STATE("client abort during connection attempt", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
 			goto end;
 		}
 
@@ -2988,7 +3010,7 @@ void back_handle_st_rdy(struct stream *s)
 			if (!s->conn_err_type)
 				s->conn_err_type = STRM_ET_CONN_ERR;
 			sc->state = SC_ST_CER;
-			DBG_TRACE_STATE("connection failed, retry", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
+			TRACE_STATE("connection failed, retry", STRM_EV_STRM_PROC|STRM_EV_CS_ST|STRM_EV_STRM_ERR, s);
 			goto end;
 		}
 	}
@@ -2996,12 +3018,12 @@ void back_handle_st_rdy(struct stream *s)
 	/* data were sent and/or we had no error, back_establish() will
 	 * now take over.
 	 */
-	DBG_TRACE_STATE("connection established", STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
+	TRACE_STATE("connection established", STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
 	s->conn_err_type = STRM_ET_NONE;
 	sc->state = SC_ST_EST;
 
   end:
-	DBG_TRACE_LEAVE(STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
+	TRACE_LEAVE(STRM_EV_STRM_PROC|STRM_EV_CS_ST, s);
 }
 
 /* sends a log message when a backend goes down, and also sets last
@@ -3030,12 +3052,12 @@ int tcp_persist_rdp_cookie(struct stream *s, struct channel *req, int an_bit)
 	struct proxy    *px   = s->be;
 	int              ret;
 	struct sample    smp;
-	struct server *srv = px->srv;
+	struct server *srv;
 	uint16_t port;
 	uint32_t addr;
 	char *p;
 
-	DBG_TRACE_ENTER(STRM_EV_STRM_ANA|STRM_EV_TCP_ANA, s);
+	TRACE_ENTER(STRM_EV_STRM_ANA|STRM_EV_TCP_ANA, s);
 
 	if (s->flags & SF_ASSIGNED)
 		goto no_cookie;
@@ -3060,8 +3082,8 @@ int tcp_persist_rdp_cookie(struct stream *s, struct channel *req, int an_bit)
 	if (*p != '.')
 		goto no_cookie;
 
-	s->target = NULL;
-	while (srv) {
+	stream_set_target(s, NULL);
+	list_for_each_entry(srv, &px->servers, el_px) {
 		if (srv->addr.ss_family == AF_INET &&
 		    port == srv->svc_port &&
 		    addr == ((struct sockaddr_in *)&srv->addr)->sin_addr.s_addr) {
@@ -3072,13 +3094,12 @@ int tcp_persist_rdp_cookie(struct stream *s, struct channel *req, int an_bit)
 				break;
 			}
 		}
-		srv = srv->next;
 	}
 
 no_cookie:
 	req->analysers &= ~an_bit;
 	req->analyse_exp = TICK_ETERNITY;
-	DBG_TRACE_LEAVE(STRM_EV_STRM_ANA|STRM_EV_TCP_ANA, s);
+	TRACE_LEAVE(STRM_EV_STRM_ANA|STRM_EV_TCP_ANA, s);
 	return 1;
 }
 
@@ -3427,7 +3448,7 @@ smp_fetch_connslots(const struct arg *args, struct sample *smp, const char *kw, 
 	smp->data.type = SMP_T_SINT;
 	smp->data.u.sint = 0;
 
-	for (iterator = px->srv; iterator; iterator = iterator->next) {
+	list_for_each_entry(iterator, &px->servers, el_px) {
 		if (iterator->cur_state == SRV_ST_STOPPED)
 			continue;
 
@@ -3524,6 +3545,7 @@ smp_fetch_srv_name(const struct arg *args, struct sample *smp, const char *kw, v
 	        return 0;
 
 	smp->data.type = SMP_T_STR;
+	smp->flags = SMP_F_CONST;
 	smp->data.u.str.data = strlen(smp->data.u.str.area);
 
 	return 1;
@@ -3590,7 +3612,7 @@ smp_fetch_be_conn_free(const struct arg *args, struct sample *smp, const char *k
 	smp->data.type = SMP_T_SINT;
 	smp->data.u.sint = 0;
 
-	for (iterator = px->srv; iterator; iterator = iterator->next) {
+	list_for_each_entry(iterator, &px->servers, el_px) {
 		if (iterator->cur_state == SRV_ST_STOPPED)
 			continue;
 
@@ -3775,6 +3797,24 @@ smp_fetch_srv_uweight(const struct arg *args, struct sample *smp, const char *kw
 }
 
 static int
+smp_fetch_be_max_retries(const struct arg *args, struct sample *smp, const char *km, void *private)
+{
+	struct proxy *px = NULL;
+
+	if (smp->strm)
+		px = smp->strm->be;
+	else if (obj_type(smp->sess->origin) == OBJ_TYPE_CHECK)
+		px = __objt_check(smp->sess->origin)->proxy;
+	if (!px)
+		return 0;
+
+	smp->flags = SMP_F_VOL_TXN;
+	smp->data.type = SMP_T_SINT;
+	smp->data.u.sint = px->conn_retries;
+	return 1;
+}
+
+static int
 smp_fetch_be_connect_timeout(const struct arg *args, struct sample *smp, const char *km, void *private)
 {
 	struct proxy *px = NULL;
@@ -3947,6 +3987,7 @@ static struct sample_fetch_kw_list smp_kws = {ILH, {
 	{ "be_id",             smp_fetch_be_id,             0,           NULL, SMP_T_SINT, SMP_USE_BKEND, },
 	{ "be_name",           smp_fetch_be_name,           0,           NULL, SMP_T_STR,  SMP_USE_BKEND, },
 	{ "be_connect_timeout",smp_fetch_be_connect_timeout,0,           NULL, SMP_T_SINT, SMP_USE_BKEND, },
+	{ "be_max_retries",    smp_fetch_be_max_retries,    0,           NULL, SMP_T_SINT, SMP_USE_BKEND, },
 	{ "be_queue_timeout",  smp_fetch_be_queue_timeout,  0,           NULL, SMP_T_SINT, SMP_USE_BKEND, },
 	{ "be_server_timeout", smp_fetch_be_server_timeout, 0,           NULL, SMP_T_SINT, SMP_USE_BKEND, },
 	{ "be_sess_rate",      smp_fetch_be_sess_rate,      ARG1(1,BE),  NULL, SMP_T_SINT, SMP_USE_INTRN, },

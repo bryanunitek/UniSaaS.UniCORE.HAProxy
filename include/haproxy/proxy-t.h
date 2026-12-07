@@ -33,6 +33,7 @@
 #include <haproxy/arg-t.h>
 #include <haproxy/backend-t.h>
 #include <haproxy/compression-t.h>
+#include <haproxy/decompression-t.h>
 #include <haproxy/counters-t.h>
 #include <haproxy/guid-t.h>
 #include <haproxy/obj_type-t.h>
@@ -59,6 +60,12 @@ enum pr_mode {
 	PR_MODE_SPOP   = 0x20,
 } __attribute__((packed));
 
+/* Runtime deletion mode of operation */
+enum pr_del_mode {
+	PR_DEL_MODE_SYNC,
+	PR_DEL_MODE_ASYNC,
+};
+
 enum PR_SRV_STATE_FILE {
 	PR_SRV_STATE_FILE_UNSPEC = 0,
 	PR_SRV_STATE_FILE_NONE,
@@ -79,7 +86,7 @@ enum PR_SRV_STATE_FILE {
 
 /* bits for proxy->options */
 #define PR_O_REDISP     0x00000001      /* allow reconnection to dispatch in case of errors */
-#define PR_O_TRANSP     0x00000002      /* transparent mode : use original DEST as dispatch */
+/* unused: 0x00000002 */
 
 /* HTTP server-side reuse */
 #define PR_O_REUSE_NEVR 0x00000000      /* never reuse a shared connection */
@@ -90,7 +97,7 @@ enum PR_SRV_STATE_FILE {
 
 #define PR_O_IDLE_CLOSE_RESP 0x00000010 /* avoid closing idle connections during a soft stop */
 #define PR_O_PREF_LAST  0x00000020      /* prefer last server */
-#define PR_O_DISPATCH   0x00000040      /* use dispatch mode */
+/* unused: 0x00000040 */
 #define PR_O_FORCED_ID  0x00000080      /* proxy's ID was forced in the configuration */
 /* unused: 0x00000100 */
 #define PR_O_IGNORE_PRB 0x00000200      /* ignore empty requests (aborts and timeouts) */
@@ -251,6 +258,8 @@ enum PR_SRV_STATE_FILE {
 #define PR_FL_BE_UNPUBLISHED     0x00000080  /* The proxy cannot be targeted by content switching rules */
 #define PR_FL_DELETED            0x00000100  /* Proxy has been deleted and must be manipulated with care */
 #define PR_FL_NON_PURGEABLE      0x00000200  /* Proxy referenced by config elements which prevent its runtime removal. */
+#define PR_FL_FILTER_LEGACY      0x00000400  /* An explicit legacy "filter" directive was used */
+#define PR_FL_TO_PURGE           0x00000800  /* proxy will be deleted when unused - backend only */
 
 struct stream;
 
@@ -323,11 +332,16 @@ struct proxy {
 	unsigned long last_change;              /* internal use only: last time the proxy state was changed */
 
 	struct list global_list;                /* list member for global proxy list */
-	struct list el;                         /* attach point in various list - currently used only on defaults_list for defaults section */
+	struct list el;                         /* attach point in various list
+	                                         * - <main_proxies> for non internal instance
+	                                         * - <cfg_log_forward> for log forwarder
+	                                         * - <sink_proxies_list> for sink
+	                                         * - <defaults_list> for defaults section
+	                                         */
 
 	unsigned int maxconn;                   /* max # of active streams on the frontend */
 
-	int options;				/* PR_O_REDISP, PR_O_TRANSP, ... */
+	int options;				/* PR_O_* */
 	int options2;				/* PR_O2_* */
 	int options3;                           /* PR_O3_* */
 	unsigned int ck_opts;			/* PR_CK_* (cookie options) */
@@ -362,7 +376,10 @@ struct proxy {
 #ifdef USE_QUIC
 	struct list quic_init_rules;		/* quic-initial rules */
 #endif
-	struct server *srv, *defsrv;		/* known servers; default server configuration */
+	struct list servers;		/* servers present in current backend */
+	struct list servers_purge;		/* servers scheduled for purge */
+	struct server *defsrv;			/* default server configuration */
+	struct ceb_root *defsrv_by_name;	/* named default servers */
 	struct lbprm lbprm;			/* load-balancing parameters */
 	int srv_act, srv_bck;			/* # of servers eligible for LB (UP|!checked) AND (enabled+weight!=0) */
 	int load_server_state_from_file;	/* location of the file containing server state.
@@ -422,7 +439,6 @@ struct proxy {
 	void *(*stream_new_from_sc)(struct session *sess, struct stconn *sc, struct buffer *in); /* stream instantiation callback for mux stream connector */
 	struct conn_src conn_src;               /* connection source settings */
 	enum obj_type *default_target;		/* default target to use for accepted streams or NULL */
-	struct proxy *next;
 	struct proxy *next_stkt_ref;    /* Link to the list of proxies which refer to the same stick-table. */
 
 	struct list loggers;                    /* one per 'log' directive */
@@ -444,6 +460,7 @@ struct proxy {
 	struct stktable *table;			/* table for storing sticking streams */
 
 	struct task *task;			/* the associated task, mandatory to manage rate limiting, stopping and resource shortage, NULL if disabled */
+	struct task *purge_task;		/* backend only task - used to delete purgeable servers or the backend itself */
 	struct tcpcheck tcpcheck;               /* tcp-check to use to perform a health-check */
 	char *check_command;			/* Command to use for external agent checks */
 	char *check_path;			/* PATH environment to use for external agent checks */
@@ -457,12 +474,13 @@ struct proxy {
 	unsigned int li_ready;                  /* total number of listeners ready (>=LI_READY) */
 	unsigned int li_suspended;		/* total number of listeners suspended (could be paused or unbound) */
 
+	event_hdl_sub_list e_subs;		/* event_hdl: proxy's subscribers list (atomically updated) */
+
 	/* warning: these structs are huge, keep them at the bottom */
-	struct sockaddr_storage dispatch_addr;	/* the default address to connect to */
 	struct error_snapshot *invalid_req, *invalid_rep; /* captures of last errors */
 
 	/* used only during configuration parsing */
-	int no_options;				/* PR_O_REDISP, PR_O_TRANSP, ... */
+	int no_options;				/* PR_O_* */
 	int no_options2;			/* PR_O2_* */
 	int no_options3;                        /* PR_O3_* */
 
@@ -470,6 +488,7 @@ struct proxy {
 		const char *file;		/* file where the section appears */
 		struct ceb_node uuid_node;	/* place in the tree of used IDs, indexes <uuid> above */
 		int line;			/* line where the section appears */
+		uint first_unused_id;           /* lowest ID to start searching unused ones from */
 		struct ceb_root *used_listener_id; /* list of listener IDs in use */
 		struct ceb_root *used_server_id;   /* list of server IDs in use */
 		struct ceb_root *used_server_name; /* list of server names in use */
@@ -483,11 +502,17 @@ struct proxy {
 		const char *file_prev;          /* file of the previous instance found with the same name, or NULL */
 		int line_prev;                  /* line of the previous instance found with the same name, or 0 */
 		unsigned int def_ref;           /* default proxy only refcount */
+		struct list filter_refs;        /* filter class refs in global order */
+		struct list filter_req_refs;    /* filter class refs in request order */
+		struct list filter_res_refs;    /* filter class refs in response order */
+		struct list filter_enabled;     /* list of the filters to enable on this proxy */
+		struct list filter_sequences;   /* list of the filter sequences of this proxy */
 	} conf;					/* config information */
 	struct http_ext *http_ext;	        /* http ext options */
 	struct ceb_root *used_server_addr;      /* list of server addresses in use */
 	void *parent;				/* parent of the proxy when applicable */
 	struct comp *comp;			/* http compression */
+	struct decomp *decomp;                  /* tcp/http decompression */
 
 	struct {
 		union {
@@ -509,12 +534,12 @@ struct proxy {
 						 * name is used
 						 */
 	struct list filter_configs;		/* list of the filters that are declared on this proxy */
-	struct {                                /* sequence in which declared filters on the proxy should be executed
-	                                         * (list of filter_sequence_elt)
-						 */
-		struct list req;                /* during request handling */
-		struct list res;                /* during response handling */
-	} filter_sequence;
+	struct list filters_req_configs;	/* legacy: filter configs in request evaluation order */
+	struct list filters_res_configs;	/* legacy: filter configs in response evaluation order */
+
+	struct list filter_instances;		/* flat list of all filter instances, in global order */
+	struct list filter_req_instances;	/* flat list of the filter instances evaluated on the request side */
+	struct list filter_res_instances;	/* flat list of the filter instances evaluated on the response side */
 
 	struct guid_node guid;			/* GUID global tree node */
 	struct mt_list watcher_list;		/* list of elems which currently references this proxy instance (currently only used with backends) */
@@ -535,6 +560,35 @@ struct proxy {
 	unsigned int queueslength;		/* Sum of the length of each queue */
 	int totpend;				/* total number of pending connections on this instance (for stats) */
 };
+
+/* data provided to EVENT_HDL_SUB_PROXY handlers through event_hdl facility */
+struct event_hdl_cb_data_proxy {
+	/* provided by:
+	 *   EVENT_HDL_SUB_PROXY_ADD
+	 *   EVENT_HDL_SUB_PROXY_DEL
+	 */
+	struct {
+		/* safe data can be safely used from both
+		 * sync and async handlers
+		 * data consistency is guaranteed
+		 */
+		char cap;                   /* supported capabilities (PR_CAP_*) */
+		int uuid;                   /* uuid of the proxy */
+		char name[64];              /* id of proxy */
+		char guid[GUID_MAX_LEN + 1];/* GUID global tree node */
+	} safe;
+	struct {
+		/* unsafe data may only be used from sync handlers:
+		 * in async mode, data consistency cannot be guaranteed
+		 * and unsafe data may already be stale, thus using
+		 * it is highly discouraged because it
+		 * could lead to undefined behavior (UAF, null dereference...)
+		 */
+
+		/* not use yet */
+	} unsafe;
+};
+
 
 struct switching_rule {
 	struct list list;			/* list linked to from the proxy */

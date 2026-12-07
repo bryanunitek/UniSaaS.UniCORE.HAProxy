@@ -39,7 +39,6 @@
 #include <haproxy/tcp_rules.h>
 #include <haproxy/thread.h>
 #include <haproxy/time.h>
-#include <haproxy/tools.h>
 #include <haproxy/vars.h>
 
 
@@ -81,6 +80,7 @@ enum spoe_event {
 	/* Request events */
 	SPOE_EV_ON_CLIENT_SESS = 1,
 	SPOE_EV_ON_TCP_REQ_FE,
+	SPOE_EV_ON_SWITCHING_RULES,   /* after tcp-request content, before use_backend */
 	SPOE_EV_ON_TCP_REQ_BE,
 	SPOE_EV_ON_HTTP_REQ_FE,
 	SPOE_EV_ON_HTTP_REQ_BE,
@@ -220,6 +220,7 @@ struct spoe_config {
 
 /* SPOE filter id. Used to identify SPOE filters */
 const char *spoe_filter_id = "SPOE filter";
+const char *spoe_filter_cls_name = "spoe";
 
 /* The name of the SPOE engine, used during the parsing */
 char *curengine = NULL;
@@ -321,15 +322,39 @@ static void spoe_release_agent(struct spoe_agent *agent)
 	}
 	free(agent->events);
 	free(agent->engine_id);
-	if (agent->fe.id)
-		deinit_proxy(&agent->fe);
+
+	proxy_drop(agent->fe);
 	free(agent);
+}
+
+/* Takes a reference on the SPOE agent <agent>.
+ */
+static inline void spoe_agent_take(struct spoe_agent *agent)
+{
+	_HA_ATOMIC_INC(&agent->refcount);
+}
+
+/* Drops a reference on the SPOE agent <agent>, releasing it when it was the
+ * last one. The agent is owned by its filter configuration, which drops its
+ * reference during its deinitialization, and its applets hold one reference
+ * each, dropped when their applet context is destroyed. So the agent is
+ * released once its filter configuration is destroyed and the applet contexts
+ * of all its applets were destroyed, hence after the teardown of their streams
+ * completed.
+ */
+static void spoe_agent_drop(struct spoe_agent *agent)
+{
+	if (_HA_ATOMIC_SUB_FETCH(&agent->refcount, 1) != 0)
+		return;
+
+	spoe_release_agent(agent);
 }
 
 static const char *spoe_event_str[SPOE_EV_EVENTS] = {
 	[SPOE_EV_ON_CLIENT_SESS] = "on-client-session",
-	[SPOE_EV_ON_TCP_REQ_FE]  = "on-frontend-tcp-request",
-	[SPOE_EV_ON_TCP_REQ_BE]  = "on-backend-tcp-request",
+	[SPOE_EV_ON_TCP_REQ_FE] = "on-frontend-tcp-request",
+	[SPOE_EV_ON_SWITCHING_RULES] = "on-switching-rules",
+	[SPOE_EV_ON_TCP_REQ_BE] = "on-backend-tcp-request",
 	[SPOE_EV_ON_HTTP_REQ_FE] = "on-frontend-http-request",
 	[SPOE_EV_ON_HTTP_REQ_BE] = "on-backend-http-request",
 
@@ -381,7 +406,7 @@ static int spoe_init_appctx(struct appctx *appctx)
 	struct spoe_agent *agent = spoe_appctx->agent;
 	struct stream *s;
 
-	if (appctx_finalize_startup(appctx, &agent->fe, &spoe_appctx->spoe_ctx->buffer) == -1)
+	if (appctx_finalize_startup(appctx, agent->fe, &spoe_appctx->spoe_ctx->buffer) == -1)
 		goto error;
 
 	spoe_appctx->owner = appctx;
@@ -428,7 +453,10 @@ static void spoe_release_appctx(struct appctx *appctx)
 	if (spoe_appctx == NULL)
 		return;
 
- 	appctx->svcctx = NULL;
+	/* the SPOE applet context is kept in svcctx until the applet context is
+	 * destroyed (see spoe_destroy_appctx()), to drop the reference on the
+	 * agent after the teardown of the applet stream completed.
+	 */
 	appctx_strm(appctx)->parent = NULL;
 
 	/* Shutdown the server connection, if needed */
@@ -448,9 +476,23 @@ static void spoe_release_appctx(struct appctx *appctx)
 		}
 		task_wakeup(spoe_appctx->spoe_ctx->strm->task, TASK_WOKEN_MSG);
 	}
+}
 
-  end:
-	/* Release allocated memory */
+/* Callback function called when a SPOE applet context is destroyed, from
+ * __appctx_free(). This is the last user of the applet context: it happens
+ * during the teardown of the applet stream (from sc_destroy(), inside
+ * stream_free()). So the stream cannot reference the agent internal frontend
+ * anymore. Drop the applet reference on the agent, taken when the applet was
+ * created, and release the SPOE applet context.
+ */
+static void spoe_destroy_appctx(struct appctx *appctx)
+{
+	struct spoe_appctx *spoe_appctx = SPOE_APPCTX(appctx);
+
+	if (!spoe_appctx)
+		return;
+
+	spoe_agent_drop(spoe_appctx->agent);
 	pool_free(pool_head_spoe_appctx, spoe_appctx);
 }
 
@@ -554,6 +596,7 @@ struct applet spoe_applet = {
 	.rcv_buf = appctx_raw_rcv_buf,
 	.snd_buf = appctx_raw_snd_buf,
 	.release = spoe_release_appctx,
+	.destroy = spoe_destroy_appctx,
 };
 
 /* Create a SPOE applet. On success, the created applet is returned, else
@@ -575,6 +618,8 @@ static struct appctx *spoe_create_appctx(struct spoe_context *ctx)
 	spoe_appctx->spoe_ctx        = ctx;
 	ctx->spoe_appctx             = spoe_appctx;
 
+	spoe_agent_take(agent);
+
 	if ((appctx = appctx_new_here(&spoe_applet, NULL)) == NULL)
 		goto out_free_spoe_appctx;
 
@@ -588,11 +633,17 @@ static struct appctx *spoe_create_appctx(struct spoe_context *ctx)
 	/* Error unrolling */
  out_free_appctx:
 	appctx_free_on_early_error(appctx);
+	if (ctx->spoe_appctx == spoe_appctx)
+		ctx->spoe_appctx = NULL;
+	goto out_error;
+
  out_free_spoe_appctx:
+	if (ctx->spoe_appctx == spoe_appctx)
+		ctx->spoe_appctx = NULL;
 	pool_free(pool_head_spoe_appctx, spoe_appctx);
+	spoe_agent_drop(agent);
  out_error:
-	send_log(&agent->fe, LOG_EMERG, "SPOE: [%s] failed to create SPOE applet\n", agent->id);
- out:
+	send_log(agent->fe, LOG_EMERG, "SPOE: [%s] failed to create SPOE applet\n", agent->id);
 
 	return NULL;
 }
@@ -712,6 +763,9 @@ static void spoe_set_var(struct spoe_context *ctx, char *scope, char *name, int 
 	memset(varname, 0, sizeof(varname));
 	len = snprintf(varname, sizeof(varname), "%s.%s.%.*s",
 		       scope, agent->var_pfx, len, name);
+	/* reject truncated (thus different) names instead of using them */
+	if (len < 0 || len >= (int)sizeof(varname))
+		return;
 	if (agent->flags & SPOE_FL_FORCE_SET_VAR)
 		vars_set_by_name(varname, len, smp);
 	else
@@ -729,6 +783,9 @@ static void spoe_unset_var(struct spoe_context *ctx, char *scope, char *name, in
 	memset(varname, 0, sizeof(varname));
 	len = snprintf(varname, sizeof(varname), "%s.%s.%.*s",
 		       scope, agent->var_pfx, len, name);
+	/* reject truncated (thus different) names instead of using them */
+	if (len < 0 || len >= (int)sizeof(varname))
+		return;
 	vars_unset_by_name_ifexist(varname, len, smp);
 }
 
@@ -1081,8 +1138,8 @@ static int spoe_process_group(struct stream *s, struct spoe_context *ctx,
 
 	ret = spoe_process_messages(s, ctx, &group->messages, dir, SPOE_MSGS_BY_GROUP);
 	if (ret && ctx->stats.t_process != -1) {
-		if (ctx->status_code || !(agent->fe.options2 & PR_O2_NOLOGNORM))
-			send_log(&agent->fe, (!ctx->status_code ? LOG_NOTICE : LOG_WARNING),
+		if (ctx->status_code || !(agent->fe->options2 & PR_O2_NOLOGNORM))
+			send_log(agent->fe, (!ctx->status_code ? LOG_NOTICE : LOG_WARNING),
 				 "SPOE: [%s] <GROUP:%s> sid=%u st=%u %ld %llu/%llu\n",
 				 agent->id, group->id, s->uniq_id, ctx->status_code, ctx->stats.t_process,
 				 agent->counters.nb_errors, agent->counters.nb_processed);
@@ -1106,14 +1163,15 @@ static int spoe_process_event(struct stream *s, struct spoe_context *ctx,
 
 	ret = spoe_process_messages(s, ctx, &(ctx->events[ev]), dir, SPOE_MSGS_BY_EVENT);
 	if (ret && ctx->stats.t_process != -1) {
-		if (ctx->status_code || !(agent->fe.options2 & PR_O2_NOLOGNORM))
-			send_log(&agent->fe, (!ctx->status_code ? LOG_NOTICE : LOG_WARNING),
+		if (ctx->status_code || !(agent->fe->options2 & PR_O2_NOLOGNORM))
+			send_log(agent->fe, (!ctx->status_code ? LOG_NOTICE : LOG_WARNING),
 				 "SPOE: [%s] <EVENT:%s> sid=%u st=%u %ld %llu/%llu\n",
 				 agent->id, spoe_event_str[ev], s->uniq_id, ctx->status_code, ctx->stats.t_process,
 				 agent->counters.nb_errors, agent->counters.nb_processed);
 	}
 	else if (ret == 0) {
-		if ((s->scf->flags & SC_FL_ERROR) ||
+		if (((dir == SMP_OPT_DIR_RES) && (s->scb->flags & SC_FL_ERROR)) ||
+		    (s->scf->flags & SC_FL_ERROR) ||
 		    ((s->scf->flags & SC_FL_EOS) && proxy_abrt_close_def(s->be, 1))) {
 			ctx->status_code = SPOE_CTX_ERR_INTERRUPT;
 			spoe_stop_processing(agent, ctx);
@@ -1232,16 +1290,16 @@ static int spoe_init(struct proxy *px, struct flt_conf *fconf)
 
 	/* conf->agent->fe was already initialized during the config
 	 * parsing. Finish initialization. */
-	conf->agent->fe.mode = PR_MODE_SPOP;
-	conf->agent->fe.maxconn = 0;
-	conf->agent->fe.options2 |= PR_O2_INDEPSTR;
-	conf->agent->fe.conn_retries = CONN_RETRIES;
-	conf->agent->fe.accept = frontend_accept;
-	conf->agent->fe.srv = NULL;
-	conf->agent->fe.timeout.client = TICK_ETERNITY;
-	conf->agent->fe.fe_req_ana = AN_REQ_SWITCHING_RULES;
+	conf->agent->fe->mode = PR_MODE_SPOP;
+	conf->agent->fe->maxconn = 0;
+	conf->agent->fe->options2 |= PR_O2_INDEPSTR;
+	conf->agent->fe->conn_retries = CONN_RETRIES;
+	conf->agent->fe->accept = frontend_accept;
+	LIST_INIT(&conf->agent->fe->servers);
+	conf->agent->fe->timeout.client = TICK_ETERNITY;
+	conf->agent->fe->fe_req_ana = AN_REQ_SWITCHING_RULES;
 
-	proxy_init_per_thr(&conf->agent->fe);
+	proxy_init_per_thr(conf->agent->fe);
 
 	conf->agent->engine_id = generate_pseudo_uuid();
 	if (conf->agent->engine_id == NULL)
@@ -1259,40 +1317,57 @@ static void spoe_deinit(struct proxy *px, struct flt_conf *fconf)
 	if (conf) {
 		struct spoe_agent *agent = conf->agent;
 
-		spoe_release_agent(agent);
+		spoe_agent_drop(agent);
 		free(conf->id);
 		free(conf);
 	}
 	fconf->conf = NULL;
 }
 
+/* Context for spoe_check_one() */
+struct spoe_check_ctx {
+	struct proxy *px;
+	struct flt_conf *fconf;
+	struct spoe_config *conf;
+};
+
+/* Checks the SPOE filter conf <f> against the SPOE filter being checked. The
+ * SPOE engine ids must be uniq per proxy.
+ * Returns -1 on error, 0 otherwise.
+ */
+static int spoe_check_one(struct flt_conf *f, void *data)
+{
+	struct spoe_check_ctx *ctx = data;
+	struct spoe_config *c = f->conf;
+
+	/* This is not an SPOE filter */
+	if (f->id != spoe_filter_id)
+		return 0;
+	/* This is the current SPOE filter */
+	if (f == ctx->fconf)
+		return 0;
+
+	/* Check engine Id. It should be uniq */
+	if (strcmp(ctx->conf->id, c->id) == 0) {
+		ha_alert("Proxy %s : duplicated name for SPOE engine '%s'.\n",
+			 ctx->px->id, ctx->conf->id);
+		return -1;
+	}
+	return 0;
+}
+
 /* Check configuration of a SPOE filter for a specified proxy.
  * Return 1 on error, else 0. */
 static int spoe_check(struct proxy *px, struct flt_conf *fconf)
 {
-	struct flt_conf    *f;
 	struct spoe_config *conf = fconf->conf;
 	struct proxy       *target;
+	struct spoe_check_ctx ctx = { .px = px, .fconf = fconf, .conf = conf };
 
 	/* Check all SPOE filters for proxy <px> to be sure all SPOE agent names
 	 * are uniq */
-	list_for_each_entry(f, &px->filter_configs, list) {
-		struct spoe_config *c = f->conf;
-
-		/* This is not an SPOE filter */
-		if (f->id != spoe_filter_id)
-			continue;
-		/* This is the current SPOE filter */
-		if (f == fconf)
-			continue;
-
-		/* Check engine Id. It should be uniq */
-		if (strcmp(conf->id, c->id) == 0) {
-			ha_alert("Proxy %s : duplicated name for SPOE engine '%s'.\n",
-				 px->id, conf->id);
-			return 1;
-		}
-	}
+	if (flt_foreach_conf(px, FLT_SIDE_GLOBAL, spoe_check_one, &ctx))
+		return 1;
 
 	target = proxy_be_by_name(conf->agent->b.name);
 	if (target == NULL) {
@@ -1303,8 +1378,10 @@ static int spoe_check(struct proxy *px, struct flt_conf *fconf)
 		return 1;
 	}
 	if (target->mode == PR_MODE_TCP) {
-		/* Convert legacy SPOP backend by added the right mode */
+		/* Convert legacy SPOP backend by setting the right mode and features */
 		target->mode = PR_MODE_SPOP;
+		target->options &= ~PR_O_REUSE_MASK;
+		target->options |= PR_O_REUSE_ALWS;
 	}
 	if (target->mode != PR_MODE_SPOP) {
 		ha_alert("Proxy %s : backend '%s' used by SPOE agent '%s' declared"
@@ -1314,7 +1391,7 @@ static int spoe_check(struct proxy *px, struct flt_conf *fconf)
 		return 1;
 	}
 
-	if (postresolve_logger_list(NULL, &conf->agent->fe.loggers, "SPOE agent", conf->agent->id) & ERR_CODE)
+	if (postresolve_logger_list(NULL, &conf->agent->fe->loggers, "SPOE agent", conf->agent->id) & ERR_CODE)
 		return 1;
 
 	ha_free(&conf->agent->b.name);
@@ -1334,7 +1411,7 @@ static int spoe_start(struct stream *s, struct filter *filter)
 	struct spoe_context *ctx;
 
 	if ((ctx = spoe_create_context(s, filter)) == NULL) {
-		send_log(&agent->fe, LOG_EMERG,
+		send_log(agent->fe, LOG_EMERG,
 			 "SPOE: [%s] failed to create SPOE context\n",
 			 agent->id);
 		return 0;
@@ -1342,6 +1419,9 @@ static int spoe_start(struct stream *s, struct filter *filter)
 
 	if (!LIST_ISEMPTY(&ctx->events[SPOE_EV_ON_TCP_REQ_FE]))
 		filter->pre_analyzers |= AN_REQ_INSPECT_FE;
+
+	if (!LIST_ISEMPTY(&ctx->events[SPOE_EV_ON_SWITCHING_RULES]))
+		filter->pre_analyzers |= AN_REQ_SWITCHING_RULES;
 
 	if (!LIST_ISEMPTY(&ctx->events[SPOE_EV_ON_TCP_REQ_BE]))
 		filter->pre_analyzers |= AN_REQ_INSPECT_BE;
@@ -1361,7 +1441,7 @@ static int spoe_start(struct stream *s, struct filter *filter)
 	return 1;
 }
 
-/* Called when a filter instance is detached from a stream. It release the
+/* Called when a stream filter instance is detached from a stream. It release the
  * attached SPOE context. */
 static void spoe_stop(struct stream *s, struct filter *filter)
 {
@@ -1392,6 +1472,8 @@ static int spoe_start_analyze(struct stream *s, struct filter *filter, struct ch
 	if (!(chn->flags & CF_ISRESP)) {
 		if (filter->pre_analyzers & AN_REQ_INSPECT_FE)
 			chn->analysers |= AN_REQ_INSPECT_FE;
+		if (filter->pre_analyzers & AN_REQ_SWITCHING_RULES)
+			chn->analysers |= AN_REQ_SWITCHING_RULES;
 		if (filter->pre_analyzers & AN_REQ_INSPECT_BE)
 			chn->analysers |= AN_REQ_INSPECT_BE;
 
@@ -1437,6 +1519,9 @@ static int spoe_chn_pre_analyze(struct stream *s, struct filter *filter,
 	switch (an_bit) {
 		case AN_REQ_INSPECT_FE:
 			ret = spoe_process_event(s, ctx, SPOE_EV_ON_TCP_REQ_FE);
+			break;
+		case AN_REQ_SWITCHING_RULES:
+			ret = spoe_process_event(s, ctx, SPOE_EV_ON_SWITCHING_RULES);
 			break;
 		case AN_REQ_INSPECT_BE:
 			ret = spoe_process_event(s, ctx, SPOE_EV_ON_TCP_REQ_BE);
@@ -1551,6 +1636,11 @@ static int cfg_parse_spoe_agent(const char *file, int linenum, char **args, int 
 		curagent->var_t_total    = NULL;
 		curagent->flags          = SPOE_FL_PIPELINING;
 		curagent->max_frame_size = SPOP_MAX_FRAME_SIZE;
+
+		/* The agent is owned by the filter configuration, which takes its
+		 * reference here. The applets will take theirs when created.
+		 */
+		curagent->refcount       = 1;
 
 		if ((curagent->events = calloc(SPOE_EV_EVENTS, sizeof(*curagent->events))) == NULL) {
 			ha_alert("parsing [%s:%d] : out of memory.\n", file, linenum);
@@ -2162,6 +2252,8 @@ static int cfg_parse_spoe_message(const char *file, int linenum, char **args, in
 
 		else if (strcmp(args[1], spoe_event_str[SPOE_EV_ON_TCP_REQ_FE]) == 0)
 			curmsg->event = SPOE_EV_ON_TCP_REQ_FE;
+		else if (strcmp(args[1], spoe_event_str[SPOE_EV_ON_SWITCHING_RULES]) == 0)
+			curmsg->event = SPOE_EV_ON_SWITCHING_RULES;
 		else if (strcmp(args[1], spoe_event_str[SPOE_EV_ON_TCP_REQ_BE]) == 0)
 			curmsg->event = SPOE_EV_ON_TCP_REQ_BE;
 		else if (strcmp(args[1], spoe_event_str[SPOE_EV_ON_TCP_RSP]) == 0)
@@ -2418,6 +2510,7 @@ static int parse_spoe_flt(char **args, int *cur_arg, struct proxy *px,
 				}
 				if (!(px->cap & PR_CAP_FE) && (msg->event == SPOE_EV_ON_CLIENT_SESS ||
 							       msg->event == SPOE_EV_ON_TCP_REQ_FE ||
+							       msg->event == SPOE_EV_ON_SWITCHING_RULES ||
 							       msg->event == SPOE_EV_ON_HTTP_REQ_FE)) {
 					ha_warning("Proxy '%s': frontend event used on a backend proxy at %s:%d.\n",
 						   px->id, msg->conf.file, msg->conf.line);
@@ -2437,6 +2530,10 @@ static int parse_spoe_flt(char **args, int *cur_arg, struct proxy *px,
 
 					case SPOE_EV_ON_TCP_REQ_FE:
 						where |= SMP_VAL_FE_REQ_CNT;
+						break;
+
+					case SPOE_EV_ON_SWITCHING_RULES:
+						where |= SMP_VAL_FE_SET_BCK;
 						break;
 
 					case SPOE_EV_ON_HTTP_REQ_FE:
@@ -2555,9 +2652,7 @@ static int parse_spoe_flt(char **args, int *cur_arg, struct proxy *px,
 
  finish:
 	/* move curmsgs to the agent message list */
-	curmsgs.n->p = &curagent->messages;
-	curmsgs.p->n = &curagent->messages;
-	curagent->messages = curmsgs;
+	LIST_SPLICE(&curagent->messages, &curmsgs);
 	LIST_INIT(&curmsgs);
 
 	conf->id    = strdup(engine ? engine : curagent->id);
@@ -2566,19 +2661,19 @@ static int parse_spoe_flt(char **args, int *cur_arg, struct proxy *px,
 
 	/* Start agent's proxy initialization here. It will be finished during
 	 * the filter init. */
-        memset(&conf->agent->fe, 0, sizeof(conf->agent->fe));
-	if (!setup_new_proxy(&conf->agent->fe, conf->agent->id, PR_CAP_FE | PR_CAP_INT, err)) {
+	conf->agent->fe = alloc_new_proxy(conf->agent->id, PR_CAP_FE | PR_CAP_INT, err);
+	if (!conf->agent->fe) {
 		memprintf(err, "SPOE agent '%s': %s",
 			  curagent->id, *err);
 		goto error;
 	}
-	conf->agent->fe.parent    = conf->agent;
-	conf->agent->fe.options  |= curpxopts;
-	conf->agent->fe.options2 |= curpxopts2;
+	conf->agent->fe->parent    = conf->agent;
+	conf->agent->fe->options  |= curpxopts;
+	conf->agent->fe->options2 |= curpxopts2;
 
 	list_for_each_entry_safe(logger, loggerback, &curloggers, list) {
 		LIST_DELETE(&logger->list);
-		LIST_APPEND(&conf->agent->fe.loggers, &logger->list);
+		LIST_APPEND(&conf->agent->fe->loggers, &logger->list);
 	}
 
 	list_for_each_entry_safe(ph, phback, &curmphs, list) {
@@ -2651,6 +2746,21 @@ static int parse_spoe_flt(char **args, int *cur_arg, struct proxy *px,
 	return -1;
 }
 
+/* Parse the arguments of a "spoe" filter instance, relying on the legacy
+ * "filter" keyword parser.
+ * Returns 0 on success, < 0 on error.
+ */
+int spoe_flt_parse_instance(char **args, struct proxy *px, struct filter_instance *inst, char **err)
+{
+	struct proxy *old_curproxy = curproxy;
+	int ret;
+
+	curproxy = px;
+	ret = flt_parse_instance_legacy(px, inst, err, "spoe", parse_spoe_flt, NULL);
+	curproxy = old_curproxy;
+	return ret;
+}
+
 /* Send message of a SPOE group. This is the action_ptr callback of a rule
  * associated to a "send-spoe-group" action.
  *
@@ -2706,6 +2816,17 @@ static enum act_return spoe_send_group(struct act_rule *rule, struct proxy *px,
 		return ACT_RET_CONT;
 }
 
+/* Match callback for flt_find_conf() in check_send_spoe_group(). It matches the
+ * SPOE filter configurations with the engine id <data>.
+ */
+static int spoe_find_engine_flt(struct flt_conf *fconf, void *data)
+{
+	struct spoe_config *conf = fconf->conf;
+	const char *engine_id = data;
+
+	return (conf && strcmp(conf->id, engine_id) == 0);
+}
+
 /* Check an "send-spoe-group" action. Here, we'll try to find the real SPOE
  * group associated to <rule>. The format of an rule using 'send-spoe-group'
  * action should be:
@@ -2746,18 +2867,10 @@ static int check_send_spoe_group(struct act_rule *rule, struct proxy *px, char *
 
 	/* Try to find the SPOE engine by checking all SPOE filters for proxy
 	 * <px> */
-	list_for_each_entry(fconf, &px->filter_configs, list) {
+	fconf = flt_find_conf(px, spoe_filter_id, FLT_SIDE_GLOBAL, spoe_find_engine_flt, engine_id);
+	if (fconf) {
 		conf = fconf->conf;
-
-		/* This is not an SPOE filter */
-		if (fconf->id != spoe_filter_id)
-			continue;
-
-		/* This is the good engine */
-		if (strcmp(conf->id, engine_id) == 0) {
-			agent = conf->agent;
-			break;
-		}
+		agent = conf->agent;
 	}
 	if (agent == NULL) {
 		memprintf(err, "unable to find SPOE engine '%s' used by the send-spoe-group '%s'",
@@ -2870,7 +2983,7 @@ static int spoe_postcheck_spop_proxy(struct proxy *px)
 	if (!(px->cap & PR_CAP_BE) || px->mode != PR_MODE_SPOP)
 		goto out;
 
-	for (srv = px->srv; srv; srv = srv->next) {
+	list_for_each_entry(srv, &px->servers, el_px) {
 		if (srv->pool_conn_name) {
 			ha_free(&srv->pool_conn_name);
 			release_sample_expr(srv->pool_conn_name_expr);

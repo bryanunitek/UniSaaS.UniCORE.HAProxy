@@ -30,8 +30,10 @@
 #include <haproxy/counters.h>
 #include <haproxy/dict-t.h>
 #include <haproxy/errors.h>
+#include <haproxy/event_hdl.h>
 #include <haproxy/global.h>
 #include <haproxy/guid.h>
+#include <haproxy/http.h>
 #include <haproxy/log.h>
 #include <haproxy/mailers.h>
 #include <haproxy/namespace.h>
@@ -46,6 +48,7 @@
 #include <haproxy/sample.h>
 #include <haproxy/sc_strm.h>
 #include <haproxy/server.h>
+#include <haproxy/stats-proxy.h>
 #include <haproxy/stats.h>
 #include <haproxy/ssl_sock.h>
 #include <haproxy/stconn.h>
@@ -54,9 +57,7 @@
 #include <haproxy/task.h>
 #include <haproxy/tcpcheck.h>
 #include <haproxy/time.h>
-#include <haproxy/tools.h>
 #include <haproxy/xxhash.h>
-#include <haproxy/event_hdl.h>
 
 static void srv_update_status(struct server *s, int type, int cause);
 static int srv_apply_lastaddr(struct server *srv, int *err_code);
@@ -76,12 +77,12 @@ struct srv_kw_list srv_keywords = {
 	.list = LIST_HEAD_INIT(srv_keywords.list)
 };
 
-__decl_thread(HA_SPINLOCK_T idle_conn_srv_lock);
-struct eb_root idle_conn_srv = EB_ROOT;
-struct task *idle_conn_task __read_mostly = NULL;
-struct mt_list servers_list = MT_LIST_HEAD_INIT(servers_list);
+struct eb_root idle_conn_srv[MAX_THREADS];
+struct task *idle_conn_task[MAX_THREADS] __read_mostly = {};
+struct list servers_to_init = LIST_HEAD_INIT(servers_to_init);
 static struct task *server_atomic_sync_task = NULL;
 static event_hdl_async_equeue server_atomic_sync_queue;
+static int srv_unresolvable_fqdn_warn;
 
 /* SERVER DELETE(n)->ADD global tracker:
  * This is meant to provide srv->rid (revision id) value.
@@ -551,17 +552,41 @@ static inline void srv_check_for_dup_dyncookie(struct server *s)
 	struct proxy *p = s->proxy;
 	struct server *tmpserv;
 
-	for (tmpserv = p->srv; tmpserv != NULL;
-	    tmpserv = tmpserv->next) {
+	/* no check for address-less servers */
+	if (s->addr.ss_family != AF_INET &&
+	    s->addr.ss_family != AF_INET6)
+		return;
+
+	/* address not configured => same */
+	if (!is_addr(&s->addr))
+		return;
+
+	list_for_each_entry(tmpserv, &p->servers, el_px) {
 		if (tmpserv == s)
 			continue;
 		if (tmpserv->next_admin & SRV_ADMF_FMAINT)
 			continue;
+
+		if (tmpserv->addr.ss_family != AF_INET &&
+		    tmpserv->addr.ss_family != AF_INET6)
+			continue;
+
+		if (!is_addr(&tmpserv->addr))
+			return;
+
+		/* servers with a similar address will produce a same cookie
+		 * and that is OK.
+		 */
+		if (ipcmp(&s->addr, &tmpserv->addr, 1) == 0)
+			continue;
+
 		if (tmpserv->cookie &&
 		    strcmp(tmpserv->cookie, s->cookie) == 0) {
-			ha_warning("We generated two equal cookies for two different servers.\n"
-				   "Please change the secret key for '%s'.\n",
-				   s->proxy->id);
+			ha_warning("We generated two equal cookies for two different servers in %s '%s' ('%s/%s' and '%s/%s').\n"
+			           "Please change the secret key for %s '%s'.\n",
+			           proxy_type_str(s->proxy), s->proxy->id,
+			           s->proxy->id, s->id, tmpserv->proxy->id, tmpserv->id,
+			           proxy_type_str(s->proxy), s->proxy->id);
 		}
 	}
 
@@ -960,6 +985,20 @@ static int srv_parse_error_limit(char **args, int *cur_arg,
 	}
 
 	return 0;
+}
+
+/* Reports incorrect position of "from" server keyword. */
+static int srv_parse_from(char **args, int *cur_arg,
+                          struct proxy *curproxy, struct server *newsrv, char **err)
+{
+	if (curproxy->mode == PR_MODE_PEERS) {
+		memprintf(err, "'%s' not supported in a peers section", args[*cur_arg]);
+	}
+	else {
+		memprintf(err, "'%s' is a positional keyword. It must be specified"
+		               " before any other server setting", args[*cur_arg]);
+	}
+	return ERR_ALERT | ERR_FATAL;
 }
 
 /* Parse the "guid" keyword */
@@ -1877,7 +1916,8 @@ static int srv_parse_source(char **args, int *cur_arg,
 			ha_alert("Server '%s': Out of memory (sport_range)\n", args[0]);
 			goto err;
 		}
-		for (i = 0; i < newsrv->conn_src.sport_range->size; i++)
+
+		for (i = 0; i < port_range_count(newsrv->conn_src.sport_range); i++)
 			newsrv->conn_src.sport_range->ports[i] = port_low + i;
 	}
 
@@ -2062,6 +2102,31 @@ static int srv_parse_tfo(char **args, int *cur_arg, struct proxy *px, struct ser
 	return 0;
 }
 
+/* parse the "http-hardening" server keyword */
+static int srv_parse_http_hardening(char **args, int *cur_arg, struct proxy *px, struct server *newsrv, char **err)
+{
+	struct http_hdng_prf *prf = NULL;
+	char *msg = NULL;
+
+	if (!*args[*cur_arg + 1]) {
+		memprintf(err, "'%s' : expects a profile name as argument", args[*cur_arg]);
+		return ERR_ALERT | ERR_FATAL;
+	}
+
+	/* "auto" sets/keeps the NULL, others must resolve */
+	if (strcmp(args[*cur_arg + 1], "auto") != 0) {
+		prf = http_hardening_resolve(args[*cur_arg + 1], &msg);
+		if (!prf) {
+			memprintf(err, "'%s' : %s", args[*cur_arg], msg);
+			free(msg);
+			return ERR_ALERT | ERR_FATAL;
+		}
+	}
+
+	newsrv->hdng_prf = prf;
+	return 0;
+}
+
 /* parse the "usesrc" server keyword */
 static int srv_parse_usesrc(char **args, int *cur_arg, struct proxy *px, struct server *newsrv, char **err)
 {
@@ -2094,9 +2159,15 @@ static int srv_parse_strict_maxconn(char **args, int *cur_arg, struct proxy *px,
 	return 0;
 }
 /* Returns 1 if the server has streams pointing to it, and 0 otherwise. */
-static int srv_has_streams(struct server *srv)
+static int srv_has_streams(const struct server *srv)
 {
-	return !!_HA_ATOMIC_LOAD(&srv->served);
+	int i;
+
+	for (i = 0; i < global.nbtgroups; i++) {
+		if (_HA_ATOMIC_LOAD(&srv->per_tgrp[i].nb_strm))
+			return 1;
+	}
+	return 0;
 }
 
 /* Shutdown all connections of a server. The caller must pass a termination
@@ -2130,9 +2201,10 @@ void srv_shutdown_backup_streams(struct proxy *px, int why)
 {
 	struct server *srv;
 
-	for (srv = px->srv; srv != NULL; srv = srv->next)
+	list_for_each_entry(srv, &px->servers, el_px) {
 		if (srv->flags & SRV_F_BACKUP)
 			srv_shutdown_streams(srv, why);
+	}
 }
 
 static void srv_append_op_chg_cause(struct buffer *msg, struct server *s, enum srv_op_st_chg_cause cause)
@@ -2388,7 +2460,7 @@ void srv_compute_all_admin_states(struct proxy *px)
 {
 	struct server *srv;
 
-	for (srv = px->srv; srv; srv = srv->next) {
+	list_for_each_entry(srv, &px->servers, el_px) {
 		if (srv->track)
 			continue;
 		srv_propagate_admin_state(srv);
@@ -2445,6 +2517,7 @@ static struct srv_kw_list srv_kws = { "ALL", { }, {
 	{ "disabled",             srv_parse_disabled,             0,  1,  1 }, /* Start the server in 'disabled' state */
 	{ "enabled",              srv_parse_enabled,              0,  1,  0 }, /* Start the server in 'enabled' state */
 	{ "error-limit",          srv_parse_error_limit,          1,  1,  1 }, /* Configure the consecutive count of check failures to consider a server on error */
+	{ "from",                 srv_parse_from,                 1,  1,  1 }, /* Not a real parser - prevent conflict with 'from' positional keyword */
 	{ "guid",                 srv_parse_guid,                 1,  0,  1 }, /* Set global unique ID of the server */
 	{ "ws",                   srv_parse_ws,                   1,  1,  1 }, /* websocket protocol */
 	{ "hash-key",             srv_parse_hash_key,             1,  1,  1 }, /* Configure how chash keys are computed */
@@ -2460,6 +2533,7 @@ static struct srv_kw_list srv_kws = { "ALL", { }, {
 	{ "minconn",              srv_parse_minconn,              1,  1,  1 }, /* Enable a dynamic maxconn limit */
 	{ "namespace",            srv_parse_namespace,            1,  1,  0 }, /* Namespace the server socket belongs to (if supported) */
 	{ "no-backup",            srv_parse_no_backup,            0,  1,  1 }, /* Flag as non-backup server */
+	{ "http-hardening",       srv_parse_http_hardening,       1,  1,  1 }, /* Set the HTTP hardening profile */
 	{ "no-send-proxy",        srv_parse_no_send_proxy,        0,  1,  1 }, /* Disable use of PROXY V1 protocol */
 	{ "no-send-proxy-v2",     srv_parse_no_send_proxy_v2,     0,  1,  1 }, /* Disable use of PROXY V2 protocol */
 	{ "no-tfo",               srv_parse_no_tfo,               0,  1,  1 }, /* Disable use of TCP Fast Open */
@@ -2670,6 +2744,7 @@ static int parse_srv_expr(char *str, struct sample_expr **out, struct proxy *px,
 		memprintf(err, "fetch method '%s' extracts information from '%s', "
 		          "none of which is available here.",
 		          str, sample_src_names(expr->fetch->use));
+		release_sample_expr(expr);
 		return ERR_ALERT | ERR_FATAL;
 	}
 
@@ -2703,7 +2778,7 @@ static void srv_conn_src_sport_range_cpy(struct server *srv, const struct server
 {
 	int range_sz;
 
-	range_sz = src->conn_src.sport_range->size;
+	range_sz = port_range_count(src->conn_src.sport_range);
 	if (range_sz > 0) {
 		srv->conn_src.sport_range = port_range_alloc_range(range_sz);
 		if (srv->conn_src.sport_range != NULL) {
@@ -2770,6 +2845,18 @@ static void srv_ssl_settings_cpy(struct server *srv, const struct server *src)
 		srv->ssl_ctx.verify_host = strdup(src->ssl_ctx.verify_host);
 	if (src->ssl_ctx.ciphers != NULL)
 		srv->ssl_ctx.ciphers = strdup(src->ssl_ctx.ciphers);
+#if defined(SSL_CTX_set1_curves_list)
+	if (src->ssl_ctx.curves != NULL)
+		srv->ssl_ctx.curves = strdup(src->ssl_ctx.curves);
+#endif
+#if defined(SSL_CTX_set1_sigalgs_list)
+	if (src->ssl_ctx.sigalgs != NULL)
+		srv->ssl_ctx.sigalgs = strdup(src->ssl_ctx.sigalgs);
+#endif
+#if defined(SSL_CTX_set1_client_sigalgs_list)
+	if (src->ssl_ctx.client_sigalgs != NULL)
+		srv->ssl_ctx.client_sigalgs = strdup(src->ssl_ctx.client_sigalgs);
+#endif
 	if (src->ssl_ctx.options)
 		srv->ssl_ctx.options = src->ssl_ctx.options;
 	if (src->ssl_ctx.methods.flags)
@@ -2879,17 +2966,22 @@ int srv_prepare_for_resolution(struct server *srv, const char *hostname)
  */
 void srv_settings_init(struct server *srv)
 {
+	/* Mark server as reset. A default-server will be purged on post parsing. */
+	srv->flags &= ~SRV_F_UMODIFIED;
+
 	srv->check.inter = DEF_CHKINTR;
 	srv->check.fastinter = 0;
 	srv->check.downinter = 0;
 	srv->check.rise = DEF_RISETIME;
 	srv->check.fall = DEF_FALLTIME;
 	srv->check.port = 0;
+	/* Automatically activate check-reuse-pool for rhttp@ servers. */
+	srv->check.reuse_pool = srv->flags & SRV_F_RHTTP ? 1 : 0;
 
 	srv->agent.inter = DEF_CHKINTR;
 	srv->agent.fastinter = 0;
 	srv->agent.downinter = 0;
-	srv->agent.rise = DEF_AGENT_RISETIME;
+	srv->agent.rise = srv->agent.health = DEF_AGENT_RISETIME;
 	srv->agent.fall = DEF_AGENT_FALLTIME;
 	srv->agent.port = 0;
 
@@ -2948,9 +3040,11 @@ void srv_settings_cpy(struct server *srv, const struct server *src, int srv_tmpl
 		srv->addr = src->addr;
 		srv->addr_type = src->addr_type;
 		srv->svc_port = src->svc_port;
+		srv->alt_proto = src->alt_proto;
 	}
 
 	srv->pp_opts = src->pp_opts;
+	srv->hdng_prf = src->hdng_prf;
 	if (src->rdr_pfx != NULL) {
 		srv->rdr_pfx = strdup(src->rdr_pfx);
 		srv->rdr_len = src->rdr_len;
@@ -2978,9 +3072,26 @@ void srv_settings_cpy(struct server *srv, const struct server *src, int srv_tmpl
 			srv->check.alpn_len = src->check.alpn_len;
 		}
 	}
+	if (src->check.tcpcheck && src->check.tcpcheck->healthcheck) {
+		struct tcpcheck *tcpcheck = NULL;
 
-	if (!(srv->flags & SRV_F_RHTTP))
-		srv->check.reuse_pool = src->check.reuse_pool;
+		tcpcheck = calloc(1, sizeof(*tcpcheck));
+		if (tcpcheck) {
+			LIST_INIT(&tcpcheck->preset_vars);
+			tcpcheck->healthcheck = strdup(src->check.tcpcheck->healthcheck);
+			if (tcpcheck->healthcheck == NULL)
+				ha_free(&tcpcheck);
+		}
+		if (tcpcheck)
+			srv->check.tcpcheck = tcpcheck;
+	}
+
+	/* For rHTTP check-reuse-pool is forcefully set. Duplicate the source
+	 * value in other cases as expected.
+	 */
+	srv->check.reuse_pool = srv->flags & SRV_F_RHTTP ?
+	                        1 : src->check.reuse_pool;
+
 	if (src->check.pool_conn_name)
 		srv->check.pool_conn_name = strdup(src->check.pool_conn_name);
 	/* Note: 'flags' field has potentially been already initialized. */
@@ -3117,10 +3228,9 @@ void srv_settings_cpy(struct server *srv, const struct server *src, int srv_tmpl
 	}
 }
 
-/* Allocates a server, attaches it to the global servers_list
- * and adds it to <proxy> server list. Before deleting the server with
- * srv_drop(), srv_detach() must be called to remove it from the parent
- * proxy list
+/* Allocates a server and adds it to <proxy> server list. Before deleting the
+ * server with srv_drop(), srv_detach() must be called to remove it from the
+ * parent proxy list
  *
  * Returns the server on success, otherwise NULL.
  */
@@ -3136,7 +3246,8 @@ struct server *new_server(struct proxy *proxy)
 
 	srv->obj_type = OBJ_TYPE_SERVER;
 	srv->proxy = proxy;
-	MT_LIST_APPEND(&servers_list, &srv->global_list);
+	LIST_APPEND(&proxy->servers, &srv->el_px);
+	LIST_INIT(&srv->el_alt);
 	LIST_INIT(&srv->srv_rec_item);
 	LIST_INIT(&srv->ip_rec_item);
 	LIST_INIT(&srv->pp_tlvs);
@@ -3166,25 +3277,11 @@ struct server *new_server(struct proxy *proxy)
 	HA_RWLOCK_INIT(&srv->ssl_ctx.lock);
 #endif
 
-	// add server to proxy list:
-	/* TODO use a double-linked list for px->srv */
-	if (!(proxy->flags & PR_FL_CHECKED) || !proxy->srv) {
-		/* they are linked backwards first during parsing
-		 * This will be restablished after parsing.
-		 */
-		srv->next = proxy->srv;
-		proxy->srv = srv;
-	}
-	else {
-		struct server *sv = proxy->srv;
-
-		// runtime, add the server at the end of the list
-		while (sv && sv->next)
-			sv = sv->next;
-		sv->next = srv;
-	}
-
 	HA_RWLOCK_INIT(&srv->path_params.param_lock);
+
+	LIST_INIT(&srv->el_alt);
+	if (global.mode & MODE_STARTING)
+		LIST_APPEND(&servers_to_init, &srv->el_alt);
 
 	return srv;
 }
@@ -3200,6 +3297,7 @@ void srv_free_params(struct server *srv)
 {
 	struct srv_pp_tlv_list *srv_tlv = NULL;
 
+	free(srv->id);
 	free(srv->cookie);
 	free(srv->rdr_pfx);
 	free(srv->hostname);
@@ -3221,10 +3319,9 @@ void srv_free_params(struct server *srv)
 	}
 	free(srv->tmpl_info.prefix);
 
+	/* QUIC servers are also updated here. */
 	if (xprt_get(XPRT_SSL) && xprt_get(XPRT_SSL)->destroy_srv)
 		xprt_get(XPRT_SSL)->destroy_srv(srv);
-	else if (xprt_get(XPRT_QUIC) && xprt_get(XPRT_QUIC)->destroy_srv)
-		xprt_get(XPRT_QUIC)->destroy_srv(srv);
 
 	while (!LIST_ISEMPTY(&srv->pp_tlvs)) {
 		srv_tlv = LIST_ELEM(srv->pp_tlvs.n, struct srv_pp_tlv_list *, list);
@@ -3233,6 +3330,7 @@ void srv_free_params(struct server *srv)
 		ha_free(&srv_tlv->fmt_string);
 		ha_free(&srv_tlv);
 	}
+	port_range_release(srv->conn_src.sport_range);
 }
 
 /* Deallocate a server <srv> and its member. <srv> must be allocated. For
@@ -3241,20 +3339,14 @@ void srv_free_params(struct server *srv)
  *
  * A general rule is to assume that proxy may already be freed, so cleanup checks
  * must not depend on the proxy
- *
- * As a convenience, <srv.next> is returned if srv is not NULL. It may be useful
- * when calling srv_drop on the list of servers.
  */
-struct server *srv_drop(struct server *srv)
+void srv_drop(struct server *srv)
 {
-	struct server *next = NULL;
 	struct proxy *px = NULL;
 	int i __maybe_unused;
 
 	if (!srv)
-		goto end;
-
-	next = srv->next;
+		return;
 
 	/* If srv was deleted, a proxy refcount must be dropped. */
 	if (srv->flags & SRV_F_DELETED)
@@ -3264,24 +3356,23 @@ struct server *srv_drop(struct server *srv)
 	 * server when reaching zero.
 	 */
 	if (HA_ATOMIC_SUB_FETCH(&srv->refcount, 1))
-		goto end;
+		return;
 
 	/* This BUG_ON() is invalid for now as server released on deinit will
 	 * trigger it as they are not properly removed from their tree.
+	 * This is even more relevant now, as we would need to check the
+	 * idle_node for each thread
 	 */
 	//BUG_ON(ceb_intree(&srv->addr_node) ||
 	//       srv->idle_node.node.leaf_p ||
 	//       srv->conf.id.node.leaf_p ||
 	//       ceb_intree(&srv->name_node));
 
-	guid_remove(&srv->guid);
-
 	if (srv->requeue_tasklet)
 		tasklet_kill(srv->requeue_tasklet);
 	task_destroy(srv->warmup);
 	task_destroy(srv->srvrq_check);
 
-	free(srv->id);
 #ifdef USE_QUIC
 	if (srv->per_thr) {
 		for (i = 0; i < global.nbthread; i++)
@@ -3294,15 +3385,11 @@ struct server *srv_drop(struct server *srv)
 
 	HA_SPIN_DESTROY(&srv->lock);
 
-	MT_LIST_DELETE(&srv->global_list);
 	event_hdl_sub_list_destroy(&srv->e_subs);
 
 	srv_free(&srv);
 
 	proxy_drop(px);
-
- end:
-	return next;
 }
 
 /* Remove a server <srv> from a tracking list if <srv> is tracking another
@@ -3361,22 +3448,13 @@ static int _srv_parse_tmpl_range(struct server *srv, const char *arg,
 	return 0;
 }
 
-/* Parse as much as possible such a range string argument: low[-high]
- * Set <nb_low> and <nb_high> values so that they may be reused by this loop
- * for(int i = nb_low; i <= nb_high; i++)... with nb_low >= 1.
- *
- * This function is first intended to be used through parse_server to
- * initialize a new server on startup.
- *
- * Fails if 'low' < 0 or 'high' is present and not higher than 'low'.
- * Returns 0 if succeeded, -1 if not.
+/* Generate a server ID from <prefix> and <nb>. Used for server-template.
+ * Returns a newly allocated string or NULL.
  */
-static inline void _srv_parse_set_id_from_prefix(struct server *srv,
-                                                 const char *prefix, int nb)
+static inline char *server_set_id_from_prefix(const char *prefix, int nb)
 {
 	chunk_printf(&trash, "%s%d", prefix, nb);
-	free(srv->id);
-	srv->id = strdup(trash.area);
+	return strdup(trash.area);
 }
 
 /* Parse the sni and pool-conn-name expressions. Returns 0 on success and non-zero on
@@ -3437,6 +3515,16 @@ int srv_configure_auto_sni(struct server *srv, int *err_code, char **err)
 	return 0;
 }
 
+/* Insert <srv> server into <px> proxy name tree. Caller must ensure the name
+ * is unique prior to this.
+ */
+static void _srv_register_name(struct server *srv, struct proxy *px)
+{
+	struct server *node __maybe_unused;
+	node = cebuis_item_insert(&px->conf.used_server_name, conf.name_node, id, srv);
+	BUG_ON(srv != node);
+}
+
 /* Initialize as much as possible servers from <srv> server template.
  * Note that a server template is a special server with
  * a few different parameters than a server which has
@@ -3445,23 +3533,41 @@ int srv_configure_auto_sni(struct server *srv, int *err_code, char **err)
  * This function is first intended to be used through parse_server to
  * initialize a new server on startup.
  *
- * Returns the number of servers successfully allocated,
- * 'srv' template included.
+ * A mask of errors is returned. ERR_FATAL is set if the parsing should be
+ * interrupted.
  */
 static int _srv_parse_tmpl_init(struct server *srv, struct proxy *px)
 {
-	int i;
-	struct server *newsrv;
+	int err_code = ERR_NONE, i = 0;
+	struct server *newsrv = NULL, *other;
+	char *msg = NULL;
 
 	/* Set the first server's ID. */
-	_srv_parse_set_id_from_prefix(srv, srv->tmpl_info.prefix, srv->tmpl_info.nb_low);
-	cebis_item_insert(&curproxy->conf.used_server_name, conf.name_node, id, srv);
+	srv->id = server_set_id_from_prefix(srv->tmpl_info.prefix,
+	                                    srv->tmpl_info.nb_low);
+	if (!srv->id) {
+		ha_alert("out of memory");
+		err_code = ERR_ALERT | ERR_ABORT;
+		goto out;
+	}
+
+	if ((other = server_find_by_name2(px, srv->id))) {
+		ha_alert("another server named '%s' was already defined at line %d, please use a distinct name.\n",
+		         srv->id, other->conf.line);
+		err_code |= ERR_ALERT | ERR_FATAL;
+		goto out;
+	}
+
+	_srv_register_name(srv, curproxy);
 
 	/* then create other servers from this one */
 	for (i = srv->tmpl_info.nb_low + 1; i <= srv->tmpl_info.nb_high; i++) {
 		newsrv = new_server(px);
-		if (!newsrv)
-			goto err;
+		if (!newsrv) {
+			ha_alert("out of memory.\n");
+			err_code = ERR_ALERT | ERR_ABORT;
+			goto out;
+		}
 
 		newsrv->conf.file = strdup(srv->conf.file);
 		newsrv->conf.line = srv->conf.line;
@@ -3469,31 +3575,36 @@ static int _srv_parse_tmpl_init(struct server *srv, struct proxy *px)
 		srv_settings_cpy(newsrv, srv, 1);
 		srv_prepare_for_resolution(newsrv, srv->hostname);
 
-	        if (server_parse_exprs(newsrv, px, NULL))
-			goto err;
+	        if ((err_code = server_parse_exprs(newsrv, px, &msg))) {
+			ha_alert("failed to parse auto SNI expression: %s", msg);
+			ha_free(&msg);
+			goto out;
+		}
 
 		/* append to list of servers available to receive an hostname */
 		if (newsrv->srvrq)
 			LIST_APPEND(&newsrv->srvrq->attached_servers, &newsrv->srv_rec_item);
 
 		/* Set this new server ID. */
-		_srv_parse_set_id_from_prefix(newsrv, srv->tmpl_info.prefix, i);
+		newsrv->id = server_set_id_from_prefix(srv->tmpl_info.prefix, i);
+		if (!newsrv->id) {
+			ha_alert("out of memory");
+			err_code = ERR_ALERT | ERR_ABORT;
+			goto out;
+		}
 
-		cebis_item_insert(&curproxy->conf.used_server_name, conf.name_node, id, newsrv);
+		if ((other = server_find_by_name2(px, newsrv->id))) {
+			ha_alert("another server named '%s' was already defined at line %d, please use a distinct name.\n",
+			         newsrv->id, other->conf.line);
+			err_code |= ERR_ALERT | ERR_FATAL;
+			goto out;
+		}
+
+		_srv_register_name(newsrv, curproxy);
 	}
 
-	return i - srv->tmpl_info.nb_low;
-
- err:
-	if (newsrv)  {
-		release_sample_expr(newsrv->ssl_ctx.sni);
-		free_check(&newsrv->agent);
-		free_check(&newsrv->check);
-		MT_LIST_DELETE(&newsrv->global_list);
-		srv_detach(newsrv);
-	}
-	srv_drop(newsrv);
-	return i - srv->tmpl_info.nb_low;
+ out:
+	return err_code;
 }
 
 /* Ensure server config will work with effective proxy mode
@@ -3520,9 +3631,15 @@ static int _srv_check_proxy_mode(struct server *srv, char postparse)
 		goto out;
 	}
 
-	if (srv->proxy->mode == PR_MODE_SYSLOG) {
+	if (srv->proxy->mode == PR_MODE_SYSLOG && !(srv->proxy->cap & PR_CAP_INT)) {
 		/* log backend server (belongs to proxy with mode log enabled):
-		 * perform some compatibility checks
+		 * perform some compatibility checks. Internal proxies (PR_CAP_INT,
+		 * e.g. a sink's forward_px backing a "ring" section) are excluded:
+		 * they are tagged PR_MODE_SYSLOG for type-awareness purposes only
+		 * (see 23e5f18b8) and are not real user-configured log backends,
+		 * so they may legitimately target a UNIX socket (e.g. to feed a
+		 * local "log-forward" section). They still go through the regular
+		 * STREAM-transport check below, in the "else" branch.
 		 */
 
 		/* supported address family types are:
@@ -3661,13 +3778,15 @@ static int _srv_parse_init(struct server **srv, char **args, int *cur_arg,
                            struct proxy *curproxy,
                            int parse_flags)
 {
-	struct server *newsrv = NULL;
+	struct server *newsrv = NULL, *other;
 	const char *err = NULL;
 	int err_code = 0;
 	char *fqdn = NULL;
 	int alt_proto = 0;
 	int tmpl_range_low = 0, tmpl_range_high = 0;
 	char *errmsg = NULL;
+	char *name = NULL;
+
 
 	*srv = NULL;
 
@@ -3736,14 +3855,29 @@ static int _srv_parse_init(struct server **srv, char **args, int *cur_arg,
 		if (parse_flags & SRV_PARSE_DYNAMIC)
 			newsrv->flags |= SRV_F_DYNAMIC;
 
-		/* Note: for a server template, its id is its prefix.
-		 * This is a temporary id which will be used for server allocations to come
-		 * after parsing.
-		 */
-		if (!(parse_flags & SRV_PARSE_TEMPLATE))
+		if (!(parse_flags & SRV_PARSE_TEMPLATE)) {
 			newsrv->id = strdup(args[1]);
-		else
+			if (!newsrv->id) {
+				ha_alert("out of memory.\n");
+				err_code |= ERR_ALERT | ERR_ABORT;
+				goto out;
+			}
+
+			if ((other = server_find_by_name2(curproxy, newsrv->id))) {
+				ha_alert("another server named '%s' was already defined at line %d, please use a distinct name.\n",
+				         args[1], other->conf.line);
+				err_code |= ERR_ALERT | ERR_FATAL;
+				goto out;
+			}
+		}
+		else {
 			newsrv->tmpl_info.prefix = strdup(args[1]);
+			if (!newsrv->tmpl_info.prefix) {
+				ha_alert("out of memory.\n");
+				err_code |= ERR_ALERT | ERR_ABORT;
+				goto out;
+			}
+		}
 
 		/* several ways to check the port component :
 		 *  - IP    => port=+0, relative (IPv4 only)
@@ -3773,7 +3907,9 @@ static int _srv_parse_init(struct server **srv, char **args, int *cur_arg,
 		if (srv_is_quic(newsrv)) {
 			/* TODO QUIC is currently incompatible with dynamic
 			 * backends deletion. Please fix this before removing
-			 * QUIC BE experimental status.
+			 * QUIC BE experimental status. When this is done,
+			 * ensures "hq-interop" remains gated behind the
+			 * experimental status.
 			 */
 			if (!experimental_directives_allowed) {
 				ha_alert("QUIC is experimental for server '%s',"
@@ -3782,10 +3918,6 @@ static int _srv_parse_init(struct server **srv, char **args, int *cur_arg,
 				err_code |= ERR_ALERT | ERR_FATAL;
 				goto out;
 			}
-
-			mark_tainted(TAINTED_CONFIG_EXP_KW_DECLARED);
-			newsrv->xprt = xprt_get(XPRT_QUIC);
-			quic_transport_params_init(&newsrv->quic_params, 0);
 		}
 #else
 		if (srv_is_quic(newsrv)) {
@@ -3804,8 +3936,6 @@ static int _srv_parse_init(struct server **srv, char **args, int *cur_arg,
 			}
 			else {
 				newsrv->flags |= SRV_F_RHTTP;
-				/* Automatically activate check-reuse-pool for rhttp@ servers. */
-				newsrv->check.reuse_pool = 1;
 			}
 		}
 
@@ -3816,14 +3946,34 @@ static int _srv_parse_init(struct server **srv, char **args, int *cur_arg,
 				if ((newsrv->srvrq = find_srvrq_by_name(fqdn, curproxy)) == NULL)
 					newsrv->srvrq = new_resolv_srvrq(newsrv, fqdn);
 				if (newsrv->srvrq == NULL) {
+					if (srv_unresolvable_fqdn_warn) {
+						ha_warning("%s %s/%s: invalid FQDN <%s>, skipping.\n",
+							   (parse_flags & SRV_PARSE_TEMPLATE) ? "server-template" : "server",
+							   curproxy->id,
+							   (parse_flags & SRV_PARSE_TEMPLATE) ? args[2] : args[1],
+							   fqdn);
+						(*cur_arg)++;
+						goto skip_addr;
+					}
 					err_code |= ERR_ALERT | ERR_FATAL;
 					goto out;
 				}
 				LIST_APPEND(&newsrv->srvrq->attached_servers, &newsrv->srv_rec_item);
 			}
 			else if (srv_prepare_for_resolution(newsrv, fqdn) == -1) {
-				ha_alert("Can't create DNS resolution for server '%s'\n",
-				         newsrv->id);
+				if (srv_unresolvable_fqdn_warn) {
+					ha_warning("%s %s/%s: invalid FQDN <%s>, skipping.\n",
+						   (parse_flags & SRV_PARSE_TEMPLATE) ? "server-template" : "server",
+						   curproxy->id,
+						   (parse_flags & SRV_PARSE_TEMPLATE) ? args[2] : args[1],
+						   fqdn);
+					(*cur_arg)++;
+					goto skip_addr;
+				}
+				ha_alert("Can't create DNS resolution for server '%s' ('%s'). If you have no control "
+				         "over the server's syntax and wish to start regardless of this error, please "
+				         "consider setting 'unresolvable-server-fqdn' to 'warn'.\n",
+				         newsrv->id, fqdn);
 				err_code |= ERR_ALERT | ERR_FATAL;
 				goto out;
 			}
@@ -3851,39 +4001,226 @@ static int _srv_parse_init(struct server **srv, char **args, int *cur_arg,
 
 		(*cur_arg)++;
  skip_addr:
-		if (!(parse_flags & SRV_PARSE_DYNAMIC)) {
-			/* Copy default server settings to new server */
-			srv_settings_cpy(newsrv, curproxy->defsrv, 0);
-		} else
-			srv_settings_init(newsrv);
 		HA_SPIN_INIT(&newsrv->lock);
 	}
 	else {
-		/* This is a "default-server" line. Let's make certain the
-		 * current proxy's default server exists, otherwise it's
-		 * time to allocate it now.
-		 */
-		newsrv = curproxy->defsrv;
+		/* Parse optional "name" default-server keyword. */
+		if (*args[1] && strcmp(args[1], "name") == 0) {
+			if (parse_flags & SRV_PARSE_IN_PEER_SECTION) {
+				ha_alert("named default-server are not supported in a peers section.\n");
+				err_code |= ERR_ALERT | ERR_FATAL;
+				goto out;
+			}
+
+			if (!*args[2]) {
+				ha_alert("default-server name: missing value.\n");
+				err_code |= ERR_ALERT | ERR_FATAL;
+				goto out;
+			}
+
+			*cur_arg = 3;
+			name = strdup(args[2]);
+			if (!name) {
+				ha_alert("out of memory.\n");
+				err_code |= ERR_ALERT | ERR_FATAL;
+				goto out;
+			}
+
+			/* Retrieve default-server by its name. */
+			newsrv = cebuis_item_lookup(&curproxy->defsrv_by_name,
+			                            conf.name_node, id, name,
+			                            struct server);
+			/* an existing default-server already owns its name */
+			if (newsrv)
+				ha_free(&name);
+		}
+		else {
+			/* unnamed default-server instance */
+			*cur_arg = 1;
+			newsrv = curproxy->defsrv;
+		}
+
 		if (!newsrv) {
+			/* Allocate non-existing yet default-server instance. */
+			struct server *srv_other;
+
+			if (name && (srv_other = server_find_by_name(curproxy, name))) {
+				ha_alert("default-server name '%s' conflicts with server defined at line %d.\n",
+				         name, srv_other->conf.line);
+				err_code |= ERR_ALERT | ERR_ABORT;
+				goto out;
+			}
+
 			newsrv = srv_alloc();
 			if (!newsrv) {
 				ha_alert("out of memory.\n");
 				err_code |= ERR_ALERT | ERR_ABORT;
 				goto out;
 			}
-			newsrv->id = "default-server";
+			newsrv->id = name;
 			srv_settings_init(newsrv);
-			curproxy->defsrv = newsrv;
+
+			if (newsrv->id) {
+				cebuis_item_insert(&curproxy->defsrv_by_name,
+				                   conf.name_node, id, newsrv);
+			}
+			else {
+				curproxy->defsrv = newsrv;
+			}
 		}
 		*srv = newsrv;
-		*cur_arg = 1;
 	}
 
 	free(fqdn);
 	return 0;
 
 out:
+	free(name);
 	free(fqdn);
+	return err_code;
+}
+
+/* Look up a server according to <sv_name> argument of the form [<be>/]<srv>.
+ * Both standard and default-server are searched. If the proxy is not
+ * specified, caller must set <curproxy> as a default value. If the server is
+ * not found, <msg> is allocated to indicate the failure reason.
+ *
+ * Returns the server instance or NULL if not found.
+ */
+static struct server *lookup_srv_be_arg(struct ist sv_name,
+                                        struct proxy *curproxy,
+                                        char **msg)
+{
+	struct server *srv;
+	struct ist be_name;
+	const char *be_name0;
+	struct proxy *px = curproxy;
+
+	if (istchr(sv_name, '/')) {
+		be_name = istsplit(&sv_name, '/');
+		be_name0 = ist0(be_name);
+
+		px = proxy_be_by_name(be_name0);
+		if (!px)
+			px = proxy_find_by_name(be_name0, PR_CAP_DEF, 0);
+		if (!px) {
+			memprintf(msg, "unknown backend or defaults '%s'", istptr(be_name));
+			return NULL;
+		}
+	}
+
+	if (!istlen(sv_name) || !px) {
+		memprintf(msg, "require <backend>/<server>");
+		return NULL;
+	}
+
+	srv = server_find_by_name2(px, istptr(sv_name));
+	if (!srv) {
+		memprintf(msg, "unknown server '%s' in backend '%s'",
+		          istptr(sv_name), px->id);
+	}
+
+	return srv;
+}
+
+/* Try to parse optional positional "from" keyword for <srv> server instance.
+ * The keyword is read from <args>. If found <cur_arg> is incremented to the
+ * next argument.
+ *
+ * On return, <from> will point to a server or default-instance from with
+ * settings must be copied. If NULL the server settings must be initialized to
+ * default clean values. If <from> points to <srv>, the caller must neither
+ * reinit or copy settings.
+ *
+ * A mask of errors is returned. ERR_FATAL is set on parsing error.
+ */
+static int _srv_parse_from(struct server *srv, char **args, int *cur_arg,
+                           struct proxy *curproxy, struct server **from,
+                           int parse_flags)
+{
+	int err_code = ERR_NONE;
+
+	if (strcmp(args[*cur_arg], "from") == 0) {
+		if (parse_flags & SRV_PARSE_IN_PEER_SECTION) {
+			ha_alert("'%s' not supported in a peers section.\n", args[*cur_arg]);
+			err_code |= ERR_FATAL | ERR_ALERT;
+			goto out;
+		}
+
+		if (!*args[*cur_arg + 1]) {
+			ha_alert("from: missing value.\n");
+			err_code |= ERR_FATAL | ERR_ALERT;
+			goto out;
+		}
+		else if (strcmp(args[*cur_arg + 1], "none") == 0) {
+			*from = NULL;
+		}
+		else if (strncmp(args[*cur_arg + 1], "be:", 3) == 0) {
+			struct ist be_name = istadv(ist(args[*cur_arg + 1]), 3);
+			struct proxy *px = curproxy;
+
+			if (istlen(be_name)) {
+				px = proxy_be_by_name(istptr(be_name));
+				if (!px)
+					px = proxy_find_by_name(istptr(be_name), PR_CAP_DEF, 0);
+				if (!px) {
+					ha_alert("from: unknown backend or defaults instance '%s'.\n",
+					         istptr(be_name));
+					err_code = ERR_ALERT | ERR_FATAL;
+					goto out;
+				}
+			}
+
+			*from = px->defsrv;
+		}
+		else if (strncmp(args[*cur_arg + 1], "srv:", 4) == 0) {
+			struct ist sv_name = istadv(ist(args[*cur_arg + 1]), 4);
+			char *errmsg = NULL;
+
+			*from = lookup_srv_be_arg(sv_name, curproxy, &errmsg);
+			if (!*from) {
+				ha_alert("from: %s.\n", errmsg);
+				ha_free(&errmsg);
+				err_code = ERR_ALERT | ERR_FATAL;
+				goto out;
+			}
+		}
+		else {
+			ha_alert("invalid '%s' value for 'from' keyword.\n", args[*cur_arg + 1]);
+			err_code |= ERR_FATAL | ERR_ALERT;
+			goto out;
+		}
+
+		*cur_arg += 2;
+
+		/* detect duplicate 'from' keyword usage. */
+		if (strcmp(args[*cur_arg], "from") == 0) {
+			ha_alert("'from' keyword can only be specified once.\n");
+			err_code |= ERR_FATAL | ERR_ALERT;
+			goto out;
+		}
+	}
+	else {
+		/* from keyword not used : fallback to the default behavior. */
+		if (parse_flags & SRV_PARSE_DEFAULT_SERVER) {
+			/* default-server can be defined on multiple lines with settings overriding.
+			 * In this case, caller do not have to reinit or copy the settings.
+			 */
+			*from = srv;
+		}
+		else if (!(parse_flags & SRV_PARSE_DYNAMIC)) {
+			/* Reuses the unnamed default-server in the same proxy
+			 * for servers declared in the configuration files.
+			 */
+			*from = curproxy->defsrv;
+		}
+		else {
+			/* Servers added at runtime to not inherit by default from the default-server. */
+			*from = NULL;
+		}
+	}
+
+ out:
 	return err_code;
 }
 
@@ -3897,7 +4234,7 @@ out:
  * A mask of errors is returned. ERR_FATAL is set if the parsing should be
  * interrupted.
  */
-static int _srv_parse_kw(struct server *srv, char **args, int *cur_arg,
+int _srv_parse_kw(struct server *srv, char **args, int *cur_arg,
                          struct proxy *curproxy,
                          int parse_flags)
 {
@@ -3967,6 +4304,7 @@ static int _srv_parse_finalize(char **args, int cur_arg,
                                int parse_flags)
 {
 	int ret;
+	int retval = 0;
 	char *errmsg = NULL;
 	struct srv_pp_tlv_list *srv_tlv = NULL;
 
@@ -4057,6 +4395,20 @@ static int _srv_parse_finalize(char **args, int cur_arg,
 		}
 	}
 
+	if (srv->use_ssl && (srv->ssl_ctx.options & SRV_SSL_O_PHA)) {
+		if (srv->ssl_ctx.alpn_str &&
+		     strcmp(srv->ssl_ctx.alpn_str, "\010http/1.1") != 0) {
+			ha_warning("Post Handshake Authentication can only be used "
+				   "with 'http/1.1' protocol (wrong 'alpn' value).\n");
+			retval |= ERR_WARN;
+		} else if (srv->mux_proto &&
+		     !isteq(srv->mux_proto->mux_proto, ist("h1"))) {
+			ha_warning("Post Handshake Authentication can only be used "
+				   "with 'http/1.1' protocol (wrong 'proto' value).\n");
+			retval |= ERR_WARN;
+		}
+	}
+
 	if (!(srv->proxy->cap & PR_CAP_LB)) {
 		/* No need to wait for effective proxy mode, it is already known:
 		 * Only general purpose user-declared proxies ("listen", "frontend", "backend")
@@ -4068,7 +4420,7 @@ static int _srv_parse_finalize(char **args, int cur_arg,
 
 	srv_lb_commit_status(srv);
 
-	return 0;
+	return retval;
 }
 
 int parse_server(const char *file, int linenum, char **args,
@@ -4076,6 +4428,7 @@ int parse_server(const char *file, int linenum, char **args,
                  int parse_flags)
 {
 	struct server *newsrv = NULL;
+	struct server *from = NULL;
 	int err_code = 0;
 
 	int cur_arg;
@@ -4100,9 +4453,18 @@ int parse_server(const char *file, int linenum, char **args,
 
 	err_code = _srv_parse_init(&newsrv, args, &cur_arg, curproxy,
 	                           parse_flags);
-
 	if (err_code & ERR_CODE)
 		goto out;
+
+	err_code = _srv_parse_from(newsrv, args, &cur_arg, curproxy, &from,
+	                           parse_flags);
+	if (err_code & ERR_FATAL)
+		goto out;
+
+	if (newsrv != from) {
+		/* This will copy <from> settings or init them if NULL. */
+		srv_settings_cpy(newsrv, from, 0);
+	}
 
 	if (!newsrv->conf.file) // note: do it only once for default-server
 		newsrv->conf.file = strdup(file);
@@ -4113,6 +4475,11 @@ int parse_server(const char *file, int linenum, char **args,
 		                         parse_flags);
 		if (err_code & ERR_FATAL)
 			goto out;
+
+		/* Mark server as modified by a keyword. Prevents a
+		 * default-server to be purged on post parsing.
+		 */
+		newsrv->flags |= SRV_F_UMODIFIED;
 	}
 
 	if (!(parse_flags & SRV_PARSE_DEFAULT_SERVER)) {
@@ -4122,10 +4489,12 @@ int parse_server(const char *file, int linenum, char **args,
 	}
 
 	if (parse_flags & SRV_PARSE_TEMPLATE) {
-		_srv_parse_tmpl_init(newsrv, curproxy);
+		err_code |= _srv_parse_tmpl_init(newsrv, curproxy);
+		if (err_code & ERR_FATAL)
+			goto out;
 	}
 	else if (!(parse_flags & SRV_PARSE_DEFAULT_SERVER)) {
-		cebis_item_insert(&curproxy->conf.used_server_name, conf.name_node, id, newsrv);
+		_srv_register_name(newsrv, curproxy);
 	}
 
 	/* If the server id is fixed, insert it in the proxy used_id tree.
@@ -4176,7 +4545,22 @@ struct server *server_find_by_name(struct proxy *px, const char *name)
 	if (!px)
 		return NULL;
 
-	return cebis_item_lookup(&px->conf.used_server_name, conf.name_node, id, name, struct server);
+	return cebuis_item_lookup(&px->conf.used_server_name, conf.name_node, id, name, struct server);
+}
+
+/* Equivalent to server_find_by_name() excepts it also lookup in the named
+ * default-server tree.
+ */
+struct server *server_find_by_name2(struct proxy *px, const char *name)
+{
+	struct server *srv;
+
+	srv = server_find_by_name(px, name);
+	if (srv)
+		return srv;
+
+	return cebuis_item_lookup(&px->defsrv_by_name, conf.name_node, id, name,
+	                          struct server);
 }
 
 /*
@@ -5181,7 +5565,7 @@ struct server *snr_check_ip_callback(struct server *srv, void *ip, unsigned char
 		return NULL;
 
 	be = srv->proxy;
-	for (tmpsrv = be->srv; tmpsrv; tmpsrv = tmpsrv->next) {
+	list_for_each_entry(tmpsrv, &be->servers, el_px) {
 		/* we found the current server is the same, ignore it */
 		if (srv == tmpsrv)
 			continue;
@@ -5440,23 +5824,19 @@ int srv_init_addr(void)
 	struct proxy *curproxy;
 	int return_code = 0;
 
-	curproxy = proxies_list;
-	while (curproxy) {
+	list_for_each_entry(curproxy, &main_proxies, el) {
 		struct server *srv;
 
 		/* servers are in backend only */
 		if (!(curproxy->cap & PR_CAP_BE) || (curproxy->flags & (PR_FL_DISABLED|PR_FL_STOPPED)))
-			goto srv_init_addr_next;
+			continue;
 
-		for (srv = curproxy->srv; srv; srv = srv->next) {
+		list_for_each_entry(srv, &curproxy->servers, el_px) {
 			set_usermsgs_ctx(srv->conf.file, srv->conf.line, &srv->obj_type);
 			if (srv->hostname || srv->srvrq)
 				return_code |= srv_iterate_initaddr(srv);
 			reset_usermsgs_ctx();
 		}
-
- srv_init_addr_next:
-		curproxy = curproxy->next;
 	}
 
 	return return_code;
@@ -5504,39 +5884,189 @@ const char *srv_update_fqdn(struct server *server, const char *fqdn, const char 
 	return msg->area;
 }
 
-
-/* Expects to find a backend and a server in <arg> under the form <backend>/<server>,
- * and returns the pointer to the server. Otherwise, display adequate error messages
- * on the CLI, sets the CLI's state to CLI_ST_PRINT and returns NULL. This is only
- * used for CLI commands requiring a server name.
- * Important: the <arg> is modified to remove the '/'.
+/* Rename a server at runtime. This function handles all precondition checks,
+ * tree re-indexing under thread_isolate(), and event publication.
+ *
+ * The caller must NOT hold any lock — this function uses thread_isolate()
+ * internally for tree manipulation.
+ *
+ * Preconditions enforced:
+ *   - server must be administratively in maintenance
+ *   - new name must not conflict with an existing server in the backend
+ *   - new name must be syntactically valid (invalid_char() rules, non-empty,
+ *     fits in event data name field)
+ *   - server must not have SRV_F_NAME_REFD set: this covers servers whose
+ *     name is referenced statically in the running configuration
+ *     ('use-server' rules, 'track' chains, sample-fetch ARGT_SRV
+ *     arguments). Renaming such a server would leave the config text
+ *     inconsistent with the running state. Note that sample fetches with
+ *     ARGT_SRV arguments are resolved to pointers at config-check time and
+ *     are flagged via SRV_F_NAME_REFD by the arg resolver.
+ *
+ * Returns NULL on success, or a pointer to a static/trash error message
+ * string on failure. On success, a ha_notice() is emitted and the
+ * EVENT_HDL_SUB_SERVER_NAME event is published.
  */
-struct server *cli_find_server(struct appctx *appctx, char *arg)
+static const char *srv_update_server_name(struct server *srv, const char *new_name)
+{
+	struct proxy *be = srv->proxy;
+	char *old_name;
+	char *dup;
+	const char *err;
+
+	/* validate name syntax: must be non-empty, valid chars, not too long */
+	if (!*new_name)
+		return "Require a server name.\n";
+
+	err = invalid_char(new_name);
+	if (err)
+		return "Server name contains invalid characters.\n";
+
+	if (strlen(new_name) >= sizeof(((struct event_hdl_cb_data_server_name *)0)->safe.new_name))
+		return "Server name too long.\n";
+
+	/* server must be administratively down (in maintenance) */
+	if (!(srv->cur_admin & SRV_ADMF_MAINT))
+		return "Server must be in maintenance mode to be renamed (set server <b>/<s> state maint).\n";
+
+	/* reject if the server's name is statically referenced in the running
+	 * config ('use-server' rules, 'track' chains, sample-fetch ARGT_SRV
+	 * arguments): renaming would leave the running state inconsistent with
+	 * the configuration text.
+	 */
+	if (srv->flags & SRV_F_NAME_REFD)
+		return "Cannot rename: server's name is statically referenced (use-server, track, or sample argument).\n";
+
+	/* same name is a no-op success */
+	if (strcmp(srv->id, new_name) == 0)
+		return NULL;
+
+	/* allocate new name before taking isolation */
+	dup = strdup(new_name);
+	if (!dup)
+		return "Out of memory allocating new server name.\n";
+
+	/* tree manipulation requires thread isolation (same pattern as
+	 * add/del server). This is rare enough that the cost is acceptable.
+	 */
+	thread_isolate();
+
+	/* re-check for name conflict under isolation — another rename or
+	 * add server could have raced before we isolated.
+	 */
+	if (server_find_by_name2(be, new_name)) {
+		thread_release();
+		free(dup);
+		return "A server with the same name already exists in this backend.\n";
+	}
+
+	/* --- point of no return --- */
+
+	old_name = srv->id;
+
+	/* re-index in the name tree */
+	cebuis_item_delete(&be->conf.used_server_name, conf.name_node, id, srv);
+	srv->id = dup;
+	_srv_register_name(srv, be);
+
+	/* publish rename event with both old and new names */
+	{
+		struct event_hdl_cb_data_server_name cb_data;
+
+		_srv_event_hdl_prepare(&cb_data.server, srv, 1);
+		snprintf(cb_data.safe.old_name, sizeof(cb_data.safe.old_name), "%s", old_name);
+		snprintf(cb_data.safe.new_name, sizeof(cb_data.safe.new_name), "%s", new_name);
+		_srv_event_hdl_publish(EVENT_HDL_SUB_SERVER_NAME, cb_data, srv);
+	}
+
+	/* Emit the rename notice while old_name is still valid. */
+	ha_notice("Server %s/%s renamed from '%s'.\n", be->id, srv->id, old_name);
+
+	/* The old name string is no longer reachable from any structure: the
+	 * tree has been re-indexed and srv->id now points at the new copy.
+	 * Sample consumers retrieve srv->id via smp_fetch_srv_name and act on
+	 * it within the current task (ACL evaluation, log format expansion,
+	 * etc.), without retaining the raw pointer across wake-ups, so it is
+	 * safe to release the old name immediately under thread isolation.
+	 */
+	free(old_name);
+
+	thread_release();
+
+	return NULL;
+}
+
+/* Parses <arg> as the form 'backend'/'server' and update output parameters
+ * <bename> and <svname> with the extracted values. In case the argument is
+ * malformed, <msg> will point to the error description.
+ *
+ * Note that <arg> input string is modified as '/' separator is blanked.
+ *
+ * Returns 0 on success, non-zero if argument is malformed.
+ */
+int parse_be_srv(char *arg, const char **bename, const char **svname,
+                 const char **msg)
+{
+	struct ist ist_be, ist_sv = ist(arg);
+
+	ist_be = istsplit(&ist_sv, '/');
+	if (!istlen(ist_sv)) {
+		*msg = "Require 'backend/server'.\n";
+		return 1;
+	}
+
+	*bename = ist0(ist_be);
+	*svname = ist0(ist_sv);
+	return 0;
+}
+
+/* Lookup a server instance named <svname> in proxy named <bename>. If the
+ * server is not found, <msg> will point to the error description.
+ *
+ * Returns the found server or NULL.
+ */
+struct server *find_be_srv(const char *bename, const char *svname,
+                           const char **msg)
 {
 	struct proxy *px;
 	struct server *sv;
-	struct ist be_name, sv_name = ist(arg);
 
-	be_name = istsplit(&sv_name, '/');
-	if (!istlen(sv_name)) {
-		cli_err(appctx, "Require 'backend/server'.\n");
+	if (!(px = proxy_be_by_name(bename))) {
+		*msg = "No such backend.\n";
 		return NULL;
 	}
-
-	if (!(px = proxy_be_by_name(ist0(be_name)))) {
-		cli_err(appctx, "No such backend.\n");
-		return NULL;
-	}
-	if (!(sv = server_find(px, ist0(sv_name)))) {
-		cli_err(appctx, "No such server.\n");
+	if (!(sv = server_find(px, svname))) {
+		*msg = "No such server.\n";
 		return NULL;
 	}
 
 	if (px->flags & (PR_FL_DISABLED|PR_FL_STOPPED)) {
-		cli_err(appctx, "Proxy is disabled.\n");
+		*msg = "Proxy is disabled.\n";
 		return NULL;
 	}
 
+	return sv;
+}
+
+/* High-level server parsing function for server lookup using <arg> argument of
+ * the form 'backend'/'server'. As an extra convenience, error message is
+ * printed on CLI output if argument is malformed or server instance not found.
+ *
+ * Returns the found server or NULL.
+ */
+struct server *cli_find_server(struct appctx *appctx, char *arg)
+{
+	struct server *sv;
+	const char *bename, *svname, *msg;
+
+	if (parse_be_srv(arg, &bename, &svname, &msg)) {
+		cli_err(appctx, msg);
+		return NULL;
+	}
+
+	sv = find_be_srv(bename, svname, &msg);
+	if (!sv)
+		cli_err(appctx, msg);
 	return sv;
 }
 
@@ -5764,11 +6294,26 @@ static int cli_parse_set_server(char **args, char *payload, struct appctx *appct
 #else
 		cli_msg(appctx, LOG_NOTICE, "server ssl setting not supported.\n");
 #endif
-	} else {
+	}
+	else if (strcmp(args[3], "name") == 0) {
+		if (!*args[4]) {
+			cli_err(appctx, "set server <b>/<s> name requires a new name.\n");
+			goto out;
+		}
+		/* srv_update_server_name() handles its own locking via
+		 * thread_isolate(), so do NOT hold the server lock here.
+		 */
+		warning = srv_update_server_name(sv, args[4]);
+		if (warning)
+			cli_err(appctx, warning);
+		else
+			cli_msg(appctx, LOG_NOTICE, "Server name updated.\n");
+	}
+	else {
 		cli_err(appctx,
 			"usage: set server <backend>/<server> "
 			"addr | agent | agent-addr | agent-port | agent-send | "
-			"check-addr | check-port | fqdn | health | ssl | "
+			"check-addr | check-port | fqdn | health | name | ssl | "
 			"state | weight\n");
 	}
  out:
@@ -6115,6 +6660,7 @@ static int srv_init_per_thr(struct server *srv)
 		srv->per_thr[i].idle_conns = NULL;
 		srv->per_thr[i].safe_conns = NULL;
 		srv->per_thr[i].avail_conns = NULL;
+		srv->per_thr[i].srv = srv;
 		MT_LIST_INIT(&srv->per_thr[i].sess_conns);
 		MT_LIST_INIT(&srv->per_thr[i].streams);
 
@@ -6203,10 +6749,9 @@ static int cli_parse_add_server(char **args, char *payload, struct appctx *appct
 {
 	struct add_srv_ctx *ctx = applet_reserve_svcctx(appctx, sizeof(*ctx));
 	struct proxy *be;
-	struct server *srv;
+	struct server *srv, *from = NULL;
 	char *be_name, *sv_name, *errmsg;
 	int errcode, argc;
-	int next_id;
 	const int parse_flags = SRV_PARSE_DYNAMIC|SRV_PARSE_PARSE_ADDR;
 
 	usermsgs_clr("CLI");
@@ -6257,7 +6802,7 @@ static int cli_parse_add_server(char **args, char *payload, struct appctx *appct
 	/*
 	 * If a server with the same name is found, reject the new one.
 	 */
-	if (server_find(be, sv_name)) {
+	if (server_find_by_name2(be, sv_name)) {
 		thread_release();
 		cli_err(appctx, "Already exists a server with the same name in backend.\n");
 		return 1;
@@ -6267,6 +6812,11 @@ static int cli_parse_add_server(char **args, char *payload, struct appctx *appct
 	errcode = _srv_parse_init(&srv, args, &argc, be, parse_flags);
 	if (errcode)
 		goto out;
+
+	errcode = _srv_parse_from(srv, args, &argc, be, &from, parse_flags);
+	if (errcode)
+		goto out;
+	srv_settings_cpy(srv, from, 0);
 
 	while (*args[argc]) {
 		errcode = _srv_parse_kw(srv, args, &argc, be, parse_flags);
@@ -6326,12 +6876,9 @@ static int cli_parse_add_server(char **args, char *payload, struct appctx *appct
 
 	if (srv->use_ssl == 1 || (srv->check.tcpcheck->flags & TCPCHK_FL_USE_SSL) ||
 	    srv->check.use_ssl == 1) {
+		/* QUIC servers are also updated here. */
 		if (xprt_get(XPRT_SSL) && xprt_get(XPRT_SSL)->prepare_srv) {
 			if (xprt_get(XPRT_SSL)->prepare_srv(srv))
-				goto out;
-		}
-		else if (xprt_get(XPRT_QUIC) && xprt_get(XPRT_QUIC)->prepare_srv) {
-			if (xprt_get(XPRT_QUIC)->prepare_srv(srv))
 				goto out;
 		}
 	}
@@ -6373,6 +6920,20 @@ static int cli_parse_add_server(char **args, char *payload, struct appctx *appct
 	if (errcode)
 		goto out;
 
+	/* Generate the server ID if not manually specified. This must be
+	 * performed before the server queuing in LB tree (srv_alloc_lb()).
+	 * Proxy tree ID insertion though is only done when all fallible
+	 * operation are completed.
+	 */
+	if (!srv->puid) {
+		srv->puid = server_get_next_id(be, be->conf.first_unused_id ? be->conf.first_unused_id : 1);
+		if (!srv->puid) {
+			ha_alert("Cannot attach server : no id left in proxy\n");
+			goto out;
+		}
+		be->conf.first_unused_id = srv->puid;
+	}
+
 	if (!srv_alloc_lb(srv, be)) {
 		ha_alert("Failed to initialize load-balancing data.\n");
 		goto out;
@@ -6392,20 +6953,14 @@ static int cli_parse_add_server(char **args, char *payload, struct appctx *appct
 	if (errcode)
 		goto out;
 
-	/* generate the server id if not manually specified */
-	if (!srv->puid) {
-		next_id = server_get_next_id(be, 1);
-		if (!next_id) {
-			ha_alert("Cannot attach server : no id left in proxy\n");
-			goto out;
-		}
-
-		srv->puid = next_id;
-	}
+	/* All fallible operations completed, the server can now be made visible. */
 
 	/* insert the server in the backend trees */
 	server_index_id(be, srv);
-	cebis_item_insert(&be->conf.used_server_name, conf.name_node, id, srv);
+	if (be->conf.first_unused_id == srv->puid)
+		be->conf.first_unused_id = srv->puid + 1;
+
+	_srv_register_name(srv, be);
 	/* addr_key could be NULL if FQDN resolution is postponed (ie: add server from cli) */
 	if (srv->addr_key)
 		cebuis_item_insert(&be->used_server_addr, addr_node, addr_key, srv);
@@ -6482,19 +7037,40 @@ out:
 	return 1;
 }
 
-/* Check if the server <bename>/<svname> exists and is ready for being deleted.
- * This means that the server is in maintenance with no streams attached to it,
- * no queue and no used idle conns. This is not supposed to change during all
- * the maintenance phase (except for force-persist etc, which are not covered).
- * Both <bename> and <svname> must be valid strings. If pb/ps are not null,
- * upon success, the pointer to the backend and server respectively will be put
- * there. If pm is not null, a pointer to an error/success message is returned
- * there (possibly NULL if nothing to say). Returned values:
- *  >0 if OK
- *   0 if not yet (should wait if it can)
- *  <0 if not possible
+/* Returns true if <srv> can be considered as active, i.e. there is active,
+ * pending and/or idle connections on it. Connections scheduled for purging are
+ * still accounted there.
  */
-int srv_check_for_deletion(const char *bename, const char *svname, struct proxy **pb, struct server **ps, const char **pm)
+int srv_in_use(const struct server *srv)
+{
+	return !!(_HA_ATOMIC_LOAD(&srv->curr_used_conns) ||
+	          _HA_ATOMIC_LOAD(&srv->queueslength) || srv_has_streams(srv) ||
+	          _HA_ATOMIC_LOAD(&srv->curr_idle_conns) || _HA_ATOMIC_LOAD(&srv->curr_sess_idle_conns));
+}
+
+/* Checks if the server <bename>/<svname> exists and is ready for being
+ * deleted. This means that the server is in maintenance with no streams
+ * attached to it, no queue and no used idle conns. This is not supposed to
+ * change during all the maintenance phase (except for force-persist etc, which
+ * are not covered). Both <bename> and <svname> must be valid strings.
+ *
+ * Input parameter <del_mode> indicates if the server deletion should be
+ * conducted immediately or could be performed in background. In the latter
+ * case, maintenance mode is set on the server if needed, instead of rejecting
+ * the deletion.
+ *
+ * If <pb>/<ps> are not null,
+ * upon success, the pointer to the backend and server respectively will be put
+ * there. If <pm> is not null, a pointer to an error/success message is returned
+ * there (possibly NULL if nothing to say).
+ *
+ * Returns a positive value if server can be deleted. If not possible, 0 is
+ * returned if removal is temporarily blocked. A negative value is used if
+ * removal is blocked indefinitely due to its configuration or that it requires
+ * an administrative interaction.
+ */
+int srv_check_for_deletion(const char *bename, const char *svname, enum pr_del_mode del_mode,
+                           struct proxy **pb, struct server **ps, const char **pm)
 {
 	struct server *srv = NULL;
 	struct proxy *be = NULL;
@@ -6514,7 +7090,7 @@ int srv_check_for_deletion(const char *bename, const char *svname, struct proxy 
 		goto leave;
 	}
 
-	if (srv->flags & SRV_F_NON_PURGEABLE) {
+	if (srv->flags & (SRV_F_NON_PURGEABLE | SRV_F_NAME_REFD)) {
 		msg = "This server cannot be removed at runtime due to other configuration elements pointing to it.";
 		goto leave;
 	}
@@ -6524,19 +7100,20 @@ int srv_check_for_deletion(const char *bename, const char *svname, struct proxy 
 	 * lbprm.ops->set_server_status_down).
 	 */
 	if (!(srv->cur_admin & SRV_ADMF_MAINT)) {
-		msg = "Only servers in maintenance mode can be deleted.";
-		goto leave;
+		if (del_mode == PR_DEL_MODE_SYNC) {
+			msg = "Only servers in maintenance mode can be deleted.";
+			goto leave;
+		}
+
+		/* Automatically set server in maintenance for background deletion. */
+		srv_adm_set_maint(srv);
 	}
 
 	/* Second, conditions that may change over time */
 	ret = 0;
 
-	/* Ensure that there is no active/pending/idle connection on the server.
-	 * Note that idle conns scheduled for purging are still accounted in idle counter.
-	 */
-	if (_HA_ATOMIC_LOAD(&srv->curr_used_conns) ||
-	    _HA_ATOMIC_LOAD(&srv->queueslength) || srv_has_streams(srv) ||
-	    _HA_ATOMIC_LOAD(&srv->curr_idle_conns) || _HA_ATOMIC_LOAD(&srv->curr_sess_idle_conns)) {
+	/* Ensure that there is no active/pending/idle connection on the server. */
+	if (srv_in_use(srv)) {
 		msg = "Server still has connections attached to it, cannot remove it.";
 		goto leave;
 	}
@@ -6553,44 +7130,28 @@ leave:
 	return ret;
 }
 
-/* Parse a "del server" command
- * Returns 0 if the server has been successfully initialized, 1 on failure.
+/* Removes <srv> server from its various attach points in other objects, most
+ * notably in its parent proxy and global trees. This liberates the server name
+ * slot in the proxy and the global GUID value which can be reused by a newly
+ * added instance. This also schedules deletion of any active check and
+ * agent-check.
+ *
+ * This operation is mandatory prior the runtime removal of a server. Once
+ * detached, the server is flagged for deletion and the associated event is
+ * published. The server instance will be finally freed when its refcount
+ * reaches zero.
+ *
+ * This function cannot fail. This operation is not thread-safe and must only
+ * be called under thread isolation.
  */
-static int cli_parse_delete_server(char **args, char *payload, struct appctx *appctx, void *private)
+void srv_unregister(struct server *srv)
 {
-	struct proxy *be;
-	struct server *srv;
-	struct ist be_name, sv_name;
+	struct server *next;
 	struct watcher *srv_watch;
-	const char *msg;
-	int ret;
+	int i;
 
-	if (!cli_has_level(appctx, ACCESS_LVL_ADMIN))
-		return 1;
-
-	++args;
-
-	/* The proxy servers list is currently not protected by a lock so this
-	 * requires thread isolation. In addition, any place referencing the
-	 * server about to be deleted would be unsafe after our operation, so
-	 * we must be certain to be alone so that no other thread has even
-	 * started to grab a temporary reference to this server.
-	 */
-	thread_isolate_full();
-
-	sv_name = ist(args[1]);
-	be_name = istsplit(&sv_name, '/');
-	if (!istlen(sv_name)) {
-		cli_err(appctx, "Require 'backend/server'.\n");
-		goto out;
-	}
-
-	ret = srv_check_for_deletion(ist0(be_name), ist0(sv_name), &be, &srv, &msg);
-	if (ret <= 0) {
-		/* failure (recoverable or not) */
-		cli_err(appctx, msg);
-		goto out;
-	}
+	/* Only servers in maintenance can be deleted at runtime. */
+	BUG_ON(!(srv->cur_admin & SRV_ADMF_MAINT));
 
 	/* removing cannot fail anymore when we reach this:
 	 * publishing EVENT_HDL_SUB_SERVER_DEL
@@ -6610,16 +7171,15 @@ static int cli_parse_delete_server(char **args, char *payload, struct appctx *ap
 	if (srv->proxy->lbprm.ops && srv->proxy->lbprm.ops->server_deinit)
 		srv->proxy->lbprm.ops->server_deinit(srv);
 
+	/* reattach all currently present watchers to the next proxy server */
+	next = proxy_next_server(srv);
+	BUG_ON(next && next->flags & SRV_F_DELETED);
 	while (!MT_LIST_ISEMPTY(&srv->watcher_list)) {
 		srv_watch = MT_LIST_NEXT(&srv->watcher_list, struct watcher *, el);
-		BUG_ON(srv->next && srv->next->flags & SRV_F_DELETED);
-		watcher_next(srv_watch, srv->next);
+		watcher_next(srv_watch, next);
 	}
 
-	/* detach the server from the proxy linked list
-	 * The proxy servers list is currently not protected by a lock, so this
-	 * requires thread_isolate/release.
-	 */
+	/* detach the server from the proxy linked list */
 	srv_detach(srv);
 
 	/* Mark the server as being deleted (ie removed from its proxy list)
@@ -6632,17 +7192,60 @@ static int cli_parse_delete_server(char **args, char *payload, struct appctx *ap
 	/* Inc proxy refcount until the server is finally freed. */
 	proxy_take(srv->proxy);
 
-	/* remove srv from addr_node tree */
-	ceb32_item_delete(&be->conf.used_server_id, conf.puid_node, puid, srv);
-	cebis_item_delete(&be->conf.used_server_name, conf.name_node, id, srv);
-	cebuis_item_delete(&be->used_server_addr, addr_node, addr_key, srv);
+	/* remove srv from proxy trees (IDs, names and addresses) */
+	if (srv->puid < srv->proxy->conf.first_unused_id)
+		srv->proxy->conf.first_unused_id = srv->puid; // search from there for next add.
+	ceb32_item_delete(&srv->proxy->conf.used_server_id, conf.puid_node, puid, srv);
+	cebuis_item_delete(&srv->proxy->conf.used_server_name, conf.name_node, id, srv);
+	cebuis_item_delete(&srv->proxy->used_server_addr, addr_node, addr_key, srv);
 
-	/* remove srv from idle_node tree for idle conn cleanup */
-	eb32_delete(&srv->idle_node);
+	/* remove srv from global GUID tree */
+	guid_remove(&srv->guid);
+
+	/* remove srv from global tree for idle conn cleanup */
+	for (i = 0; i < global.nbthread; ++i)
+		eb32_delete(&srv->per_thr[i].idle_node);
 
 	/* set LSB bit (odd bit) for reuse_cnt */
 	srv_id_reuse_cnt |= 1;
+}
 
+/* Parse a "del server" command
+ * Returns 0 if the server has been successfully initialized, 1 on failure.
+ */
+static int cli_parse_delete_server(char **args, char *payload, struct appctx *appctx, void *private)
+{
+	struct proxy *be;
+	struct server *srv;
+	const char *be_name, *sv_name, *msg;
+	int ret;
+
+	if (!cli_has_level(appctx, ACCESS_LVL_ADMIN))
+		return 1;
+
+	++args;
+
+	/* The proxy servers list is currently not protected by a lock so this
+	 * requires thread isolation. In addition, any place referencing the
+	 * server about to be deleted would be unsafe after our operation, so
+	 * we must be certain to be alone so that no other thread has even
+	 * started to grab a temporary reference to this server.
+	 */
+	thread_isolate_full();
+
+	if (parse_be_srv(args[1], &be_name, &sv_name, &msg)) {
+		cli_err(appctx, msg);
+		goto out;
+	}
+
+	ret = srv_check_for_deletion(be_name, sv_name, PR_DEL_MODE_SYNC, &be, &srv, &msg);
+	if (ret <= 0) {
+		/* failure (recoverable or not) */
+		cli_err(appctx, msg);
+		goto out;
+	}
+
+	srv_unregister(srv);
 	thread_release();
 
 	ha_notice("Server deleted.\n");
@@ -6656,6 +7259,236 @@ out:
 	return 1;
 }
 
+/* Parser for "purge server" CLI command. Always return 1. */
+static int cli_parse_purge_server(char **args, char *payload, struct appctx *appctx, void *private)
+{
+	struct proxy *be;
+	struct server *srv;
+	const char *be_name, *sv_name, *msg;
+	int ret;
+
+	if (!cli_has_level(appctx, ACCESS_LVL_ADMIN))
+		return 1;
+
+	++args;
+
+	thread_isolate_full();
+
+	if (parse_be_srv(args[1], &be_name, &sv_name, &msg)) {
+		cli_err(appctx, msg);
+		goto out;
+	}
+
+	ret = srv_check_for_deletion(be_name, sv_name, PR_DEL_MODE_ASYNC, &be, &srv, &msg);
+	if (ret < 0) {
+		/* Unremovable server, cancel purge. */
+		cli_err(appctx, msg);
+		goto out;
+	}
+
+	if (!ret) {
+		/* Cannot remove server yet, schedule purging. */
+		if (!LIST_INLIST(&srv->el_alt))
+			LIST_APPEND(&be->servers_purge, &srv->el_alt);
+		srv->flags |= SRV_F_TO_PURGE;
+
+		if (!tick_isset(be->purge_task->expire))
+			be->purge_task->expire = tick_add(now_ms, 50);
+		task_queue(be->purge_task);
+		ha_notice("Server '%s/%s' flagged for deletion.\n", be->id, srv->id);
+		cli_msg(appctx, LOG_INFO, "Server scheduled for purge.\n");
+	}
+	else {
+		srv_unregister(srv);
+		ha_notice("Server %s/%s deleted.\n", be->id, srv->id);
+		cli_msg(appctx, LOG_INFO, "Server deleted.\n");
+		srv_drop(srv);
+	}
+
+ out:
+	thread_release();
+	return 1;
+}
+
+struct purge_all_servers_ctx {
+	char *bename;
+
+	struct server *srv;
+	struct watcher srv_watch;
+
+	int c0, c1, c2;
+};
+
+/* Parser for "purge all servers" CLI command. Prepare context for performing
+ * the required task in a dedicated handler.
+ *
+ * Returns 0 in normal cases to let the handler run, or 1 for an invalid
+ * argument.
+ */
+static int cli_parse_purge_all_servers(char **args, char *payload, struct appctx *appctx, void *private)
+{
+	struct purge_all_servers_ctx *ctx = applet_reserve_svcctx(appctx, sizeof(*ctx));
+	struct proxy *be;
+
+	if (!cli_has_level(appctx, ACCESS_LVL_ADMIN))
+		return 1;
+
+	if (!*args[3])
+		return cli_err(appctx, "A backend name is expected.\n");
+
+	be = proxy_be_by_name(args[3]);
+	if (!be)
+		return cli_err(appctx, "No such backend.\n");
+
+	ctx->bename = strdup(args[3]);
+	if (!ctx->bename)
+		return cli_err(appctx, "Out of memory.\n");
+
+	watcher_init(&ctx->srv_watch, &ctx->srv,
+	             offsetof(struct server, watcher_list));
+	watcher_attach(&ctx->srv_watch, proxy_first_server(be));
+
+	return 0;
+}
+
+/* Handler for "purge all servers" CLI command. Only runs over a fixed number
+ * of servers with yield in between.
+ *
+ * Returns 1 when all work is performed or 0 on yield.
+ */
+static int cli_io_handler_purge_all_server(struct appctx *appctx)
+{
+	struct purge_all_servers_ctx *ctx = applet_reserve_svcctx(appctx, sizeof(*ctx));
+	struct proxy *be;
+	struct server *srv;
+	/* constant for max iterations before yield */
+	int ret, max_iter = 50;
+
+	chunk_reset(&trash);
+
+	thread_isolate_full();
+
+	be = proxy_be_by_name(ctx->bename);
+	if (!be) {
+		chunk_printf(&trash, "Command interrupted by backend deletion.\n");
+		ret = 1;
+		goto out;
+	}
+
+	while ((srv = ctx->srv)) {
+		if (!max_iter) {
+			applet_have_more_data(appctx);
+			ret = 0;
+			goto out;
+		}
+
+		if (srv->flags & (SRV_F_NON_PURGEABLE | SRV_F_NAME_REFD)) {
+			++ctx->c2;
+		}
+		else {
+			if (!(srv->cur_admin & SRV_ADMF_MAINT))
+				srv_adm_set_maint(srv);
+
+			if (srv_in_use(srv)) {
+				if (!LIST_INLIST(&srv->el_alt))
+					LIST_APPEND(&be->servers_purge, &srv->el_alt);
+				srv->flags |= SRV_F_TO_PURGE;
+				ha_notice("Server '%s/%s' flagged for deletion.\n", be->id, srv->id);
+				++ctx->c1;
+			}
+			else {
+				srv_unregister(srv);
+				ha_notice("Server '%s/%s' deleted.\n", be->id, srv->id);
+				srv_drop(srv);
+				++ctx->c0;
+				srv = NULL;
+			}
+		}
+
+		--max_iter;
+
+		/* if srv_unregister() has been performed, watcher is already updated to next server */
+		if (srv)
+			watcher_next(&ctx->srv_watch, proxy_next_server(srv));
+	}
+
+	if (ctx->c1) {
+		if (!tick_isset(be->purge_task->expire))
+			be->purge_task->expire = tick_add(now_ms, 50);
+		task_queue(be->purge_task);
+	}
+
+	chunk_printf(&trash, "Servers backend iteration performed: "
+	                     "%d removed, %d scheduled, %d skipped.\n",
+	                     ctx->c0, ctx->c1, ctx->c2);
+	ret = 1;
+
+ out:
+	if (ret)
+		applet_putchk(appctx, &trash);
+	thread_release();
+	return ret;
+}
+
+static void cli_release_purge_all_servers(struct appctx *appctx)
+{
+	struct purge_all_servers_ctx *ctx = applet_reserve_svcctx(appctx, sizeof(*ctx));
+	ha_free(&ctx->bename);
+	watcher_detach(&ctx->srv_watch);
+}
+
+/* Reset the statistics counters of a single server, invoked from the
+ * "clear counters server <backend>/<server> [force]" CLI command (dispatched
+ * by cli_parse_clear_counters() in stats.c, since "clear counters" is a
+ * two-word keyword that would otherwise shadow a three-word variant).
+ *
+ * The command is not gated by the server's administrative state: like
+ * "clear counters" / "clear counters all", it only zeroes counter values
+ * and does not touch the server object or its runtime state, so it is safe
+ * to issue on a live server (a concurrent counter increment races on a
+ * value exactly as it already does for "clear counters all"). This is
+ * useful when a server slot is being reused to represent a different
+ * logical entity (e.g. a different Kubernetes pod occupying the same slot
+ * after a rename) and per-entity counter attribution is required.
+ *
+ * When the server's counters are registered in a shared-memory stats file
+ * object (COUNTERS_SHARED_F_LOCAL not set), clearing them breaks the
+ * monotonicity that monitoring tools consuming the shared stats rely on,
+ * and affects every process attached to the object. Such a clear is
+ * therefore refused unless <force> is set.
+ *
+ * <arg> is the "<backend>/<server>" argument. Always returns 1 (the CLI
+ * parser convention for "message emitted, stop"); success or error is
+ * reported to <appctx>.
+ */
+int cli_clear_counters_server(struct appctx *appctx, char *arg, int force)
+{
+	struct server *sv;
+
+	sv = cli_find_server(appctx, arg);
+	if (!sv)
+		return 1;
+
+	if (!force && !(sv->counters.shared.flags & COUNTERS_SHARED_F_LOCAL)) {
+		cli_err(appctx,
+		        "Server counters are stored in a shared-memory stats "
+		        "file; clearing them breaks monotonicity for monitoring "
+		        "tools and affects all attached processes. Append 'force' "
+		        "to clear anyway.\n");
+		return 1;
+	}
+
+	HA_SPIN_LOCK(SERVER_LOCK, &sv->lock);
+
+	counters_be_reset(&sv->counters);
+	srv_stats_clear_extra_counters(sv);
+
+	HA_SPIN_UNLOCK(SERVER_LOCK, &sv->lock);
+
+	cli_msg(appctx, LOG_NOTICE, "Server counters cleared.\n");
+	return 1;
+}
+
 /* register cli keywords */
 static struct cli_kw_list cli_kws = {{ },{
 	{ { "disable", "agent",  NULL },         "disable agent                           : disable agent checks",                                        cli_parse_disable_agent, NULL },
@@ -6665,11 +7498,13 @@ static struct cli_kw_list cli_kws = {{ },{
 	{ { "enable", "health",  NULL },         "enable health                           : enable health checks",                                        cli_parse_enable_health, NULL },
 	{ { "enable", "server",  NULL },         "enable server  (DEPRECATED)             : enable a disabled server (use 'set server' instead)",         cli_parse_enable_server, NULL },
 	{ { "set", "maxconn", "server",  NULL }, "set maxconn server <bk>/<srv>           : change a server's maxconn setting",                           cli_parse_set_maxconn_server, NULL },
-	{ { "set", "server", NULL },             "set server <bk>/<srv> [opts]            : change a server's state, weight, address or ssl",             cli_parse_set_server },
+	{ { "set", "server", NULL },             "set server <bk>/<srv> [opts]            : change a server's state, weight, address, name or ssl",       cli_parse_set_server },
 	{ { "get", "weight", NULL },             "get weight <bk>/<srv>                   : report a server's current weight",                            cli_parse_get_weight },
 	{ { "set", "weight", NULL },             "set weight <bk>/<srv>  (DEPRECATED)     : change a server's weight (use 'set server' instead)",         cli_parse_set_weight },
 	{ { "add", "server", NULL },             "add server <bk>/<srv>                   : create a new server",                                         cli_parse_add_server, cli_io_handler_add_server },
-	{ { "del", "server", NULL },             "del server <bk>/<srv>                   : remove a dynamically added server",                           cli_parse_delete_server, NULL },
+	{ { "del", "server", NULL },             "del server <bk>/<srv>                   : remove a server",                                             cli_parse_delete_server, NULL },
+	{ { "purge", "server", NULL },           "purge server <bk>/<srv>                 : remove on background a server",                               cli_parse_purge_server, NULL },
+	{ { "purge", "all", "servers", NULL },   "purge all servers <bk>                  : remove all servers from a backend",                           cli_parse_purge_all_servers, cli_io_handler_purge_all_server, cli_release_purge_all_servers },
 	{{},}
 }};
 
@@ -6764,7 +7599,11 @@ int srv_apply_track(struct server *srv, struct proxy *curproxy)
 	srv->track = strack;
 	srv->tracknext = strack->trackers;
 	strack->trackers = srv;
-	strack->flags |= SRV_F_NON_PURGEABLE;
+	strack->flags |= SRV_F_NAME_REFD;
+
+	/* Cancel background deletion on tracked server if activated. */
+	if (srv->flags & SRV_F_DYNAMIC)
+		srv_cancel_purge(strack);
 
 	ha_free(&srv->trackit);
 
@@ -7531,20 +8370,16 @@ int srv_add_to_idle_list(struct server *srv, struct connection *conn, int is_saf
 		HA_SPIN_UNLOCK(IDLE_CONNS_LOCK, &idle_conns[tid].idle_conns_lock);
 		_HA_ATOMIC_INC(&srv->curr_idle_thr[tid]);
 
-		if (HA_ATOMIC_LOAD(&srv->idle_node.node.leaf_p) == NULL) {
-			HA_SPIN_LOCK(OTHER_LOCK, &idle_conn_srv_lock);
-			if (_HA_ATOMIC_LOAD(&srv->idle_node.node.leaf_p) == NULL) {
-				srv->idle_node.key = tick_add(srv->pool_purge_delay,
+		if (srv->per_thr[tid].idle_node.node.leaf_p == NULL) {
+			srv->per_thr[tid].idle_node.key = tick_add(srv->pool_purge_delay,
 				                              now_ms);
-				eb32_insert(&idle_conn_srv, &srv->idle_node);
-				if (!task_in_wq(idle_conn_task) && !
-				    task_in_rq(idle_conn_task)) {
-					task_schedule(idle_conn_task,
-					              srv->idle_node.key);
-				}
-				BUG_ON_STRESS(!mt_list_isempty(&conn->toremove_list));
+			eb32_insert(&idle_conn_srv[tid], &srv->per_thr[tid].idle_node);
+			if (!task_in_wq(idle_conn_task[tid]) &&
+			    !task_in_rq(idle_conn_task[tid])) {
+				task_schedule(idle_conn_task[tid],
+				              srv->per_thr[tid].idle_node.key);
 			}
-			HA_SPIN_UNLOCK(OTHER_LOCK, &idle_conn_srv_lock);
+			BUG_ON_STRESS(!mt_list_isempty(&conn->toremove_list));
 		}
 		return 1;
 	}
@@ -7566,24 +8401,26 @@ struct task *srv_cleanup_idle_conns(struct task *task, void *context, unsigned i
 {
 	struct server *srv;
 	struct eb32_node *eb;
-	int i;
 	unsigned int next_wakeup;
+	int mytid = tid;
 
 	next_wakeup = TICK_ETERNITY;
-	HA_SPIN_LOCK(OTHER_LOCK, &idle_conn_srv_lock);
 	while (1) {
+		struct srv_per_thread *per_thr;
 		int exceed_conns;
 		int to_kill;
 		int curr_idle;
+		int max_conn;
+		int removed;
 
-		eb = eb32_lookup_ge(&idle_conn_srv, now_ms - TIMER_LOOK_BACK);
+		eb = eb32_lookup_ge(&idle_conn_srv[mytid], now_ms - TIMER_LOOK_BACK);
 		if (!eb) {
 			/* we might have reached the end of the tree, typically because
 			 * <now_ms> is in the first half and we're first scanning the last
 			* half. Let's loop back to the beginning of the tree now.
 			*/
 
-			eb = eb32_first(&idle_conn_srv);
+			eb = eb32_first(&idle_conn_srv[mytid]);
 			if (likely(!eb))
 				break;
 		}
@@ -7592,7 +8429,8 @@ struct task *srv_cleanup_idle_conns(struct task *task, void *context, unsigned i
 			next_wakeup = eb->key;
 			break;
 		}
-		srv = eb32_entry(eb, struct server, idle_node);
+		per_thr = eb32_entry(eb, struct srv_per_thread, idle_node);
+		srv = per_thr->srv;
 
 		/* Calculate how many idle connections we want to kill :
 		 * we want to remove half the difference between the total
@@ -7605,47 +8443,41 @@ struct task *srv_cleanup_idle_conns(struct task *task, void *context, unsigned i
 		exceed_conns = srv->curr_used_conns + curr_idle - MAX(srv->max_used_conns, srv->est_need_conns);
 		exceed_conns = to_kill = exceed_conns / 2 + (exceed_conns & 1);
 
-		srv->est_need_conns = (srv->est_need_conns + srv->max_used_conns) / 2;
+		/*
+		 * It is acceptable not to lock anything before modifying
+		 * est_need_conns and max_used_conns, even if multiple threads
+		 * are running that task at the same time, we don't need a
+		 * very high precision here, it will converge over time.
+		 */
+		HA_ATOMIC_STORE(&srv->est_need_conns, (srv->est_need_conns + srv->max_used_conns) / 2);
 		if (srv->est_need_conns < srv->max_used_conns)
-			srv->est_need_conns = srv->max_used_conns;
+			HA_ATOMIC_STORE(&srv->est_need_conns, srv->max_used_conns);
 
 		HA_ATOMIC_STORE(&srv->max_used_conns, srv->curr_used_conns);
 
 		if (exceed_conns <= 0)
 			goto remove;
 
-		/* check all threads starting with ours */
-		for (i = tid;;) {
-			int max_conn;
-			int removed;
+		max_conn = (exceed_conns * srv->curr_idle_thr[mytid]) / curr_idle + 1;
 
-			max_conn = (exceed_conns * srv->curr_idle_thr[i]) /
-			           curr_idle + 1;
+		HA_SPIN_LOCK(IDLE_CONNS_LOCK, &idle_conns[mytid].idle_conns_lock);
+		removed = srv_migrate_conns_to_remove(srv, mytid, max_conn);
+		HA_SPIN_UNLOCK(IDLE_CONNS_LOCK, &idle_conns[mytid].idle_conns_lock);
 
-			HA_SPIN_LOCK(IDLE_CONNS_LOCK, &idle_conns[i].idle_conns_lock);
-			removed = srv_migrate_conns_to_remove(srv, i, max_conn);
-			HA_SPIN_UNLOCK(IDLE_CONNS_LOCK, &idle_conns[i].idle_conns_lock);
-
-			if (removed)
-				task_wakeup(idle_conns[i].cleanup_task, TASK_WOKEN_OTHER);
-
-			if ((i = ((i + 1 == global.nbthread) ? 0 : i + 1)) == tid)
-				break;
-		}
+		if (removed)
+			task_wakeup(idle_conns[mytid].cleanup_task, TASK_WOKEN_OTHER);
 remove:
-		eb32_delete(&srv->idle_node);
+		eb32_delete(&srv->per_thr[mytid].idle_node);
 
-		if (srv->curr_idle_conns) {
+		if (!LIST_ISEMPTY(&srv->per_thr[mytid].idle_conn_list)) {
 			/* There are still more idle connections, add the
 			 * server back in the tree.
 			 */
-			srv->idle_node.key = tick_add(srv->pool_purge_delay, now_ms);
-			eb32_insert(&idle_conn_srv, &srv->idle_node);
-			next_wakeup = tick_first(next_wakeup, srv->idle_node.key);
+			srv->per_thr[mytid].idle_node.key = tick_add(srv->pool_purge_delay, now_ms);
+			eb32_insert(&idle_conn_srv[mytid], &srv->per_thr[mytid].idle_node);
+			next_wakeup = tick_first(next_wakeup, srv->per_thr[mytid].idle_node.key);
 		}
 	}
-	HA_SPIN_UNLOCK(OTHER_LOCK, &idle_conn_srv_lock);
-
 	task->expire = next_wakeup;
 	return task;
 }
@@ -7675,7 +8507,15 @@ static void srv_close_idle_conns(struct server *srv)
 		for (cleaned_tree = conn_trees; *cleaned_tree; ++cleaned_tree) {
 			while ((conn = ceb64_item_first(*cleaned_tree, hash_node.node,
 							hash_node.key, struct connection))) {
-				if (conn->ctrl->ctrl_close)
+				/*
+				 * Make sure we only close our own fds. If the
+				 * connection was owned by another thread group,
+				 * it should be closed already as all those
+				 * threads exited already.
+				 */
+				if (conn->ctrl->ctrl_close &&
+				    (!(global.tune.options & GTUNE_NO_TG_FD_SHARING) ||
+				     ha_thread_info[i].tgid == tgid))
 					conn->ctrl->ctrl_close(conn);
 				conn_delete_from_tree(conn, i);
 			}
@@ -7709,6 +8549,25 @@ static int cfg_parse_idle_pool_shared(char **args, int section_type, struct prox
 	return 0;
 }
 
+/* config parser for global "unresolvable-server-fqdn" */
+static int cfg_parse_unres_srv_fqdn(char **args, int section_type, struct proxy *curpx,
+                                    const struct proxy *defpx, const char *file, int line,
+                                    char **err)
+{
+	if (too_many_args(1, args, err, NULL))
+		return -1;
+
+	if (strcmp(args[1], "warn") == 0)
+		srv_unresolvable_fqdn_warn = 1;
+	else if (strcmp(args[1], "fail") == 0)
+		srv_unresolvable_fqdn_warn = 0;
+	else {
+		memprintf(err, "'%s' expects either 'warn' or 'fail'", args[0]);
+		return -1;
+	}
+	return 0;
+}
+
 /* config parser for global "tune.pool-{low,high}-fd-ratio" */
 static int cfg_parse_pool_fd_ratio(char **args, int section_type, struct proxy *curpx,
                                    const struct proxy *defpx, const char *file, int line,
@@ -7736,6 +8595,7 @@ static int cfg_parse_pool_fd_ratio(char **args, int section_type, struct proxy *
 
 /* config keyword parsers */
 static struct cfg_kw_list cfg_kws = {ILH, {
+	{ CFG_GLOBAL, "unresolvable-server-fqdn",    cfg_parse_unres_srv_fqdn },
 	{ CFG_GLOBAL, "tune.idle-pool.shared",       cfg_parse_idle_pool_shared },
 	{ CFG_GLOBAL, "tune.pool-high-fd-ratio",     cfg_parse_pool_fd_ratio },
 	{ CFG_GLOBAL, "tune.pool-low-fd-ratio",      cfg_parse_pool_fd_ratio },

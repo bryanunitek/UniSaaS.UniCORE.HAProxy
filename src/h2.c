@@ -252,17 +252,11 @@ static struct htx_sl *h2_prepare_htx_reqline(uint32_t fields, struct ist *phdr, 
 	else {
 		/* usual schemes with or without authority, use origin form */
 		uri = phdr[H2_PHDR_IDX_PATH];
-		if (fields & H2_PHDR_FND_AUTH)
-			flags |= HTX_SL_F_HAS_AUTHORITY;
 	}
 
 	/* The method is a non-empty token (RFC7231#4.1) */
-	if (!meth_sl.len)
-		goto fail;
-	for (i = 0; i < meth_sl.len; i++) {
-		if (!HTTP_IS_TOKEN(meth_sl.ptr[i]))
-			htx->flags |= HTX_FL_PARSING_ERROR;
-	}
+	if (!istlen(meth_sl) || http_method_has_forbidden_char(meth_sl))
+		htx->flags |= HTX_FL_PARSING_ERROR;
 
 	/* make sure the final URI isn't empty. Note that 7540#8.1.2.3 states
 	 * that :path must not be empty.
@@ -287,6 +281,26 @@ static struct htx_sl *h2_prepare_htx_reqline(uint32_t fields, struct ist *phdr, 
 		*msgf |= H2_MSGF_BODYLESS_RSP;
 		flags |= HTX_SL_F_BODYLESS_RESP;
 	}
+
+	/* reject-advanced-methods allows to reject methods that are not among:
+	 * HEAD/GET/POST/PUT/OPTIONS/DELETE/PATCH/QUERY. CONNECT is only
+	 * accepted as extended CONNECT (e.g. WebSocket).
+	 */
+	if (unlikely((meth == HTTP_METH_CONNECT && !(*msgf & H2_MSGF_EXT_CONNECT)) ||
+	             meth == HTTP_METH_TRACE ||
+	             (meth == HTTP_METH_OTHER &&
+	              (meth_sl.len != 5 || (memcmp(meth_sl.ptr, "PATCH", 5) != 0 && memcmp(meth_sl.ptr, "QUERY", 5) != 0)))) &&
+	    http_harden(HTTP_HRD_REJ_ADV_METH))
+		goto fail;
+
+	/* reject-unexpected-request-payload: reject payload on methods which
+	 * don't have defined semantics for this.
+	 */
+	if ((*msgf & H2_MSGF_BODY) &&
+	    (meth == HTTP_METH_GET     || meth == HTTP_METH_HEAD    || meth == HTTP_METH_DELETE ||
+	     meth == HTTP_METH_OPTIONS || meth == HTTP_METH_CONNECT || meth == HTTP_METH_TRACE) &&
+	    http_harden(HTTP_HRD_REJ_UNEXP_REQ_PLD))
+		goto fail;
 
 	sl = htx_add_stline(htx, HTX_BLK_REQ_SL, flags, meth_sl, uri, ist("HTTP/2.0"));
 	if (!sl)
@@ -324,9 +338,10 @@ static struct htx_sl *h2_prepare_htx_reqline(uint32_t fields, struct ist *phdr, 
  */
 int h2_make_htx_request(struct http_hdr *list, struct htx *htx, unsigned int *msgf, unsigned long long *body_len, int relaxed)
 {
-	struct htx_blk *tailblk = htx_get_tail_blk(htx);
+	uint32_t data_ofs = htx->data; /* used to rollback on error */
 	struct ist phdr_val[H2_PHDR_NUM_ENTRIES];
 	uint32_t fields; /* bit mask of H2_PHDR_FND_* */
+	int host_cnt = 0;
 	uint32_t idx;
 	int ck, lck; /* cookie index and last cookie index */
 	int phdr;
@@ -354,22 +369,25 @@ int h2_make_htx_request(struct http_hdr *list, struct htx *htx, unsigned int *ms
 			 */
 			phdr = h2_str_to_phdr(list[idx].n);
 
-			for (i = !!phdr; i < list[idx].n.len; i++)
+			for (i = !!phdr; i < list[idx].n.len; i++) {
 				if ((uint8_t)(list[idx].n.ptr[i] - 'A') <= 'Z' - 'A' || !HTTP_IS_TOKEN(list[idx].n.ptr[i]))
 					goto fail;
+				if (list[idx].n.ptr[i] == '_' && http_harden(HTTP_HRD_REJ_USCORE_HDR_NAM))
+					goto fail;
+			}
 		}
 
 		/* RFC7540#10.3: intermediaries forwarding to HTTP/1 must take care of
 		 * rejecting NUL, CR and LF characters. For :path we reject all CTL
 		 * chars, spaces, and '#'.
 		 */
-		if (phdr == H2_PHDR_IDX_PATH && !relaxed) {
+		if (phdr == H2_PHDR_IDX_PATH &&
+		    !(relaxed && (global.acc_hreq_vio & (1U << HTTP_VIO_URL_FRAG)))) { /* !fragment-in-url */
 			ctl = ist_find_range(list[idx].v, 0, '#');
 			if (unlikely(ctl) && http_path_has_forbidden_char(list[idx].v, ctl))
 				goto fail;
 		} else {
-			ctl = ist_find_ctl(list[idx].v);
-			if (unlikely(ctl) && http_header_has_forbidden_char(list[idx].v, ctl))
+			if (http_header_has_forbidden_char(list[idx].v, istptr(list[idx].v)))
 				goto fail;
 		}
 
@@ -395,6 +413,26 @@ int h2_make_htx_request(struct http_hdr *list, struct htx *htx, unsigned int *ms
 		}
 
 		/* regular header field in (name,value) */
+
+		/* we may have to delete headers with underscores in their
+		 * names. These ones are already marked as found when not
+		 * rejected so we can avoid a costly lookup in normal times.
+		 */
+		if (unlikely(http_hdng_chk.found & HTTP_HRD_REJ_USCORE_HDR_NAM) &&
+		    istlen(istfind(list[idx].n, '_')) && http_harden(HTTP_HRD_DEL_USCORE_HDR_NAM)) {
+			/* skip it, so it won't be added */
+			continue;
+		}
+
+		/* we may have to delete unregistered header names (X-) */
+		if (unlikely((http_hdng_chk.rules & HTTP_HRD_DEL_UNREG_HDR) &&
+			     (list[idx].n.len > 1 && list[idx].n.ptr[1] == '-' &&
+			      (list[idx].n.ptr[0] == 'x' || list[idx].n.ptr[0] == 'X'))) &&
+		    http_harden(HTTP_HRD_DEL_UNREG_HDR)) {
+			/* skip it, so it won't be added */
+			continue;
+		}
+
 		if (unlikely(!(fields & H2_PHDR_FND_NONE))) {
 			/* no more pseudo-headers, time to build the request line */
 			sl = h2_prepare_htx_reqline(fields, phdr_val, htx, msgf);
@@ -417,9 +455,14 @@ int h2_make_htx_request(struct http_hdr *list, struct htx *htx, unsigned int *ms
 		}
 
 		if (isteq(list[idx].n, ist("host"))) {
-			/* skip duplicates */
-			if (fields & H2_PHDR_FND_HOST)
+			host_cnt++;
+			/* skip duplicates, including real host from :authority */
+			if (fields & H2_PHDR_FND_HOST) {
+				/* check hardening, don't count :authority as a dup */
+				if (host_cnt > 1 && http_harden(HTTP_HRD_REJ_DUP_HOST_HDR))
+					goto fail;
 				continue;
+			}
 
 			fields |= H2_PHDR_FND_HOST;
 			if (http_authority_has_forbidden_char(list[idx].v))
@@ -485,14 +528,21 @@ int h2_make_htx_request(struct http_hdr *list, struct htx *htx, unsigned int *ms
 	    (*msgf & H2_MSGF_BODY_TUNNEL)) {
 		/* Request without body or tunnel requested */
 		sl_flags |= HTX_SL_F_BODYLESS;
-		if (*msgf & H2_MSGF_BODY_TUNNEL)
-		    htx->flags |= HTX_FL_EOM;
 	}
 
 	if (*msgf & H2_MSGF_EXT_CONNECT) {
 		/* Consider "h2c" / "h2" as invalid protocol value for Extended CONNECT. */
 		if (isteqi(phdr_val[H2_PHDR_IDX_PROT], ist("h2c")) ||
 		    isteqi(phdr_val[H2_PHDR_IDX_PROT], ist("h2"))) {
+			goto fail;
+		}
+
+		if (!isteqi(phdr_val[H2_PHDR_IDX_PROT], ist("websocket")) &&
+		    !isteqi(phdr_val[H2_PHDR_IDX_PROT], ist("webtransport")) &&
+		    http_harden(HTTP_HRD_REJ_UNEXP_REQ_UPG)) {
+			/* neither websocket nor h2c nor n2 nor webtransport,
+			 * and hardening enabled => reject.
+			 */
 			goto fail;
 		}
 
@@ -531,6 +581,9 @@ int h2_make_htx_request(struct http_hdr *list, struct htx *htx, unsigned int *ms
 	if (!htx_add_endof(htx, HTX_BLK_EOH))
 		goto fail;
 
+	if (*msgf & H2_MSGF_BODY_TUNNEL)
+		htx_set_eom(htx);
+
 	/* proceed to scheme-based normalization on target-URI */
 	if (fields & H2_PHDR_FND_SCHM)
 		http_scheme_based_normalize(htx);
@@ -539,7 +592,12 @@ int h2_make_htx_request(struct http_hdr *list, struct htx *htx, unsigned int *ms
 	return ret;
 
  fail:
-	htx_truncate_blk(htx, tailblk);
+	/* Rollback the partial conversion. Note that a pointer on the tail
+	 * block cannot be used for this because it encodes a block position
+	 * and adding blocks may compact the block table, so rely on the
+	 * amount of data that was present on entry instead.
+	 */
+	htx_truncate(htx, data_ofs);
 	return -1;
 }
 
@@ -644,7 +702,7 @@ static struct htx_sl *h2_prepare_htx_stsline(uint32_t fields, struct ist *phdr, 
  */
 int h2_make_htx_response(struct http_hdr *list, struct htx *htx, unsigned int *msgf, unsigned long long *body_len, char *upgrade_protocol)
 {
-	struct htx_blk *tailblk = htx_get_tail_blk(htx);
+	uint32_t data_ofs = htx->data; /* used to rollback on error */
 	struct ist phdr_val[H2_PHDR_NUM_ENTRIES];
 	uint32_t fields; /* bit mask of H2_PHDR_FND_* */
 	uint32_t idx;
@@ -653,7 +711,6 @@ int h2_make_htx_response(struct http_hdr *list, struct htx *htx, unsigned int *m
 	int i;
 	struct htx_sl *sl = NULL;
 	unsigned int sl_flags = 0;
-	const char *ctl;
 	struct ist v;
 
 	fields = 0;
@@ -672,16 +729,18 @@ int h2_make_htx_response(struct http_hdr *list, struct htx *htx, unsigned int *m
 			 */
 			phdr = h2_str_to_phdr(list[idx].n);
 
-			for (i = !!phdr; i < list[idx].n.len; i++)
+			for (i = !!phdr; i < list[idx].n.len; i++) {
 				if ((uint8_t)(list[idx].n.ptr[i] - 'A') <= 'Z' - 'A' || !HTTP_IS_TOKEN(list[idx].n.ptr[i]))
 					goto fail;
+				if (list[idx].n.ptr[i] == '_' && http_harden(HTTP_HRD_REJ_USCORE_HDR_NAM))
+					goto fail;
+			}
 		}
 
 		/* RFC7540#10.3: intermediaries forwarding to HTTP/1 must take care of
 		 * rejecting NUL, CR and LF characters.
 		 */
-		ctl = ist_find_ctl(list[idx].v);
-		if (unlikely(ctl) && http_header_has_forbidden_char(list[idx].v, ctl))
+		if (unlikely(http_header_has_forbidden_char(list[idx].v, istptr(list[idx].v))))
 			goto fail;
 
 		if (phdr > 0 && phdr < H2_PHDR_NUM_ENTRIES) {
@@ -706,6 +765,26 @@ int h2_make_htx_response(struct http_hdr *list, struct htx *htx, unsigned int *m
 		}
 
 		/* regular header field in (name,value) */
+
+		/* we may have to delete headers with underscores in their
+		 * names. These ones are already marked as found when not
+		 * rejected so we can avoid a costly lookup in normal times.
+		 */
+		if (unlikely(http_hdng_chk.found & HTTP_HRD_REJ_USCORE_HDR_NAM) &&
+		    istlen(istfind(list[idx].n, '_')) && http_harden(HTTP_HRD_DEL_USCORE_HDR_NAM)) {
+			/* skip it, so it won't be added */
+			continue;
+		}
+
+		/* we may have to delete unregistered header names (X-) */
+		if (unlikely((http_hdng_chk.rules & HTTP_HRD_DEL_UNREG_HDR) &&
+			     (list[idx].n.len > 1 && list[idx].n.ptr[1] == '-' &&
+			      (list[idx].n.ptr[0] == 'x' || list[idx].n.ptr[0] == 'X'))) &&
+		    http_harden(HTTP_HRD_DEL_UNREG_HDR)) {
+			/* skip it, so it won't be added */
+			continue;
+		}
+
 		if (!(fields & H2_PHDR_FND_NONE)) {
 			/* no more pseudo-headers, time to build the status line */
 			sl = h2_prepare_htx_stsline(fields, phdr_val, htx, msgf);
@@ -746,14 +825,27 @@ int h2_make_htx_response(struct http_hdr *list, struct htx *htx, unsigned int *m
 			goto fail;
 	}
 
-	/* RFC7540#8.1.2.1 mandates to reject request pseudo-headers */
-	if (fields & (H2_PHDR_FND_AUTH|H2_PHDR_FND_METH|H2_PHDR_FND_PATH|H2_PHDR_FND_SCHM))
+	/* Reject request pseudo-headers, including RFC8441's :protocol. */
+	if (fields & (H2_PHDR_FND_AUTH|H2_PHDR_FND_METH|H2_PHDR_FND_PATH|H2_PHDR_FND_SCHM|H2_PHDR_FND_PROT))
 		goto fail;
 
 	/* Let's dump the response now if not yet emitted. */
 	if (!(fields & H2_PHDR_FND_NONE)) {
 		sl = h2_prepare_htx_stsline(fields, phdr_val, htx, msgf);
 		if (!sl)
+			goto fail;
+	}
+
+	/* reject-status-out-of-range allows to reject out-of-range statuses */
+	if (unlikely(sl->info.res.status < 100 || sl->info.res.status > 599) &&
+	    http_harden(HTTP_HRD_REJ_OOR_STATUS)) {
+		goto fail;
+	}
+
+	if (sl->info.res.status < 200 || sl->info.res.status == 204) {
+		/* these responses must not have a payload */
+		if ((*msgf & H2_MSGF_BODY_CL) && *body_len &&
+		    http_harden(HTTP_HRD_REJ_FORB_PAYLOAD))
 			goto fail;
 	}
 
@@ -775,8 +867,6 @@ int h2_make_htx_response(struct http_hdr *list, struct htx *htx, unsigned int *m
 	    (*msgf & H2_MSGF_BODY_TUNNEL)) {
 		/* Response without body or tunnel successfully established */
 		sl_flags |= HTX_SL_F_BODYLESS;
-		if (*msgf & H2_MSGF_BODY_TUNNEL)
-		    htx->flags |= HTX_FL_EOM;
 	}
 
 	/* update the start line with last detected header info */
@@ -797,90 +887,18 @@ int h2_make_htx_response(struct http_hdr *list, struct htx *htx, unsigned int *m
 	if (!htx_add_endof(htx, HTX_BLK_EOH))
 		goto fail;
 
+	if (*msgf & H2_MSGF_BODY_TUNNEL)
+		htx_set_eom(htx);
+
 	ret = 1;
 	return ret;
 
  fail:
-	htx_truncate_blk(htx, tailblk);
-	return -1;
-}
-
-/* Takes an H2 headers list <list> terminated by a name being <NULL,0> and emits
- * the equivalent HTX trailers blocks. The output contents are emitted in <htx>,
- * and a positive value is returned if some bytes were emitted. In case of
- * error, a negative error code is returned. The caller must have verified that
- * the message in the buffer is compatible with receipt of trailers.
- *
- * The headers list <list> must be composed of :
- *   - n.name != NULL, n.len  > 0 : literal header name
- *   - n.name == NULL, n.len  > 0 : indexed pseudo header name number <n.len>
- *                                  among H2_PHDR_IDX_* (illegal here)
- *   - n.name ignored, n.len == 0 : end of list
- *   - in all cases except the end of list, v.name and v.len must designate a
- *     valid value.
- */
-int h2_make_htx_trailers(struct http_hdr *list, struct htx *htx)
-{
-	struct htx_blk *tailblk = htx_get_tail_blk(htx);
-	const char *ctl;
-	struct ist v;
-	uint32_t idx;
-	int i;
-
-	for (idx = 0; list[idx].n.len != 0; idx++) {
-		if (!isttest(list[idx].n)) {
-			/* This is an indexed pseudo-header (RFC7540#8.1.2.1) */
-			goto fail;
-		}
-
-		/* RFC7540#8.1.2: upper case not allowed in header field names.
-		 * #10.3: header names must be valid (i.e. match a token). This
-		 * also catches pseudo-headers which are forbidden in trailers.
-		 */
-		for (i = 0; i < list[idx].n.len; i++)
-			if ((uint8_t)(list[idx].n.ptr[i] - 'A') <= 'Z' - 'A' || !HTTP_IS_TOKEN(list[idx].n.ptr[i]))
-				goto fail;
-
-		/* these ones are forbidden in trailers (RFC7540#8.1.2.2) */
-		if (isteq(list[idx].n, ist("host")) ||
-		    isteq(list[idx].n, ist("content-length")) ||
-		    isteq(list[idx].n, ist("connection")) ||
-		    isteq(list[idx].n, ist("proxy-connection")) ||
-		    isteq(list[idx].n, ist("keep-alive")) ||
-		    isteq(list[idx].n, ist("upgrade")) ||
-		    isteq(list[idx].n, ist("te")) ||
-		    isteq(list[idx].n, ist("transfer-encoding")))
-			goto fail;
-
-		/* RFC7540#10.3: intermediaries forwarding to HTTP/1 must take care of
-		 * rejecting NUL, CR and LF characters.
-		 */
-		ctl = ist_find_ctl(list[idx].v);
-		if (unlikely(ctl) && http_header_has_forbidden_char(list[idx].v, ctl))
-			goto fail;
-
-		/* trim leading/trailing LWS as per RC9113#8.2.1 */
-		for (v = list[idx].v; v.len; v.len--) {
-			if (unlikely(HTTP_IS_LWS(*v.ptr)))
-				v.ptr++;
-			else if (!unlikely(HTTP_IS_LWS(v.ptr[v.len - 1])))
-				break;
-		}
-
-		if (!htx_add_trailer(htx, list[idx].n, v))
-			goto fail;
-	}
-
-	/* Check the number of trailers against "tune.http.maxhdr" value before adding EOT block */
-	if (idx > global.tune.max_http_hdr)
-		goto fail;
-
-	if (!htx_add_endof(htx, HTX_BLK_EOT))
-		goto fail;
-
-	return 1;
-
- fail:
-	htx_truncate_blk(htx, tailblk);
+	/* Rollback the partial conversion. Note that a pointer on the tail
+	 * block cannot be used for this because it encodes a block position
+	 * and adding blocks may compact the block table, so rely on the
+	 * amount of data that was present on entry instead.
+	 */
+	htx_truncate(htx, data_ofs);
 	return -1;
 }

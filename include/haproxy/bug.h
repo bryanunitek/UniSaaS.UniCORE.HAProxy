@@ -33,12 +33,144 @@
 #include <haproxy/atomic.h>
 #include <haproxy/compiler.h>
 
+/* Counting the number of matches on a given BUG_ON()/WARN_ON()/CHECK_IF()/
+ * COUNT_IF() invocation requires a special section ("dbg_cnt") hence a modern
+ * linker.
+ */
+extern unsigned int debug_enable_counters;
+
+/* this is a bit field made of TAINTED_*, and is declared in haproxy.c */
+extern unsigned int tainted;
+
+/* more reliable free() that clears the pointer */
+#define ha_free(x) do {							\
+		typeof(x) __x = (x);					\
+		if (__builtin_constant_p((x)) || __builtin_constant_p(*(x))) { \
+			HA_LINK_ERROR(call_to_ha_free_attempts_to_free_a_constant); \
+		}							\
+		free(*__x);						\
+		*__x = NULL;						\
+	} while (0)
+
+/* describes a call place in the code, for example for tracing memory
+ * allocations or task wakeups. These must be declared static const.
+ */
+struct ha_caller {
+	const char *func;  // function name
+	const char *file;  // file name
+	uint16_t line;     // line number
+	uint8_t what;      // description of the call, usage specific
+	uint8_t arg8;      // optional argument, usage specific
+	uint32_t arg32;    // optional argument, usage specific
+};
+
+/* makes a struct ha_caller from the caller */
+#define MK_CALLER(_what, _arg8, _arg32)					\
+	({ static const struct ha_caller _ = {				\
+		.func = __func__, .file = __FILE__, .line = __LINE__,	\
+		.what = _what, .arg8 = _arg8, .arg32 = _arg32 };	\
+		&_; })
+
+/* Memory allocation statistics are centralized into a global "mem_stats"
+ * section. This will not work with some linkers.
+ */
+enum {
+	MEM_STATS_TYPE_UNSET  = 0,
+	MEM_STATS_TYPE_CALLOC,
+	MEM_STATS_TYPE_FREE,
+	MEM_STATS_TYPE_MALLOC,
+	MEM_STATS_TYPE_REALLOC,
+	MEM_STATS_TYPE_STRDUP,
+	MEM_STATS_TYPE_P_ALLOC,
+	MEM_STATS_TYPE_P_FREE,
+};
+
+struct mem_stats {
+	size_t calls;
+	size_t size;
+	struct ha_caller caller;
+	const void *extra; // extra info specific to this call (e.g. pool ptr)
+} ALIGNED(sizeof(void*));
+
+/* handle 'tainted' status */
+enum tainted_flags {
+	TAINTED_CONFIG_EXP_KW_DECLARED = 0x00000001,
+	TAINTED_ACTION_EXP_EXECUTED    = 0x00000002,
+	TAINTED_CLI_EXPERT_MODE        = 0x00000004,
+	TAINTED_CLI_EXPERIMENTAL_MODE  = 0x00000008,
+	TAINTED_WARN                   = 0x00000010, /* a WARN_ON triggered */
+	TAINTED_BUG                    = 0x00000020, /* a BUG_ON triggered */
+	TAINTED_SHARED_LIBS            = 0x00000040, /* a shared library was loaded */
+	TAINTED_REDEFINITION           = 0x00000080, /* symbol redefinition detected */
+	TAINTED_REPLACED_MEM_ALLOCATOR = 0x00000100, /* memory allocator was replaced using LD_PRELOAD */
+	TAINTED_PANIC                  = 0x00000200, /* a panic dump has started */
+	TAINTED_LUA_STUCK              = 0x00000400, /* stuck in a Lua context */
+	TAINTED_LUA_STUCK_SHARED       = 0x00000800, /* stuck in a shared Lua context */
+	TAINTED_MEM_TRIMMING_STUCK     = 0x00001000, /* stuck while trimming memory */
+	TAINTED_WARN_BLOCKED_TRAFFIC   = 0x00002000, /* emitted a warning about blocked traffic */
+};
+
+static inline unsigned int mark_tainted(const enum tainted_flags flag)
+{
+	return HA_ATOMIC_FETCH_OR(&tainted, flag);
+}
+
+static inline unsigned int get_tainted()
+{
+	return HA_ATOMIC_LOAD(&tainted);
+}
+
+/* type of checks that can be verified. We cannot really distinguish between
+ * BUG/WARN/CHECK_IF as they all pass through __BUG_ON() at a different level,
+ * but there's at least a difference between __BUG_ON() and __BUG_ON_ONCE()
+ * (and of course COUNT_IF).
+ */
+enum debug_counter_type {
+	DBG_BUG,
+	DBG_BUG_ONCE,
+	DBG_COUNT_IF,
+	DBG_GLITCH,
+	DBG_COUNTER_TYPES // must be last
+};
+
+/* this is the struct that we store in section "dbg_cnt". Better keep it
+ * well aligned.
+ */
+struct debug_count {
+	const char *file;
+	const char *func;
+	const char *desc;
+	uint16_t    line;
+	uint8_t     type;
+	uint8_t  details;
+	uint32_t   count;
+};
+
+/* When not optimizing, clang won't remove that code, so only compile it in when optimizing */
+#if defined(__GNUC__) && defined(__OPTIMIZE__)
+#define HA_LINK_ERROR(what)                                                  \
+	do {                                                                 \
+		/* provoke a build-time error */                             \
+		extern volatile int what;                                    \
+		what = 1;                                                    \
+	} while (0)
+#else
+#define HA_LINK_ERROR(what)                                                  \
+	do {                                                                 \
+	} while (0)
+#endif /* __OPTIMIZE__ */
+
 /* quick debugging hack, should really be removed ASAP */
 #ifdef DEBUG_FULL
 #define DPRINTF(x...) fprintf(x)
 #else
 #define DPRINTF(x...)
 #endif
+
+/* report a bug on stderr */
+void complain(uint details, const char *msg);
+void complain_with_dbg(struct debug_count *dbg);
+void ha_backtrace_to_stderr(int hint);
 
 /* Let's make DEBUG_STRESS equal to zero if not set or not valid, or to
  * 1 if set. This way it is always set and should be easy to use in "if ()"
@@ -56,8 +188,6 @@
 # undef DEBUG_STRICT_ACTION
 # define DEBUG_STRICT_ACTION 3 // enable crash on match
 #endif
-
-#define DUMP_TRACE() do { extern void ha_backtrace_to_stderr(void); ha_backtrace_to_stderr(); } while (0)
 
 /* First, let's try to handle some arch-specific crashing methods. We prefer
  * the macro to the function because when opening the core, the debugger will
@@ -105,6 +235,27 @@ static inline __attribute((always_inline,noreturn,unused)) void ha_crash_now(voi
 #endif // end of arch-specific ha_crash_now() definitions
 
 
+/* details of a debug event passed to _BUG_ON*(), allows to distinguish some
+ * causes (check, warn, bug, abort) and the fatality (none, warning, fatal).
+ * These are bit fields that can be ORed.
+ */
+#define DBG_DET_NONE            0x00000000
+#define DBG_DET_TYP_CHK         0x00000001
+#define DBG_DET_TYP_WRN         0x00000002
+#define DBG_DET_TYP_BUG         0x00000004
+#define DBG_DET_TYP_ABT         0x00000008
+#define DBG_DET_FAT_WARN        0x00000010
+#define DBG_DET_FAT_FATL        0x00000020
+// combinations
+#define DBG_WARN_CHK            (DBG_DET_FAT_WARN | DBG_DET_TYP_CHK)
+#define DBG_WARN_WRN            (DBG_DET_FAT_WARN | DBG_DET_TYP_WRN)
+#define DBG_WARN_BUG            (DBG_DET_FAT_WARN | DBG_DET_TYP_BUG)
+#define DBG_WARN_ABT            (DBG_DET_FAT_WARN | DBG_DET_TYP_ABT)
+#define DBG_FATL_CHK            (DBG_DET_FAT_FATL | DBG_DET_TYP_CHK)
+#define DBG_FATL_WRN            (DBG_DET_FAT_FATL | DBG_DET_TYP_WRN)
+#define DBG_FATL_BUG            (DBG_DET_FAT_FATL | DBG_DET_TYP_BUG)
+#define DBG_FATL_ABT            (DBG_DET_FAT_FATL | DBG_DET_TYP_ABT)
+
 /* ABORT_NOW() usually takes no argument and will cause the program to abort
  * exactly where it is. We prefer to emit an invalid instruction to preserve
  * all registers, but it may fall back to a regular abort depending on the
@@ -140,73 +291,24 @@ static __attribute__((noinline,noreturn,unused)) void abort_with_line(uint line)
 	abort();
 }
 
-#define __ABORT_NOW(file, line, ...) do {				\
-		extern ssize_t write(int, const void *, size_t);	\
-		extern size_t strlen(const char *s);			\
-		const char *msg;					\
-		if (sizeof("" __VA_ARGS__) > 1)				\
-			complain(NULL, "\nABORT at " file ":" #line ": " __VA_ARGS__ "\n", 1); \
-		DUMP_TRACE();						\
-		msg = "\n"						\
-		      "Hint: when reporting this bug to developers, please check if a core file was\n" \
-		      "      produced, open it with 'gdb', issue 'bt' to produce a backtrace for the\n" \
-		      "      current thread only, then join it with the bug report.\n"; \
-		DISGUISE(write(2, msg, strlen(msg)));			\
-		abort_with_line(__LINE__);				\
-	} while (0)
 #else
+
 /* More efficient than abort() because it does not mangle the
  * stack and stops at the exact location we need.
  */
-#define __ABORT_NOW(file, line, ...) do {				\
-		extern ssize_t write(int, const void *, size_t);	\
-		extern size_t strlen(const char *s);			\
-		const char *msg;					\
-		if (sizeof("" __VA_ARGS__) > 1)				\
-			complain(NULL, "\nABORT at " file ":" #line ": " __VA_ARGS__ "\n", 1); \
-		DUMP_TRACE();						\
-		msg = "\n"						\
-		      "Hint: when reporting this bug to developers, please check if a core file was\n" \
-		      "      produced, open it with 'gdb', issue 'bt' to produce a backtrace for the\n" \
-		      "      current thread only, then join it with the bug report.\n"; \
-		DISGUISE(write(2, msg, strlen(msg)));			\
-		ha_crash_now();						\
-	} while (0)
+#define abort_with_line(...) ha_crash_now()
+
 #endif
 
-/* Counting the number of matches on a given BUG_ON()/WARN_ON()/CHECK_IF()/
- * COUNT_IF() invocation requires a special section ("dbg_cnt") hence a modern
- * linker.
- */
-extern unsigned int debug_enable_counters;
+#define __ABORT_NOW(file, line, ...) do {				\
+		if (sizeof("" __VA_ARGS__) > 1)				\
+			complain(DBG_FATL_ABT, file ":" #line ": " __VA_ARGS__); \
+		abort_with_line(__LINE__);				\
+	} while (0)
 
 #if !defined(USE_OBSOLETE_LINKER)
 
-/* type of checks that can be verified. We cannot really distinguish between
- * BUG/WARN/CHECK_IF as they all pass through __BUG_ON() at a different level,
- * but there's at least a difference between __BUG_ON() and __BUG_ON_ONCE()
- * (and of course COUNT_IF).
- */
-enum debug_counter_type {
-	DBG_BUG,
-	DBG_BUG_ONCE,
-	DBG_COUNT_IF,
-	DBG_GLITCH,
-	DBG_COUNTER_TYPES // must be last
-};
-
-/* this is the struct that we store in section "dbg_cnt". Better keep it
- * well aligned.
- */
-struct debug_count {
-	const char *file;
-	const char *func;
-	const char *desc;
-	uint16_t    line;
-	uint8_t     type;
-	/* one-byte hole here */
-	uint32_t   count;
-};
+/**** USE_OBSOLETE_LINKER not defined -- we're working with a modern linker ****/
 
 /* Declare a section for condition counters. The start and stop pointers are
  * set by the linker itself, which is why they're declared extern here. The
@@ -220,7 +322,8 @@ extern __attribute__((__weak__)) struct debug_count __stop_dbg_cnt  HA_SECTION_S
 /* This macro adds a pass counter at the line where it's declared. It can be
  * used by the various BUG_ON, COUNT_IF etc flavors. The condition is only
  * passed for the sake of being turned into a string; the caller is expected
- * to have already verified it.
+ * to have already verified it. The descripton and optional comments are
+ * delimited by \x1e (record separator).
  */
 #define __DBG_COUNT(_cond, _file, _line, _type, ...) do {			\
 		static struct debug_count __dbg_cnt_##_line HA_SECTION("dbg_cnt") \
@@ -231,8 +334,8 @@ extern __attribute__((__weak__)) struct debug_count __stop_dbg_cnt  HA_SECTION_S
 			.type = _type,						\
 			.desc = (sizeof("" #_cond) > 1) ?			\
 				  (sizeof("" __VA_ARGS__) > 1) ?		\
-				  "\"" #_cond "\" [" __VA_ARGS__ "]" :		\
-				  "\"" #_cond "\"" :				\
+				  "" #_cond "\x1e" __VA_ARGS__ :		\
+				  "" #_cond :					\
 				"" __VA_ARGS__,					\
 			.count = 0,						\
 		};								\
@@ -241,6 +344,29 @@ extern __attribute__((__weak__)) struct debug_count __stop_dbg_cnt  HA_SECTION_S
 		_HA_ATOMIC_INC(&__dbg_cnt_##_line.count);			\
 	} while (0)
 
+
+/* This is called by _BUG_ON() and _BUG_ON_ONCE() to count and handle the event. */
+#define __BUG_ON(_cond, _file, _line, _type, _details, ...) {			\
+		static struct debug_count __dbg_cnt_##_line HA_SECTION("dbg_cnt") \
+		__attribute__((__used__,__aligned__(sizeof(void*)))) = { 	\
+			.file = _file,						\
+			.func = __func__,					\
+			.line = _line,						\
+			.type = _type,						\
+			.details = _details,					\
+			.desc = (sizeof("" #_cond) > 1) ?			\
+				  (sizeof("" __VA_ARGS__) > 1) ?		\
+				  "" #_cond "\x1e" __VA_ARGS__ :		\
+				  "" #_cond :					\
+				"" __VA_ARGS__,					\
+			.count = 0,						\
+		};								\
+		HA_WEAK(__start_dbg_cnt);					\
+		HA_WEAK(__stop_dbg_cnt);					\
+		complain_with_dbg(&__dbg_cnt_##_line);				\
+		if (_details & DBG_DET_FAT_FATL)				\
+			abort_with_line(__LINE__);				\
+	}
 
 /* Matrix for DEBUG_COUNTERS:
  *    0 : only BUG_ON() and CHECK_IF() are reported (super rare)
@@ -264,6 +390,19 @@ extern __attribute__((__weak__)) struct debug_count __stop_dbg_cnt  HA_SECTION_S
 #  define _COUNT_IF(cond, file, line, ...) DISGUISE(unlikely(cond) ? 1 : 0)
 # endif
 
+/* Core of the COUNT() macro, it just counts an unconditional pass. It's a void
+ * statement.
+ */
+# if defined(DEBUG_COUNTERS) && (DEBUG_COUNTERS >= 1)
+#  define _COUNT(file, line, ...)                                             \
+	do {                                                                  \
+		if (debug_enable_counters)                                    \
+			__DBG_COUNT(, file, line, DBG_COUNT_IF, __VA_ARGS__); \
+	} while (0)
+# else
+#  define _COUNT(file, line, ...) do { } while (0)
+# endif
+
 /* DEBUG_COUNTERS enables counting the number of glitches per line of code. The
  * condition is empty (nothing to write there), except maybe __VA_ARGS at the
  * end.
@@ -276,71 +415,62 @@ extern __attribute__((__weak__)) struct debug_count __stop_dbg_cnt  HA_SECTION_S
 	} while (0)
 # endif
 
-#else /* USE_OBSOLETE_LINKER not defined below  */
+#else /* USE_OBSOLETE_LINKER  */
+
+/**** USE_OBSOLETE_LINKER *is* defined -- we're working with an old linker ****/
+
 # define __DBG_COUNT(cond, file, line, type, ...) do { } while (0)
 # define _COUNT_IF(cond, file, line, ...) DISGUISE(unlikely(cond) ? 1 : 0)
 # define _COUNT_GLITCH(file, line, ...) do { } while (0)
-#endif
+# define _COUNT(file, line, ...) do { } while (0)
+
+/* This is called by _BUG_ON() and _BUG_ON_ONCE() to handle the event. */
+#define __BUG_ON(cond, file, line, type, details, ...) {		\
+		const char *msg;					\
+		if (sizeof("" __VA_ARGS__) > 1)				\
+			msg = "\"" #cond "\" matched at " file ":" #line "\x1e" __VA_ARGS__; \
+		else							\
+			msg = "\"" #cond "\" matched at " file ":" #line; \
+		if (type != DBG_BUG_ONCE ||				\
+		    ({ static int __match_count_##line;			\
+		       !_HA_ATOMIC_FETCH_ADD(&__match_count_##line, 1); })) { \
+			complain(details, msg);				\
+			if (details & DBG_DET_FAT_FATL)			\
+				abort_with_line(__LINE__);		\
+		}							\
+	}
+
+#endif /* USE_OBSOLETE_LINKER  */
 
 /* reports a glitch for current file and line, optionally with an explanation */
 #define COUNT_GLITCH(...) _COUNT_GLITCH(__FILE__, __LINE__, __VA_ARGS__)
 
 /* This is the generic low-level macro dealing with conditional warnings and
- * bugs. The caller decides whether to crash or not and what prefix and suffix
- * to pass. The macro returns the boolean value of the condition as an int for
- * the case where it wouldn't die. The <crash> flag is made of:
- *  - crash & 1: crash yes/no;
- *  - crash & 2: taint as bug instead of warn
+ * bugs. The caller decides whether to crash or not.
+ * The macro returns the boolean value of the condition as an int for the case
+ * where it wouldn't die. The <details> flag is made of:
+ *  - details & DBG_DET_FAT_FATL: crash yes/no;
+ *  - details & DBG_DET_TYP_BUG: taint as bug instead of warn
  * The optional argument must be a single constant string that will be appended
  * on a second line after the condition message, to give a bit more context
  * about the problem.
  */
-#define _BUG_ON(cond, file, line, crash, pfx, sfx, ...)				\
+#define _BUG_ON(cond, file, line, details, ...)					\
 	(void)(unlikely(cond) ? ({						\
-		__DBG_COUNT(cond, file, line, DBG_BUG, __VA_ARGS__); 		\
-		__BUG_ON(cond, file, line, crash, pfx, sfx, __VA_ARGS__);	\
+		__BUG_ON(cond, file, line, DBG_BUG, details, __VA_ARGS__); 	\
 		1; /* let's return the true condition */			\
 	}) : 0)
-
-#define __BUG_ON(cond, file, line, crash, pfx, sfx, ...) do {		\
-		const char *msg;					\
-		if (sizeof("" __VA_ARGS__) > 1)				\
-			msg ="\n" pfx "condition \"" #cond "\" matched at " file ":" #line "" sfx "\n" __VA_ARGS__ "\n"; \
-		else							\
-			msg = "\n" pfx "condition \"" #cond "\" matched at " file ":" #line "" sfx "\n"; \
-		complain(NULL, msg, crash);				\
-		if (crash & 1)						\
-			ABORT_NOW();					\
-		else							\
-			DUMP_TRACE();					\
-	} while (0)
 
 /* This one is equivalent except that it only emits the message once by
  * maintaining a static counter. This may be used with warnings to detect
  * certain unexpected conditions in field. Later on, in cores it will be
  * possible to verify these counters.
  */
-#define _BUG_ON_ONCE(cond, file, line, crash, pfx, sfx, ...)			\
+#define _BUG_ON_ONCE(cond, file, line, details, ...)				\
 	(void)(unlikely(cond) ? ({						\
-		__DBG_COUNT(cond, file, line, DBG_BUG_ONCE, __VA_ARGS__); 	\
-		__BUG_ON_ONCE(cond, file, line, crash, pfx, sfx, __VA_ARGS__);	\
+		__BUG_ON(cond, file, line, DBG_BUG_ONCE, details, __VA_ARGS__); \
 		1; /* let's return the true condition */			\
 	}) : 0)
-
-#define __BUG_ON_ONCE(cond, file, line, crash, pfx, sfx, ...) do {	\
-		static int __match_count_##line;			\
-		const char *msg;					\
-		if (sizeof("" __VA_ARGS__) > 1)				\
-			msg ="\n" pfx "condition \"" #cond "\" matched at " file ":" #line "" sfx "\n" __VA_ARGS__ "\n"; \
-		else							\
-			msg = "\n" pfx "condition \"" #cond "\" matched at " file ":" #line "" sfx "\n"; \
-		complain(&__match_count_##line, msg, crash);		\
-		if (crash & 1)						\
-			ABORT_NOW();					\
-		else							\
-			DUMP_TRACE();					\
-	} while (0)
-
 
 /* DEBUG_STRICT enables/disables runtime checks on condition <cond>
  * DEBUG_STRICT_ACTION indicates the level of verification on the rules when
@@ -357,30 +487,34 @@ extern __attribute__((__weak__)) struct debug_count __stop_dbg_cnt  HA_SECTION_S
 #if defined(DEBUG_STRICT) && (DEBUG_STRICT > 0)
 # if defined(DEBUG_STRICT_ACTION) && (DEBUG_STRICT_ACTION < 1)
 /* Lowest level: BUG_ON() warns, WARN_ON() warns, CHECK_IF() warns */
-#  define BUG_ON(cond, ...)   _BUG_ON     (cond, __FILE__, __LINE__, 2, "WARNING: bug ",   " (not crashing but process is untrusted now, please report to developers)", __VA_ARGS__)
-#  define WARN_ON(cond, ...)  _BUG_ON     (cond, __FILE__, __LINE__, 0, "WARNING: warn ",  " (please report to developers)", __VA_ARGS__)
-#  define CHECK_IF(cond, ...) _BUG_ON_ONCE(cond, __FILE__, __LINE__, 0, "WARNING: check ", " (please report to developers)", __VA_ARGS__)
+#  define BUG_ON(cond, ...)   _BUG_ON     (cond, __FILE__, __LINE__, DBG_WARN_BUG, __VA_ARGS__)
+#  define WARN_ON(cond, ...)  _BUG_ON     (cond, __FILE__, __LINE__, DBG_WARN_WRN, __VA_ARGS__)
+#  define CHECK_IF(cond, ...) _BUG_ON_ONCE(cond, __FILE__, __LINE__, DBG_WARN_CHK, __VA_ARGS__)
 #  define COUNT_IF(cond, ...) _COUNT_IF   (cond, __FILE__, __LINE__, __VA_ARGS__)
+#  define COUNT(...)          _COUNT      (__FILE__, __LINE__, __VA_ARGS__)
 # elif !defined(DEBUG_STRICT_ACTION) || (DEBUG_STRICT_ACTION == 1)
 /* default level: BUG_ON() crashes, WARN_ON() warns, CHECK_IF() warns */
-#  define BUG_ON(cond, ...)   _BUG_ON     (cond, __FILE__, __LINE__, 3, "FATAL: bug ",     "", __VA_ARGS__)
-#  define WARN_ON(cond, ...)  _BUG_ON     (cond, __FILE__, __LINE__, 0, "WARNING: warn ",  " (please report to developers)", __VA_ARGS__)
-#  define CHECK_IF(cond, ...) _BUG_ON_ONCE(cond, __FILE__, __LINE__, 0, "WARNING: check ", " (please report to developers)", __VA_ARGS__)
+#  define BUG_ON(cond, ...)   _BUG_ON     (cond, __FILE__, __LINE__, DBG_FATL_BUG, __VA_ARGS__)
+#  define WARN_ON(cond, ...)  _BUG_ON     (cond, __FILE__, __LINE__, DBG_WARN_WRN, __VA_ARGS__)
+#  define CHECK_IF(cond, ...) _BUG_ON_ONCE(cond, __FILE__, __LINE__, DBG_WARN_CHK, __VA_ARGS__)
 #  define COUNT_IF(cond, ...) _COUNT_IF   (cond, __FILE__, __LINE__, __VA_ARGS__)
+#  define COUNT(...)          _COUNT      (__FILE__, __LINE__, __VA_ARGS__)
 # elif defined(DEBUG_STRICT_ACTION) && (DEBUG_STRICT_ACTION == 2)
 /* Stricter level: BUG_ON() crashes, WARN_ON() crashes, CHECK_IF() warns */
-#  define BUG_ON(cond, ...)   _BUG_ON     (cond, __FILE__, __LINE__, 3, "FATAL: bug ",     "", __VA_ARGS__)
-#  define WARN_ON(cond, ...)  _BUG_ON     (cond, __FILE__, __LINE__, 1, "FATAL: warn ",    "", __VA_ARGS__)
-#  define CHECK_IF(cond, ...) _BUG_ON_ONCE(cond, __FILE__, __LINE__, 0, "WARNING: check ", " (please report to developers)", __VA_ARGS__)
+#  define BUG_ON(cond, ...)   _BUG_ON     (cond, __FILE__, __LINE__, DBG_FATL_BUG, __VA_ARGS__)
+#  define WARN_ON(cond, ...)  _BUG_ON     (cond, __FILE__, __LINE__, DBG_FATL_WRN, __VA_ARGS__)
+#  define CHECK_IF(cond, ...) _BUG_ON_ONCE(cond, __FILE__, __LINE__, DBG_WARN_CHK, __VA_ARGS__)
 #  define COUNT_IF(cond, ...) _COUNT_IF   (cond, __FILE__, __LINE__, __VA_ARGS__)
+#  define COUNT(...)          _COUNT      (__FILE__, __LINE__, __VA_ARGS__)
 # elif defined(DEBUG_STRICT_ACTION) && (DEBUG_STRICT_ACTION >= 3)
 /* Developer/CI level: BUG_ON() crashes, WARN_ON() crashes, CHECK_IF() crashes */
-#  define BUG_ON(cond, ...)   _BUG_ON     (cond, __FILE__, __LINE__, 3, "FATAL: bug ",     "", __VA_ARGS__)
-#  define WARN_ON(cond, ...)  _BUG_ON     (cond, __FILE__, __LINE__, 1, "FATAL: warn ",    "", __VA_ARGS__)
-#  define CHECK_IF(cond, ...) _BUG_ON_ONCE(cond, __FILE__, __LINE__, 1, "FATAL: check ",   "", __VA_ARGS__)
+#  define BUG_ON(cond, ...)   _BUG_ON     (cond, __FILE__, __LINE__, DBG_FATL_BUG, __VA_ARGS__)
+#  define WARN_ON(cond, ...)  _BUG_ON     (cond, __FILE__, __LINE__, DBG_FATL_WRN, __VA_ARGS__)
+#  define CHECK_IF(cond, ...) _BUG_ON_ONCE(cond, __FILE__, __LINE__, DBG_FATL_CHK, __VA_ARGS__)
 #  define COUNT_IF(cond, ...) _COUNT_IF   (cond, __FILE__, __LINE__, __VA_ARGS__)
+#  define COUNT(...)          _COUNT      (__FILE__, __LINE__, __VA_ARGS__)
 # endif
-#else
+#else /* DEBUG_STRICT not defined below */
 /* We want BUG_ON() to evaluate the expression sufficiently for next lines
  * of codes not to complain about suspicious dereferences for example.
  * GCC-11 tends to fail to validate that in combined expressions such as
@@ -391,6 +525,7 @@ extern __attribute__((__weak__)) struct debug_count __stop_dbg_cnt  HA_SECTION_S
 #  define WARN_ON(cond, ...)  do { (void)sizeof(cond); } while (0)
 #  define CHECK_IF(cond, ...) do { (void)sizeof(cond); } while (0)
 #  define COUNT_IF(cond, ...) DISGUISE(cond)
+#  define COUNT(...)          do { } while (0)
 #endif
 
 /* These macros are only for hot paths and remain disabled unless DEBUG_STRICT is 2 or above.
@@ -400,21 +535,24 @@ extern __attribute__((__weak__)) struct debug_count __stop_dbg_cnt  HA_SECTION_S
 #if defined(DEBUG_STRICT) && (DEBUG_STRICT > 1)
 # if defined(DEBUG_STRICT_ACTION) && (DEBUG_STRICT_ACTION < 1)
 /* Lowest level: BUG_ON() warns, CHECK_IF() warns */
-#  define BUG_ON_HOT(cond, ...)   _BUG_ON_ONCE(cond, __FILE__, __LINE__, 2, "WARNING: bug ",   " (not crashing but process is untrusted now, please report to developers)", __VA_ARGS__)
-#  define CHECK_IF_HOT(cond, ...) _BUG_ON_ONCE(cond, __FILE__, __LINE__, 0, "WARNING: check ", " (please report to developers)", __VA_ARGS__)
+#  define BUG_ON_HOT(cond, ...)   _BUG_ON_ONCE(cond, __FILE__, __LINE__, DBG_WARN_BUG, __VA_ARGS__)
+#  define CHECK_IF_HOT(cond, ...) _BUG_ON_ONCE(cond, __FILE__, __LINE__, DBG_WARN_CHK, __VA_ARGS__)
 #  define COUNT_IF_HOT(cond, ...) _COUNT_IF   (cond, __FILE__, __LINE__, __VA_ARGS__)
+#  define COUNT_HOT(...)          _COUNT      (__FILE__, __LINE__, __VA_ARGS__)
 # elif !defined(DEBUG_STRICT_ACTION) || (DEBUG_STRICT_ACTION < 3)
 /* default level: BUG_ON() crashes, CHECK_IF() warns */
-#  define BUG_ON_HOT(cond, ...)   _BUG_ON     (cond, __FILE__, __LINE__, 3, "FATAL: bug ",     "", __VA_ARGS__)
-#  define CHECK_IF_HOT(cond, ...) _BUG_ON_ONCE(cond, __FILE__, __LINE__, 0, "WARNING: check ", " (please report to developers)", __VA_ARGS__)
+#  define BUG_ON_HOT(cond, ...)   _BUG_ON     (cond, __FILE__, __LINE__, DBG_FATL_BUG, __VA_ARGS__)
+#  define CHECK_IF_HOT(cond, ...) _BUG_ON_ONCE(cond, __FILE__, __LINE__, DBG_WARN_CHK, __VA_ARGS__)
 #  define COUNT_IF_HOT(cond, ...) _COUNT_IF   (cond, __FILE__, __LINE__, __VA_ARGS__)
+#  define COUNT_HOT(...)          _COUNT      (__FILE__, __LINE__, __VA_ARGS__)
 # elif defined(DEBUG_STRICT_ACTION) && (DEBUG_STRICT_ACTION >= 3)
 /* Developer/CI level: BUG_ON() crashes, CHECK_IF() crashes */
-#  define BUG_ON_HOT(cond, ...)   _BUG_ON     (cond, __FILE__, __LINE__, 3, "FATAL: bug ",     "", __VA_ARGS__)
-#  define CHECK_IF_HOT(cond, ...) _BUG_ON_ONCE(cond, __FILE__, __LINE__, 1, "FATAL: check ",   "", __VA_ARGS__)
+#  define BUG_ON_HOT(cond, ...)   _BUG_ON     (cond, __FILE__, __LINE__, DBG_FATL_BUG, __VA_ARGS__)
+#  define CHECK_IF_HOT(cond, ...) _BUG_ON_ONCE(cond, __FILE__, __LINE__, DBG_FATL_CHK, __VA_ARGS__)
 #  define COUNT_IF_HOT(cond, ...) _COUNT_IF   (cond, __FILE__, __LINE__, __VA_ARGS__)
+#  define COUNT_HOT(...)          _COUNT      (__FILE__, __LINE__, __VA_ARGS__)
 # endif
-#else
+#else /* DEBUG_STRICT <= 1 below */
 /* Contrary to BUG_ON(), we do *NOT* want BUG_ON_HOT() to evaluate the
  * expression unless explicitly enabled, since it is located in hot code paths.
  * We just validate that the expression results in a valid type.
@@ -422,6 +560,7 @@ extern __attribute__((__weak__)) struct debug_count __stop_dbg_cnt  HA_SECTION_S
 #  define BUG_ON_HOT(cond, ...)   do { (void)sizeof(cond) ; } while (0)
 #  define CHECK_IF_HOT(cond, ...) do { (void)sizeof(cond) ; } while (0)
 #  define COUNT_IF_HOT(cond, ...) DISGUISE(cond)
+#  define COUNT_HOT(...)          do { } while (0)
 #endif
 
 /* turn BUG_ON_STRESS() into a real statement when DEBUG_STRESS is set,
@@ -439,105 +578,18 @@ extern __attribute__((__weak__)) struct debug_count __stop_dbg_cnt  HA_SECTION_S
 # define BUG_ON_STRESS(cond, ...)  do { } while (0)
 #endif
 
-/* When not optimizing, clang won't remove that code, so only compile it in when optimizing */
-#if defined(__GNUC__) && defined(__OPTIMIZE__)
-#define HA_LINK_ERROR(what)                                                  \
-	do {                                                                 \
-		/* provoke a build-time error */                             \
-		extern volatile int what;                                    \
-		what = 1;                                                    \
-	} while (0)
+/* BUG_ON_STATIC(cond): fail the build if <cond> is true. */
+#if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
+#define BUG_ON_STATIC(cond) \
+	_Static_assert(!(cond), "bug condition \"" #cond "\" matched")
 #else
-#define HA_LINK_ERROR(what)                                                  \
-	do {                                                                 \
-	} while (0)
-#endif /* __OPTIMIZE__ */
-
-/* more reliable free() that clears the pointer */
-#define ha_free(x) do {							\
-		typeof(x) __x = (x);					\
-		if (__builtin_constant_p((x)) || __builtin_constant_p(*(x))) { \
-			HA_LINK_ERROR(call_to_ha_free_attempts_to_free_a_constant); \
-		}							\
-		free(*__x);						\
-		*__x = NULL;						\
-	} while (0)
-
-/* describes a call place in the code, for example for tracing memory
- * allocations or task wakeups. These must be declared static const.
- */
-struct ha_caller {
-	const char *func;  // function name
-	const char *file;  // file name
-	uint16_t line;     // line number
-	uint8_t what;      // description of the call, usage specific
-	uint8_t arg8;      // optional argument, usage specific
-	uint32_t arg32;    // optional argument, usage specific
-};
-
-#define MK_CALLER(_what, _arg8, _arg32)					\
-	({ static const struct ha_caller _ = {				\
-		.func = __func__, .file = __FILE__, .line = __LINE__,	\
-		.what = _what, .arg8 = _arg8, .arg32 = _arg32 };	\
-		&_; })
-
-/* handle 'tainted' status */
-enum tainted_flags {
-	TAINTED_CONFIG_EXP_KW_DECLARED = 0x00000001,
-	TAINTED_ACTION_EXP_EXECUTED    = 0x00000002,
-	TAINTED_CLI_EXPERT_MODE        = 0x00000004,
-	TAINTED_CLI_EXPERIMENTAL_MODE  = 0x00000008,
-	TAINTED_WARN                   = 0x00000010, /* a WARN_ON triggered */
-	TAINTED_BUG                    = 0x00000020, /* a BUG_ON triggered */
-	TAINTED_SHARED_LIBS            = 0x00000040, /* a shared library was loaded */
-	TAINTED_REDEFINITION           = 0x00000080, /* symbol redefinition detected */
-	TAINTED_REPLACED_MEM_ALLOCATOR = 0x00000100, /* memory allocator was replaced using LD_PRELOAD */
-	TAINTED_PANIC                  = 0x00000200, /* a panic dump has started */
-	TAINTED_LUA_STUCK              = 0x00000400, /* stuck in a Lua context */
-	TAINTED_LUA_STUCK_SHARED       = 0x00000800, /* stuck in a shared Lua context */
-	TAINTED_MEM_TRIMMING_STUCK     = 0x00001000, /* stuck while trimming memory */
-	TAINTED_WARN_BLOCKED_TRAFFIC   = 0x00002000, /* emitted a warning about blocked traffic */
-};
-
-/* this is a bit field made of TAINTED_*, and is declared in haproxy.c */
-extern unsigned int tainted;
-
-void complain(int *counter, const char *msg, int taint);
-
-static inline unsigned int mark_tainted(const enum tainted_flags flag)
-{
-	return HA_ATOMIC_FETCH_OR(&tainted, flag);
-}
-
-static inline unsigned int get_tainted()
-{
-	return HA_ATOMIC_LOAD(&tainted);
-}
+#define BUG_ON_STATIC(cond) \
+	extern char CONCAT(bug_on_static_, __LINE__)[(cond) ? -1 : 1] __maybe_unused
+#endif
 
 #if defined(DEBUG_MEM_STATS)
 #include <stdlib.h>
 #include <string.h>
-
-/* Memory allocation statistics are centralized into a global "mem_stats"
- * section. This will not work with some linkers.
- */
-enum {
-	MEM_STATS_TYPE_UNSET  = 0,
-	MEM_STATS_TYPE_CALLOC,
-	MEM_STATS_TYPE_FREE,
-	MEM_STATS_TYPE_MALLOC,
-	MEM_STATS_TYPE_REALLOC,
-	MEM_STATS_TYPE_STRDUP,
-	MEM_STATS_TYPE_P_ALLOC,
-	MEM_STATS_TYPE_P_FREE,
-};
-
-struct mem_stats {
-	size_t calls;
-	size_t size;
-	struct ha_caller caller;
-	const void *extra; // extra info specific to this call (e.g. pool ptr)
-} ALIGNED(sizeof(void*));
 
 #undef calloc
 #define calloc(x,y)  ({							\

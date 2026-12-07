@@ -23,9 +23,9 @@
 #include <haproxy/proxy-t.h>
 #include <haproxy/stream.h>
 #include <haproxy/time.h>
-#include <haproxy/tools.h>
 
 const char *trace_flt_id = "trace filter";
+const char *trace_filter_cls_name = "trace";
 
 struct flt_ops trace_ops;
 
@@ -167,12 +167,9 @@ trace_get_htx_datalen(struct htx *htx, unsigned int offset, unsigned int len)
 		blk = htx_get_next_blk(htx, blk);
 	}
 	while (blk) {
-		if (htx_get_blk_type(blk) == HTX_BLK_UNUSED)
-			goto next;
-		else if (htx_get_blk_type(blk) != HTX_BLK_DATA)
+		if (htx_get_blk_type(blk) != HTX_BLK_DATA)
 			break;
 		data += htx_get_blksz(blk);
-	  next:
 		blk = htx_get_next_blk(htx, blk);
 	}
 	return data;
@@ -691,6 +688,31 @@ parse_trace_flt(char **args, int *cur_arg, struct proxy *px,
 	free(conf->name);
 	free(conf);
 	return -1;
+}
+
+/* Parse the arguments of a "trace" filter instance (see "filter-config"
+ * directive), relying on the legacy "filter" keyword parser.
+ * Returns 0 on success, < 0 on error.
+ */
+int trace_flt_parse_instance(char **args, struct proxy *px, struct filter_instance *inst, char **err)
+{
+	char *fargs[MAX_LINE_ARGS+1];
+	int i, ret, cur_arg;
+
+	fargs[0] = "trace";
+	fargs[1] = "name";
+	fargs[2] = (char *)inst->id;
+	for (i = 0; args[i] && *args[i]; i++)
+		fargs[i+3] = args[i];
+	fargs[i+3] = "";
+
+	cur_arg = 0;
+	ret = parse_trace_flt(fargs, &cur_arg, px, inst->fconf, err, NULL);
+	if (ret == 0 && *fargs[cur_arg]) {
+		memprintf(err, "'filter-config %s' : unknown keyword '%s'", inst->class->name, fargs[cur_arg]);
+		ret = -1;
+	}
+	return ret;
 }
 
 /* Declare the filter parser for "trace" keyword */

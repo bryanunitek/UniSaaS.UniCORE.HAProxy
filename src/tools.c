@@ -16,22 +16,6 @@
 #include <link.h>
 #endif
 
-#if defined(__FreeBSD__)
-#include <sys/param.h>
-#if __FreeBSD_version < 1300058
-#include <elf.h>
-#include <dlfcn.h>
-extern void *__elf_aux_vector;
-#else
-#include <sys/auxv.h>
-#endif
-#endif
-
-#if defined(__NetBSD__)
-#include <sys/exec_elf.h>
-#include <dlfcn.h>
-#endif
-
 #include <ctype.h>
 #include <errno.h>
 #include <netdb.h>
@@ -82,6 +66,7 @@ extern void *__elf_aux_vector;
 #include <haproxy/ssl_sock.h>
 #include <haproxy/ssl_utils.h>
 #include <haproxy/stconn.h>
+#include <haproxy/sym.h>
 #include <haproxy/task.h>
 #include <haproxy/tools.h>
 #include <haproxy/xxhash.h>
@@ -100,17 +85,6 @@ extern char **environ;
 /* return the hash of a string and length for a given key. All keys are valid. */
 #define HA_ANON(key, str, len) (XXH32(str, len, key) & 0xFFFFFF)
 
-/* enough to store NB_ITOA_STR integers of :
- *   2^64-1 = 18446744073709551615 or
- *    -2^63 = -9223372036854775808
- *
- * The HTML version needs room for adding the 25 characters
- * '<span class="rls"></span>' around digits at positions 3N+1 in order
- * to add spacing at up to 6 positions : 18 446 744 073 709 551 615
- */
-THREAD_LOCAL char itoa_str[NB_ITOA_STR][171];
-THREAD_LOCAL int itoa_idx = 0; /* index of next itoa_str to use */
-
 /* sometimes we'll need to quote strings (eg: in stats), and we don't expect
  * to quote strings larger than a max configuration line.
  */
@@ -123,9 +97,6 @@ THREAD_LOCAL int quoted_idx = 0;
  */
 THREAD_LOCAL unsigned int statistical_prng_state = 2463534242U;
 
-/* set to true if this is a static build */
-int build_is_static = 0;
-
 /* known file names, made of file_name_node, to be used with file_name_*() */
 struct {
 	struct ceb_root *root; // file names tree, used with cebus_*()
@@ -136,328 +107,6 @@ struct {
 static THREAD_LOCAL char hash_word[NB_L_HASH_WORD][20];
 static THREAD_LOCAL int index_hash = 0;
 
-/*
- * unsigned long long ASCII representation
- *
- * return the last char '\0' or NULL if no enough
- * space in dst
- */
-char *ulltoa(unsigned long long n, char *dst, size_t size)
-{
-	int i = 0;
-	char *res;
-
-	switch(n) {
-		case 1ULL ... 9ULL:
-			i = 0;
-			break;
-
-		case 10ULL ... 99ULL:
-			i = 1;
-			break;
-
-		case 100ULL ... 999ULL:
-			i = 2;
-			break;
-
-		case 1000ULL ... 9999ULL:
-			i = 3;
-			break;
-
-		case 10000ULL ... 99999ULL:
-			i = 4;
-			break;
-
-		case 100000ULL ... 999999ULL:
-			i = 5;
-			break;
-
-		case 1000000ULL ... 9999999ULL:
-			i = 6;
-			break;
-
-		case 10000000ULL ... 99999999ULL:
-			i = 7;
-			break;
-
-		case 100000000ULL ... 999999999ULL:
-			i = 8;
-			break;
-
-		case 1000000000ULL ... 9999999999ULL:
-			i = 9;
-			break;
-
-		case 10000000000ULL ... 99999999999ULL:
-			i = 10;
-			break;
-
-		case 100000000000ULL ... 999999999999ULL:
-			i = 11;
-			break;
-
-		case 1000000000000ULL ... 9999999999999ULL:
-			i = 12;
-			break;
-
-		case 10000000000000ULL ... 99999999999999ULL:
-			i = 13;
-			break;
-
-		case 100000000000000ULL ... 999999999999999ULL:
-			i = 14;
-			break;
-
-		case 1000000000000000ULL ... 9999999999999999ULL:
-			i = 15;
-			break;
-
-		case 10000000000000000ULL ... 99999999999999999ULL:
-			i = 16;
-			break;
-
-		case 100000000000000000ULL ... 999999999999999999ULL:
-			i = 17;
-			break;
-
-		case 1000000000000000000ULL ... 9999999999999999999ULL:
-			i = 18;
-			break;
-
-		case 10000000000000000000ULL ... ULLONG_MAX:
-			i = 19;
-			break;
-	}
-	if (i + 2 > size) // (i + 1) + '\0'
-		return NULL;  // too long
-	res = dst + i + 1;
-	*res = '\0';
-	for (; i >= 0; i--) {
-		dst[i] = n % 10ULL + '0';
-		n /= 10ULL;
-	}
-	return res;
-}
-
-/*
- * unsigned long ASCII representation
- *
- * return the last char '\0' or NULL if no enough
- * space in dst
- */
-char *ultoa_o(unsigned long n, char *dst, size_t size)
-{
-	int i = 0;
-	char *res;
-
-	switch (n) {
-		case 0U ... 9UL:
-			i = 0;
-			break;
-
-		case 10U ... 99UL:
-			i = 1;
-			break;
-
-		case 100U ... 999UL:
-			i = 2;
-			break;
-
-		case 1000U ... 9999UL:
-			i = 3;
-			break;
-
-		case 10000U ... 99999UL:
-			i = 4;
-			break;
-
-		case 100000U ... 999999UL:
-			i = 5;
-			break;
-
-		case 1000000U ... 9999999UL:
-			i = 6;
-			break;
-
-		case 10000000U ... 99999999UL:
-			i = 7;
-			break;
-
-		case 100000000U ... 999999999UL:
-			i = 8;
-			break;
-#if __WORDSIZE == 32
-
-		case 1000000000ULL ... ULONG_MAX:
-			i = 9;
-			break;
-
-#elif __WORDSIZE == 64
-
-		case 1000000000ULL ... 9999999999UL:
-			i = 9;
-			break;
-
-		case 10000000000ULL ... 99999999999UL:
-			i = 10;
-			break;
-
-		case 100000000000ULL ... 999999999999UL:
-			i = 11;
-			break;
-
-		case 1000000000000ULL ... 9999999999999UL:
-			i = 12;
-			break;
-
-		case 10000000000000ULL ... 99999999999999UL:
-			i = 13;
-			break;
-
-		case 100000000000000ULL ... 999999999999999UL:
-			i = 14;
-			break;
-
-		case 1000000000000000ULL ... 9999999999999999UL:
-			i = 15;
-			break;
-
-		case 10000000000000000ULL ... 99999999999999999UL:
-			i = 16;
-			break;
-
-		case 100000000000000000ULL ... 999999999999999999UL:
-			i = 17;
-			break;
-
-		case 1000000000000000000ULL ... 9999999999999999999UL:
-			i = 18;
-			break;
-
-		case 10000000000000000000ULL ... ULONG_MAX:
-			i = 19;
-			break;
-
-#endif
-	}
-	if (i + 2 > size) // (i + 1) + '\0'
-		return NULL;  // too long
-	res = dst + i + 1;
-	*res = '\0';
-	for (; i >= 0; i--) {
-		dst[i] = n % 10U + '0';
-		n /= 10U;
-	}
-	return res;
-}
-
-/*
- * signed long ASCII representation
- *
- * return the last char '\0' or NULL if no enough
- * space in dst
- */
-char *ltoa_o(long int n, char *dst, size_t size)
-{
-	char *pos = dst;
-
-	if (n < 0) {
-		if (size < 3)
-			return NULL; // min size is '-' + digit + '\0' but another test in ultoa
-		*pos = '-';
-		pos++;
-		dst = ultoa_o(-n, pos, size - 1);
-	} else {
-		dst = ultoa_o(n, dst, size);
-	}
-	return dst;
-}
-
-/*
- * signed long long ASCII representation
- *
- * return the last char '\0' or NULL if no enough
- * space in dst
- */
-char *lltoa(long long n, char *dst, size_t size)
-{
-	char *pos = dst;
-
-	if (n < 0) {
-		if (size < 3)
-			return NULL; // min size is '-' + digit + '\0' but another test in ulltoa
-		*pos = '-';
-		pos++;
-		dst = ulltoa(-n, pos, size - 1);
-	} else {
-		dst = ulltoa(n, dst, size);
-	}
-	return dst;
-}
-
-/*
- * write a ascii representation of a unsigned into dst,
- * return a pointer to the last character
- * Pad the ascii representation with '0', using size.
- */
-char *utoa_pad(unsigned int n, char *dst, size_t size)
-{
-	int i = 0;
-	char *ret;
-
-	switch(n) {
-		case 0U ... 9U:
-			i = 0;
-			break;
-
-		case 10U ... 99U:
-			i = 1;
-			break;
-
-		case 100U ... 999U:
-			i = 2;
-			break;
-
-		case 1000U ... 9999U:
-			i = 3;
-			break;
-
-		case 10000U ... 99999U:
-			i = 4;
-			break;
-
-		case 100000U ... 999999U:
-			i = 5;
-			break;
-
-		case 1000000U ... 9999999U:
-			i = 6;
-			break;
-
-		case 10000000U ... 99999999U:
-			i = 7;
-			break;
-
-		case 100000000U ... 999999999U:
-			i = 8;
-			break;
-
-		case 1000000000U ... 4294967295U:
-			i = 9;
-			break;
-	}
-	if (i + 2 > size) // (i + 1) + '\0'
-		return NULL;  // too long
-	i = size - 2; // padding - '\0'
-
-	ret = dst + i + 1;
-	*ret = '\0';
-	for (; i >= 0; i--) {
-		dst[i] = n % 10U + '0';
-		n /= 10U;
-	}
-	return ret;
-}
 
 /*
  * copies at most <size-1> chars from <src> to <dst>. Last char is always
@@ -476,114 +125,6 @@ int strlcpy2(char *dst, const char *src, int size)
 		*dst = 0;
 	}
 	return dst - orig;
-}
-
-/*
- * This function simply returns a locally allocated string containing
- * the ascii representation for number 'n' in decimal.
- */
-char *ultoa_r(unsigned long n, char *buffer, int size)
-{
-	char *pos;
-	
-	pos = buffer + size - 1;
-	*pos-- = '\0';
-	
-	do {
-		*pos-- = '0' + n % 10;
-		n /= 10;
-	} while (n && pos >= buffer);
-	return pos + 1;
-}
-
-/*
- * This function simply returns a locally allocated string containing
- * the ascii representation for number 'n' in decimal.
- */
-char *lltoa_r(long long int in, char *buffer, int size)
-{
-	char *pos;
-	int neg = 0;
-	unsigned long long int n;
-
-	pos = buffer + size - 1;
-	*pos-- = '\0';
-
-	if (in < 0) {
-		neg = 1;
-		n = -in;
-	}
-	else
-		n = in;
-
-	do {
-		*pos-- = '0' + n % 10;
-		n /= 10;
-	} while (n && pos >= buffer);
-	if (neg && pos > buffer)
-		*pos-- = '-';
-	return pos + 1;
-}
-
-/*
- * This function simply returns a locally allocated string containing
- * the ascii representation for signed number 'n' in decimal.
- */
-char *sltoa_r(long n, char *buffer, int size)
-{
-	char *pos;
-
-	if (n >= 0)
-		return ultoa_r(n, buffer, size);
-
-	pos = ultoa_r(-n, buffer + 1, size - 1) - 1;
-	*pos = '-';
-	return pos;
-}
-
-/*
- * This function simply returns a locally allocated string containing
- * the ascii representation for number 'n' in decimal, formatted for
- * HTML output with tags to create visual grouping by 3 digits. The
- * output needs to support at least 171 characters.
- */
-const char *ulltoh_r(unsigned long long n, char *buffer, int size)
-{
-	char *start;
-	int digit = 0;
-	
-	start = buffer + size;
-	*--start = '\0';
-	
-	do {
-		if (digit == 3 && start >= buffer + 7)
-			memcpy(start -= 7, "</span>", 7);
-
-		if (start >= buffer + 1) {
-			*--start = '0' + n % 10;
-			n /= 10;
-		}
-
-		if (digit == 3 && start >= buffer + 18)
-			memcpy(start -= 18, "<span class=\"rls\">", 18);
-
-		if (digit++ == 3)
-			digit = 1;
-	} while (n && start > buffer);
-	return start;
-}
-
-/*
- * This function simply returns a locally allocated string containing the ascii
- * representation for number 'n' in decimal, unless n is 0 in which case it
- * returns the alternate string (or an empty string if the alternate string is
- * NULL). It use is intended for limits reported in reports, where it's
- * desirable not to display anything if there is no limit. Warning! it shares
- * the same vector as ultoa_r().
- */
-const char *limit_r(unsigned long n, char *buffer, int size, const char *alt)
-{
-	return (n) ? ultoa_r(n, buffer, size) : (alt ? alt : "");
 }
 
 /* Trims the first "%f" float in a string to its minimum number of digits after
@@ -682,18 +223,6 @@ int ishex(char s)
 	if ((unsigned char)s <= 5)
 		return 1;
 	return 0;
-}
-
-/* rounds <i> down to the closest value having max 2 digits */
-unsigned int round_2dig(unsigned int i)
-{
-	unsigned int mul = 1;
-
-	while (i >= 100) {
-		i /= 10;
-		mul *= 10;
-	}
-	return i * mul;
 }
 
 /*
@@ -994,6 +523,7 @@ struct sockaddr_storage *str2sa_range(const char *str, int *port, int *low, int 
 	 * Currently, only MPTCP is defined as an alternate protocol for TCP
 	 */
 	int alt_proto = 0;
+	int explicit_type = 0;
 
 	portl = porth = porta = 0;
 	if (fqdn)
@@ -1026,16 +556,19 @@ struct sockaddr_storage *str2sa_range(const char *str, int *port, int *low, int 
 		str2 += 7;
 		proto_type = PROTO_TYPE_STREAM;
 		ctrl_type = SOCK_STREAM;
+		explicit_type = 1;
 	}
 	else if (strncmp(str2, "dgram+", 6) == 0) {
 		str2 += 6;
 		proto_type = PROTO_TYPE_DGRAM;
 		ctrl_type = SOCK_DGRAM;
+		explicit_type = 1;
 	}
 	else if (strncmp(str2, "quic+", 5) == 0) {
 		str2 += 5;
 		proto_type = PROTO_TYPE_DGRAM;
 		ctrl_type = SOCK_STREAM;
+		explicit_type = 1;
 	}
 
 	if (strncmp(str2, "unix@", 5) == 0) {
@@ -1047,12 +580,14 @@ struct sockaddr_storage *str2sa_range(const char *str, int *port, int *low, int 
 		ss.ss_family = AF_UNIX;
 		proto_type = PROTO_TYPE_DGRAM;
 		ctrl_type = SOCK_DGRAM;
+		explicit_type = 1;
 	}
 	else if (strncmp(str2, "uxst@", 5) == 0) {
 		str2 += 5;
 		ss.ss_family = AF_UNIX;
 		proto_type = PROTO_TYPE_STREAM;
 		ctrl_type = SOCK_STREAM;
+		explicit_type = 1;
 	}
 	else if (strncmp(str2, "abns@", 5) == 0) {
 		str2 += 5;
@@ -1079,6 +614,7 @@ struct sockaddr_storage *str2sa_range(const char *str, int *port, int *low, int 
 		ss.ss_family = AF_INET;
 		proto_type = PROTO_TYPE_STREAM;
 		ctrl_type = SOCK_STREAM;
+		explicit_type = 1;
 	}
 	else if (strncmp(str2, "mptcp4@", 7) == 0) {
 		str2 += 7;
@@ -1086,18 +622,21 @@ struct sockaddr_storage *str2sa_range(const char *str, int *port, int *low, int 
 		proto_type = PROTO_TYPE_STREAM;
 		ctrl_type = SOCK_STREAM;
 		alt_proto = 1;
+		explicit_type = 1;
 	}
 	else if (strncmp(str2, "udp4@", 5) == 0) {
 		str2 += 5;
 		ss.ss_family = AF_INET;
 		proto_type = PROTO_TYPE_DGRAM;
 		ctrl_type = SOCK_DGRAM;
+		explicit_type = 1;
 	}
 	else if (strncmp(str2, "tcp6@", 5) == 0) {
 		str2 += 5;
 		ss.ss_family = AF_INET6;
 		proto_type = PROTO_TYPE_STREAM;
 		ctrl_type = SOCK_STREAM;
+		explicit_type = 1;
 	}
 	else if (strncmp(str2, "mptcp6@", 7) == 0) {
 		str2 += 7;
@@ -1105,18 +644,21 @@ struct sockaddr_storage *str2sa_range(const char *str, int *port, int *low, int 
 		proto_type = PROTO_TYPE_STREAM;
 		ctrl_type = SOCK_STREAM;
 		alt_proto = 1;
+		explicit_type = 1;
 	}
 	else if (strncmp(str2, "udp6@", 5) == 0) {
 		str2 += 5;
 		ss.ss_family = AF_INET6;
 		proto_type = PROTO_TYPE_DGRAM;
 		ctrl_type = SOCK_DGRAM;
+		explicit_type = 1;
 	}
 	else if (strncmp(str2, "tcp@", 4) == 0) {
 		str2 += 4;
 		ss.ss_family = AF_UNSPEC;
 		proto_type = PROTO_TYPE_STREAM;
 		ctrl_type = SOCK_STREAM;
+		explicit_type = 1;
 	}
 	else if (strncmp(str2, "mptcp@", 6) == 0) {
 		str2 += 6;
@@ -1124,24 +666,28 @@ struct sockaddr_storage *str2sa_range(const char *str, int *port, int *low, int 
 		proto_type = PROTO_TYPE_STREAM;
 		ctrl_type = SOCK_STREAM;
 		alt_proto = 1;
+		explicit_type = 1;
 	}
 	else if (strncmp(str2, "udp@", 4) == 0) {
 		str2 += 4;
 		ss.ss_family = AF_UNSPEC;
 		proto_type = PROTO_TYPE_DGRAM;
 		ctrl_type = SOCK_DGRAM;
+		explicit_type = 1;
 	}
 	else if (strncmp(str2, "quic4@", 6) == 0) {
 		str2 += 6;
 		ss.ss_family = AF_INET;
 		proto_type = PROTO_TYPE_DGRAM;
 		ctrl_type = SOCK_STREAM;
+		explicit_type = 1;
 	}
 	else if (strncmp(str2, "quic6@", 6) == 0) {
 		str2 += 6;
 		ss.ss_family = AF_INET6;
 		proto_type = PROTO_TYPE_DGRAM;
 		ctrl_type = SOCK_STREAM;
+		explicit_type = 1;
 	}
 	else if (strncmp(str2, "fd@", 3) == 0) {
 		str2 += 3;
@@ -1449,6 +995,7 @@ struct sockaddr_storage *str2sa_range(const char *str, int *port, int *low, int 
 	if (sa_type) {
 		sa_type->proto_type = proto_type;
 		sa_type->xprt_type = (ctrl_type == SOCK_DGRAM) ? PROTO_TYPE_DGRAM : PROTO_TYPE_STREAM;
+		sa_type->explicit_type = explicit_type;
 	}
 	if (alt)
 		*alt = alt_proto;
@@ -1608,32 +1155,33 @@ void len2mask6(int len, struct in6_addr *addr)
 int str2net(const char *str, int resolve, struct in_addr *addr, struct in_addr *mask)
 {
 	__label__ out_free, out_err;
-	char *c, *s;
+	char *s = NULL;
+	const char *c;
 	int ret_val;
-
-	s = strdup(str);
-	if (!s)
-		return 0;
 
 	memset(mask, 0, sizeof(*mask));
 	memset(addr, 0, sizeof(*addr));
 
-	if ((c = strrchr(s, '/')) != NULL) {
-		*c++ = '\0';
-		/* c points to the mask */
-		if (!str2mask(c, mask))
+	if ((c = strrchr(str, '/')) != NULL) {
+		/* we have a mask */
+		if (!str2mask(c + 1, mask))
+			goto out_err;
+
+		s = my_strndup(str, c - str);
+		if (!s)
 			goto out_err;
 	}
 	else {
 		mask->s_addr = ~0U;
 	}
-	if (!inet_pton(AF_INET, s, addr)) {
+
+	if (!inet_pton(AF_INET, s ? s : str, addr)) {
 		struct hostent *he;
 
 		if (!resolve)
 			goto out_err;
 
-		if ((he = gethostbyname(s)) == NULL) {
+		if ((he = gethostbyname(s ? s : str)) == NULL) {
 			goto out_err;
 		}
 		else
@@ -1658,30 +1206,28 @@ int str2net(const char *str, int resolve, struct in_addr *addr, struct in_addr *
  */
 int str62net(const char *str, struct in6_addr *addr, unsigned char *mask)
 {
-	char *c, *s;
+	char *s = NULL;
+	const char *c;
 	int ret_val = 0;
 	char *err;
 	unsigned long len = 128;
 
-	s = strdup(str);
-	if (!s)
-		return 0;
-
 	memset(mask, 0, sizeof(*mask));
 	memset(addr, 0, sizeof(*addr));
 
-	if ((c = strrchr(s, '/')) != NULL) {
-		*c++ = '\0'; /* c points to the mask */
-		if (!*c)
+	if ((c = strrchr(str, '/')) != NULL) {
+		len = strtoul(c + 1, &err, 10);
+		if (!c[1] || (err && *err) || (unsigned)len > 128)
 			goto out_free;
 
-		len = strtoul(c, &err, 10);
-		if ((err && *err) || (unsigned)len > 128)
+		s = my_strndup(str, c - str);
+		if (!s)
 			goto out_free;
 	}
+
 	*mask = len; /* OK we have a valid mask in <len> */
 
-	if (!inet_pton(AF_INET6, s, addr))
+	if (!inet_pton(AF_INET6, s ? s : str, addr))
 		goto out_free;
 
 	ret_val = 1;
@@ -2036,8 +1582,9 @@ int addr_is_local(const struct netns_entry *ns,
  * <map> with the hexadecimal representation of their ASCII-code (2 digits)
  * prefixed by <escape>, and will store the result between <start> (included)
  * and <stop> (excluded), and will always terminate the string with a '\0'
- * before <stop>. If bytes are missing between <start> and <stop>, then the
- * conversion will be incomplete and truncated.
+ * before <stop>. If bytes are missing between <start> and <stop>, if
+ * <truncate> is non zero, then the conversion will be incomplete and
+ * truncated. Otherwise an error is returned.
  * The input string must also be zero-terminated.
  *
  * Return the address of the \0 character, or NULL on error
@@ -2045,7 +1592,7 @@ int addr_is_local(const struct netns_entry *ns,
 const char hextab[16] __nonstring = "0123456789ABCDEF";
 char *encode_string(char *start, char *stop,
 		    const char escape, const long *map,
-		    const char *string)
+		    const char *string, int truncate)
 {
 	if (start < stop) {
 		stop--; /* reserve one byte for the final '\0' */
@@ -2053,8 +1600,11 @@ char *encode_string(char *start, char *stop,
 			if (!ha_bit_test((unsigned char)(*string), map))
 				*start++ = *string;
 			else {
-				if (start + 3 >= stop)
-					break;
+				if (start + 3 >= stop) {
+					if (truncate)
+						break;
+					goto error;
+				}
 				*start++ = escape;
 				*start++ = hextab[(*string >> 4) & 15];
 				*start++ = hextab[*string & 15];
@@ -2064,6 +1614,7 @@ char *encode_string(char *start, char *stop,
 		*start = '\0';
 		return start;
 	}
+  error:
 	return NULL;
 }
 
@@ -2072,8 +1623,8 @@ char *encode_string(char *start, char *stop,
  * <chunk> instead of a string.
  */
 char *encode_chunk(char *start, char *stop,
-		    const char escape, const long *map,
-		    const struct buffer *chunk)
+		   const char escape, const long *map,
+		   const struct buffer *chunk, int truncate)
 {
 	char *str = chunk->area;
 	char *end = chunk->area + chunk->data;
@@ -2084,8 +1635,11 @@ char *encode_chunk(char *start, char *stop,
 			if (!ha_bit_test((unsigned char)(*str), map))
 				*start++ = *str;
 			else {
-				if (start + 3 >= stop)
-					break;
+				if (start + 3 >= stop) {
+					if (truncate)
+						break;
+					goto error;
+				}
 				*start++ = escape;
 				*start++ = hextab[(*str >> 4) & 15];
 				*start++ = hextab[*str & 15];
@@ -2095,6 +1649,7 @@ char *encode_chunk(char *start, char *stop,
 		*start = '\0';
 		return start;
 	}
+  error:
 	return NULL;
 }
 
@@ -2185,52 +1740,138 @@ int chunk_escape_string(struct buffer *chunk, const char *str, size_t len)
 	return 0;
 }
 
-/* CBOR helper to encode an uint64 value with prefix (3bits MAJOR type)
- * according to RFC8949
+/* helper to encode a single byte in hex form
  *
- * CBOR encode ctx is provided in <ctx>
- *
- * Returns the position of the last written byte on success and NULL on
- * error. The function cannot write past <stop>
+ * Returns the address of the byte immediately after the last written byte
+ * on success, or NULL on error. It will not append terminating NULL byte.
  */
-char *cbor_encode_uint64_prefix(struct cbor_encode_ctx *ctx,
-                                char *start, char *stop, uint64_t value,
-                                uint8_t prefix)
+static inline char *_encode_byte_hex(char *start, char *stop, unsigned char byte)
 {
-	int nb_bytes = 0;
+	/* hex form requires 2 bytes */
+	if ((stop - start) < 2)
+		return NULL;
+	*start++ = hextab[(byte >> 4) & 15];
+	*start++ = hextab[byte & 15];
+	return start;
+}
 
+static inline int _cbor_encode_uint64_prefix(uint64_t value, uint8_t *prefix)
+{
+
+	int nb_bytes = 0;
 	/*
 	 * For encoding logic, see:
 	 * https://www.rfc-editor.org/rfc/rfc8949.html#name-specification-of-the-cbor-e
 	 */
 	if (value < 24) {
 		/* argument is the value itself */
-		prefix |= value;
+		*prefix |= value;
 	}
 	else {
 		if (value <= 0xFFU) {
 			/* 1-byte */
 			nb_bytes = 1;
-			prefix |= 24; // 0x18
+			*prefix |= 24; // 0x18
 		}
 		else if (value <= 0xFFFFU) {
 			/* 2 bytes */
 			nb_bytes = 2;
-			prefix |= 25; // 0x19
+			*prefix |= 25; // 0x19
 		}
 		else if (value <= 0xFFFFFFFFU) {
 			/* 4 bytes */
 			nb_bytes = 4;
-			prefix |= 26; // 0x1A
+			*prefix |= 26; // 0x1A
 		}
 		else {
 			/* 8 bytes */
 			nb_bytes = 8;
-			prefix |= 27; // 0x1B
+			*prefix |= 27; // 0x1B
 		}
 	}
 
-	start = ctx->e_fct_byte(ctx, start, stop, prefix);
+	return nb_bytes;
+}
+
+
+/* CBOR helper to encode an uint64 value with prefix (3bits MAJOR type)
+ * according to RFC8949 in bin form.
+ *
+ * Returns the address of the byte immediately after the last written byte
+ * on success, or NULL on error. The function cannot write past <stop>.
+ * It will not append terminating NULL byte.
+ */
+char *cbor_encode_uint64_prefix_bin(char *start, char *stop, uint64_t value,
+                                    uint8_t prefix)
+{
+	int nb_bytes;
+
+
+	nb_bytes = _cbor_encode_uint64_prefix(value, &prefix);
+
+	if (stop - start < 1)
+		return NULL;
+
+	*start++ = prefix;
+
+	if (start + nb_bytes >= stop)
+		return NULL;
+
+#if defined(__x86_64__)
+	/* x86_64 is little endian while CBOR expects big endian, so
+	 * let's invert bit order, hopefully we can leverage hton{s,l},
+	 * given the number of bytes in <value>, to revert all the bytes
+	 * from <value> at once which is less costly than writing 1 byte
+	 * at a time.
+	 */
+	switch (nb_bytes) {
+		case 2:
+			value = htons(value);
+			break;
+		case 4:
+			value = htonl(value);
+			break;
+		case 8:
+			value = my_htonll(value);
+			break;
+		default:
+			/* nothing to do */
+			break;
+	}
+	memcpy(start, &value, nb_bytes);
+	start += nb_bytes;
+#else
+	/* encode 1 byte at a time from higher bits to lower bits */
+	while (nb_bytes) {
+		uint8_t cur_byte = (value >> ((nb_bytes - 1) * 8)) & 0xFFU;
+
+		*start++ = cur_byte;
+		if (start == NULL)
+			return NULL;
+
+		nb_bytes--;
+	}
+#endif
+
+	return start;
+}
+
+/* CBOR helper to encode an uint64 value with prefix (3bits MAJOR type)
+ * according to RFC8949 in hex form.
+ *
+ * Returns the address of the byte immediately after the last written byte
+ * on success, or NULL on error. The function cannot write past <stop>.
+ * It will not append terminating NULL byte.
+ */
+char *cbor_encode_uint64_prefix_hex(char *start, char *stop, uint64_t value,
+                                    uint8_t prefix)
+{
+	int nb_bytes;
+
+
+	nb_bytes = _cbor_encode_uint64_prefix(value, &prefix);
+
+	start = _encode_byte_hex(start, stop, prefix);
 	if (start == NULL)
 		return NULL;
 
@@ -2238,7 +1879,7 @@ char *cbor_encode_uint64_prefix(struct cbor_encode_ctx *ctx,
 	while (nb_bytes) {
 		uint8_t cur_byte = (value >> ((nb_bytes - 1) * 8)) & 0xFFU;
 
-		start = ctx->e_fct_byte(ctx, start, stop, cur_byte);
+		start = _encode_byte_hex(start, stop, cur_byte);
 		if (start == NULL)
 			return NULL;
 
@@ -2248,15 +1889,14 @@ char *cbor_encode_uint64_prefix(struct cbor_encode_ctx *ctx,
 	return start;
 }
 
-/* CBOR helper to encode an int64 value according to RFC8949
+
+/* CBOR helper to encode an int64 value according to RFC8949 in bin form
  *
- * CBOR encode ctx is provided in <ctx>
- *
- * Returns the position of the last written byte on success and NULL on
- * error. The function cannot write past <stop>
+ * Returns the address of the byte immediately after the last written byte
+ * on success, or NULL on error. The function cannot write past <stop>.
+ * It will not append terminating NULL byte.
  */
-char *cbor_encode_int64(struct cbor_encode_ctx *ctx,
-                        char *start, char *stop, int64_t value)
+char *cbor_encode_int64_bin(char *start, char *stop, int64_t value)
 {
 	uint64_t absolute_value = llabs(value);
 	int cbor_prefix;
@@ -2272,37 +1912,73 @@ char *cbor_encode_int64(struct cbor_encode_ctx *ctx,
 		/* N-1 for negative int */
 		absolute_value -= 1;
 	}
-	return cbor_encode_uint64_prefix(ctx, start, stop,
-	                                 absolute_value, cbor_prefix);
+	return cbor_encode_uint64_prefix_bin(start, stop,
+	                                     absolute_value, cbor_prefix);
 }
 
-/* CBOR helper to encode a <prefix> string chunk according to RFC8949
+/* CBOR helper to encode an int64 value according to RFC8949 in hex form
  *
- * if <bytes> is NULL, then only the <prefix> (with length) will be
- * emitted
- *
- * CBOR encode ctx is provided in <ctx>
- *
- * Returns the position of the last written byte on success and NULL on
- * error. The function cannot write past <stop>
+ * Returns the address of the byte immediately after the last written byte
+ * on success, or NULL on error. The function cannot write past <stop>.
+ * It will not append terminating NULL byte.
  */
-char *cbor_encode_bytes_prefix(struct cbor_encode_ctx *ctx,
-                               char *start, char *stop,
-                               const char *bytes, size_t len,
-                               uint8_t prefix)
+char *cbor_encode_int64_hex(char *start, char *stop, int64_t value)
+{
+	uint64_t absolute_value = llabs(value);
+	int cbor_prefix;
+
+	/*
+	 * For encoding logic, see:
+	 * https://www.rfc-editor.org/rfc/rfc8949.html#name-specification-of-the-cbor-e
+	 */
+	if (value >= 0)
+		cbor_prefix = 0x00; // unsigned int
+	else {
+		cbor_prefix = 0x20; // negative int
+		/* N-1 for negative int */
+		absolute_value -= 1;
+	}
+	return cbor_encode_uint64_prefix_hex(start, stop,
+	                                     absolute_value, cbor_prefix);
+}
+
+static inline char *_cbor_encode_bytes_prefix_bin(char *start, char *stop,
+                                                  const char *bytes, size_t len,
+                                                  uint8_t prefix)
+{
+	/* write prefix (with text length as argument) */
+	start = cbor_encode_uint64_prefix_bin(start, stop,
+	                                      len, prefix);
+	if (start == NULL)
+		return NULL;
+
+	/* write actual bytes if provided */
+	if (bytes) {
+		if (start + len >= stop)
+			return NULL;
+		memcpy(start, bytes, len);
+		start += len;
+	}
+
+	return start;
+}
+
+static inline char *_cbor_encode_bytes_prefix_hex(char *start, char *stop,
+                                                  const char *bytes, size_t len,
+                                                  uint8_t prefix)
 {
 
 	size_t it = 0;
 
 	/* write prefix (with text length as argument) */
-	start = cbor_encode_uint64_prefix(ctx, start, stop,
-	                                  len, prefix);
+	start = cbor_encode_uint64_prefix_hex(start, stop,
+	                                      len, prefix);
 	if (start == NULL)
 		return NULL;
 
 	/* write actual bytes if provided */
 	while (bytes && it < len) {
-		start = ctx->e_fct_byte(ctx, start, stop, bytes[it]);
+		start = _encode_byte_hex(start, stop, bytes[it]);
 		if (start == NULL)
 			return NULL;
 		it++;
@@ -2310,37 +1986,100 @@ char *cbor_encode_bytes_prefix(struct cbor_encode_ctx *ctx,
 	return start;
 }
 
-/* CBOR helper to encode a text chunk according to RFC8949
+/* CBOR helper to encode a <prefix> string chunk according to RFC8949 in
+ * bin form.
  *
- * if <text> is NULL, then only the text prefix (with length) will be emitted
- *
- * CBOR encode ctx is provided in <ctx>
- *
- * Returns the position of the last written byte on success and NULL on
- * error. The function cannot write past <stop>
- */
-char *cbor_encode_text(struct cbor_encode_ctx *ctx,
-                       char *start, char *stop,
-                       const char *text, size_t len)
-{
-	return cbor_encode_bytes_prefix(ctx, start, stop, text, len, 0x60);
-}
-
-/* CBOR helper to encode a byte string chunk according to RFC8949
- *
- * if <bytes> is NULL, then only the byte string prefix (with length) will be
+ * if <bytes> is NULL, then only the <prefix> (with length) will be
  * emitted
  *
  * CBOR encode ctx is provided in <ctx>
  *
- * Returns the position of the last written byte on success and NULL on
- * error. The function cannot write past <stop>
+ * Returns the address of the byte immediately after the last written byte
+ * on success, or NULL on error. The function cannot write past <stop>.
+ * It will not append terminating NULL byte.
  */
-char *cbor_encode_bytes(struct cbor_encode_ctx *ctx,
-                        char *start, char *stop,
-                        const char *bytes, size_t len)
+char *cbor_encode_bytes_prefix_bin(char *start, char *stop,
+                                   const char *bytes, size_t len,
+                                   uint8_t prefix)
 {
-	return cbor_encode_bytes_prefix(ctx, start, stop, bytes, len, 0x40);
+	return _cbor_encode_bytes_prefix_bin(start, stop, bytes, len, prefix);
+}
+
+/* CBOR helper to encode a <prefix> string chunk according to RFC8949 in
+ * hex form.
+ *
+ * if <bytes> is NULL, then only the <prefix> (with length) will be
+ * emitted
+ *
+ * CBOR encode ctx is provided in <ctx>
+ *
+ * Returns the address of the byte immediately after the last written byte
+ * on success, or NULL on error. The function cannot write past <stop>.
+ * It will not append terminating NULL byte.
+ */
+char *cbor_encode_bytes_prefix_hex(char *start, char *stop,
+                                   const char *bytes, size_t len,
+                                   uint8_t prefix)
+{
+	return _cbor_encode_bytes_prefix_hex(start, stop, bytes, len, prefix);
+}
+
+/* CBOR helper to encode a text chunk according to RFC8949 in bin form.
+ *
+ * if <text> is NULL, then only the text prefix (with length) will be emitted
+ *
+ * Returns the address of the byte immediately after the last written byte
+ * on success, or NULL on error. The function cannot write past <stop>.
+ * It will not append terminating NULL byte.
+ */
+char *cbor_encode_text_bin(char *start, char *stop,
+                           const char *text, size_t len)
+{
+	return _cbor_encode_bytes_prefix_bin(start, stop, text, len, 0x60);
+}
+
+/* CBOR helper to encode a text chunk according to RFC8949 in hex form.
+ *
+ * if <text> is NULL, then only the text prefix (with length) will be emitted
+ *
+ * Returns the address of the byte immediately after the last written byte
+ * on success, or NULL on error. The function cannot write past <stop>.
+ * It will not append terminating NULL byte.
+ */
+char *cbor_encode_text_hex(char *start, char *stop,
+                           const char *text, size_t len)
+{
+	return _cbor_encode_bytes_prefix_hex(start, stop, text, len, 0x60);
+}
+
+/* CBOR helper to encode a byte string chunk according to RFC8949 in bin form.
+ *
+ * if <bytes> is NULL, then only the byte string prefix (with length) will be
+ * emitted
+ *
+ * Returns the address of the byte immediately after the last written byte
+ * on success, or NULL on error. The function cannot write past <stop>.
+ * It will not append terminating NULL byte.
+ */
+char *cbor_encode_bytes_bin(char *start, char *stop,
+                            const char *bytes, size_t len)
+{
+	return _cbor_encode_bytes_prefix_bin(start, stop, bytes, len, 0x40);
+}
+
+/* CBOR helper to encode a byte string chunk according to RFC8949 in hex form.
+ *
+ * if <bytes> is NULL, then only the byte string prefix (with length) will be
+ * emitted
+ *
+ * Returns the address of the byte immediately after the last written byte
+ * on success, or NULL on error. The function cannot write past <stop>.
+ * It will not append terminating NULL byte.
+ */
+char *cbor_encode_bytes_hex(char *start, char *stop,
+                            const char *bytes, size_t len)
+{
+	return _cbor_encode_bytes_prefix_hex(start, stop, bytes, len, 0x40);
 }
 
 /* Check a string for using it in a CSV output format. If the string contains
@@ -2460,7 +2199,11 @@ int url_decode(char *string, int in_form)
 		case '%' :
 			if (!ishex(in[1]) || !ishex(in[2]))
 				goto end;
-			*out++ = (hex2i(in[1]) << 4) + hex2i(in[2]);
+			*out = (hex2i(in[1]) << 4) + hex2i(in[2]);
+			/* forbid %00 which cannot be represented in a string */
+			if (!*out)
+				goto end;
+			out++;
 			in += 2;
 			break;
 		case '?':
@@ -2476,227 +2219,6 @@ int url_decode(char *string, int in_form)
  end:
 	*out = 0;
 	return ret;
-}
-
-unsigned int str2ui(const char *s)
-{
-	return __str2ui(s);
-}
-
-unsigned int str2uic(const char *s)
-{
-	return __str2uic(s);
-}
-
-unsigned int strl2ui(const char *s, int len)
-{
-	return __strl2ui(s, len);
-}
-
-unsigned int strl2uic(const char *s, int len)
-{
-	return __strl2uic(s, len);
-}
-
-unsigned int read_uint(const char **s, const char *end)
-{
-	return __read_uint(s, end);
-}
-
-/* This function reads an unsigned integer from the string pointed to by <s> and
- * returns it. The <s> pointer is adjusted to point to the first unread char. The
- * function automatically stops at <end>. If the number overflows, the 2^64-1
- * value is returned.
- */
-unsigned long long int read_uint64(const char **s, const char *end)
-{
-	const char *ptr = *s;
-	unsigned long long int i = 0, tmp;
-	unsigned int j;
-
-	while (ptr < end) {
-
-		/* read next char */
-		j = *ptr - '0';
-		if (j > 9)
-			goto read_uint64_end;
-
-		/* add char to the number and check overflow. */
-		tmp = i * 10;
-		if (tmp / 10 != i) {
-			i = ULLONG_MAX;
-			goto read_uint64_eat;
-		}
-		if (ULLONG_MAX - tmp < j) {
-			i = ULLONG_MAX;
-			goto read_uint64_eat;
-		}
-		i = tmp + j;
-		ptr++;
-	}
-read_uint64_eat:
-	/* eat each numeric char */
-	while (ptr < end) {
-		if ((unsigned int)(*ptr - '0') > 9)
-			break;
-		ptr++;
-	}
-read_uint64_end:
-	*s = ptr;
-	return i;
-}
-
-/* This function reads an integer from the string pointed to by <s> and returns
- * it. The <s> pointer is adjusted to point to the first unread char. The function
- * automatically stops at <end>. Il the number is bigger than 2^63-2, the 2^63-1
- * value is returned. If the number is lowest than -2^63-1, the -2^63 value is
- * returned.
- */
-long long int read_int64(const char **s, const char *end)
-{
-	unsigned long long int i = 0;
-	int neg = 0;
-
-	/* Look for minus char. */
-	if (**s == '-') {
-		neg = 1;
-		(*s)++;
-	}
-	else if (**s == '+')
-		(*s)++;
-
-	/* convert as positive number. */
-	i = read_uint64(s, end);
-
-	if (neg) {
-		if (i > 0x8000000000000000ULL)
-			return LLONG_MIN;
-		return -i;
-	}
-	if (i > 0x7fffffffffffffffULL)
-		return LLONG_MAX;
-	return i;
-}
-
-/* This one is 7 times faster than strtol() on athlon with checks.
- * It returns the value of the number composed of all valid digits read,
- * and can process negative numbers too.
- */
-int strl2ic(const char *s, int len)
-{
-	int i = 0;
-	int j, k;
-
-	if (len > 0) {
-		if (*s != '-') {
-			/* positive number */
-			while (len-- > 0) {
-				j = (*s++) - '0';
-				k = i * 10;
-				if (j > 9)
-					break;
-				i = k + j;
-			}
-		} else {
-			/* negative number */
-			s++;
-			while (--len > 0) {
-				j = (*s++) - '0';
-				k = i * 10;
-				if (j > 9)
-					break;
-				i = k - j;
-			}
-		}
-	}
-	return i;
-}
-
-
-/* This function reads exactly <len> chars from <s> and converts them to a
- * signed integer which it stores into <ret>. It accurately detects any error
- * (truncated string, invalid chars, overflows). It is meant to be used in
- * applications designed for hostile environments. It returns zero when the
- * number has successfully been converted, non-zero otherwise. When an error
- * is returned, the <ret> value is left untouched. It is yet 5 to 40 times
- * faster than strtol().
- */
-int strl2irc(const char *s, int len, int *ret)
-{
-	int i = 0;
-	int j;
-
-	if (!len)
-		return 1;
-
-	if (*s != '-') {
-		/* positive number */
-		while (len-- > 0) {
-			j = (*s++) - '0';
-			if (j > 9)            return 1; /* invalid char */
-			if (i > INT_MAX / 10) return 1; /* check for multiply overflow */
-			i = i * 10;
-			if (i + j < i)        return 1; /* check for addition overflow */
-			i = i + j;
-		}
-	} else {
-		/* negative number */
-		s++;
-		while (--len > 0) {
-			j = (*s++) - '0';
-			if (j > 9)             return 1; /* invalid char */
-			if (i < INT_MIN / 10)  return 1; /* check for multiply overflow */
-			i = i * 10;
-			if (i - j > i)         return 1; /* check for subtract overflow */
-			i = i - j;
-		}
-	}
-	*ret = i;
-	return 0;
-}
-
-
-/* This function reads exactly <len> chars from <s> and converts them to a
- * signed integer which it stores into <ret>. It accurately detects any error
- * (truncated string, invalid chars, overflows). It is meant to be used in
- * applications designed for hostile environments. It returns zero when the
- * number has successfully been converted, non-zero otherwise. When an error
- * is returned, the <ret> value is left untouched. It is about 3 times slower
- * than strl2irc().
- */
-
-int strl2llrc(const char *s, int len, long long *ret)
-{
-	long long i = 0;
-	int j;
-
-	if (!len)
-		return 1;
-
-	if (*s != '-') {
-		/* positive number */
-		while (len-- > 0) {
-			j = (*s++) - '0';
-			if (j > 9)              return 1; /* invalid char */
-			if (i > LLONG_MAX / 10LL) return 1; /* check for multiply overflow */
-			i = i * 10LL;
-			if (i + j < i)          return 1; /* check for addition overflow */
-			i = i + j;
-		}
-	} else {
-		/* negative number */
-		s++;
-		while (--len > 0) {
-			j = (*s++) - '0';
-			if (j > 9)              return 1; /* invalid char */
-			if (i < LLONG_MIN / 10LL) return 1; /* check for multiply overflow */
-			i = i * 10LL;
-			if (i - j > i)          return 1; /* check for subtract overflow */
-			i = i - j;
-		}
-	}
-	*ret = i;
-	return 0;
 }
 
 /* This function is used with pat_parse_dotted_ver(). It converts a string
@@ -3343,10 +2865,8 @@ unsigned int inetaddr_host_lim(const char *text, const char *stop)
 
 	p = text;
 	while (1) {
-		if (((unsigned)(*p - '0')) <= 9 && p < stop) {
+		while (p < stop && ((unsigned)(*p - '0')) <= 9)
 			p++;
-			continue;
-		}
 
 		/* here, we have a complete byte between <text> and <p> (exclusive) */
 		if (p == text)
@@ -3394,10 +2914,8 @@ unsigned int inetaddr_host_lim_ret(char *text, char *stop, char **ret)
 
 	p = text;
 	while (1) {
-		if (((unsigned)(*p - '0')) <= 9 && p < stop) {
+		while (p < stop && ((unsigned)(*p - '0')) <= 9)
 			p++;
-			continue;
-		}
 
 		/* here, we have a complete byte between <text> and <p> (exclusive) */
 		if (p == text)
@@ -3546,12 +3064,6 @@ int get_std_op(const char *str)
 	if (ret == -1 || str[2] != '\0')
 		return -1;
 	return ret;
-}
-
-/* hash a 32-bit integer to another 32-bit integer */
-unsigned int full_hash(unsigned int a)
-{
-	return __full_hash(a);
 }
 
 /* Return the bit position in mask <m> of the nth bit set of rank <r>, between
@@ -3836,6 +3348,90 @@ int ipcmp2net(const struct sockaddr_storage *addr, const struct net_addr *net)
 	return 1;
 }
 
+/* IPv4 networks that are certainly local, hence trusted, in host order */
+static const struct {
+	uint32_t net, mask;
+} ipv4_trusted[] = {
+	{ 0x00000000, 0xff000000 }, /* 0.0.0.0/8      "this" network (RFC1122) */
+	{ 0x0a000000, 0xff000000 }, /* 10.0.0.0/8     private (RFC1918)        */
+	{ 0x7f000000, 0xff000000 }, /* 127.0.0.0/8    loopback (RFC1122)       */
+	{ 0xa9fe0000, 0xffff0000 }, /* 169.254.0.0/16 link-local (RFC3927)     */
+	{ 0xac100000, 0xfff00000 }, /* 172.16.0.0/12  private (RFC1918)        */
+	{ 0xc0a80000, 0xffff0000 }, /* 192.168.0.0/16 private (RFC1918)        */
+};
+
+/* IPv6 networks that are certainly local, hence trusted, applied to the upper
+ * 64 bits of the address in host order. :: and ::1 are handled separately.
+ */
+static const struct {
+	uint64_t net, mask;
+} ipv6_trusted[] = {
+	{ 0xfc00000000000000ULL, 0xfe00000000000000ULL }, /* fc00::/7  unique local (RFC4193) */
+	{ 0xfe80000000000000ULL, 0xffc0000000000000ULL }, /* fe80::/10 link-local (RFC4291)   */
+	{ 0xfec0000000000000ULL, 0xffc0000000000000ULL }, /* fec0::/10 site-local (RFC3879)   */
+};
+
+/* Returns non-zero if <addr> is an AF_INET or AF_INET6 address that is not
+ * necessarily trusted, otherwise zero. An untrusted address is one which might
+ * possibly belong to a network out of our local authority (i.e. not loopback,
+ * link-local, site-local, rfc1918, etc). Other families (e.g. AF_UNIX) and
+ * local addresses are considered trusted. Those which are not supposed to be
+ * usable (e.g. 224/3) are considered untrusted since we don't know how they'd
+ * arrive here and might result from non-standard network setups. There's a
+ * gray area for those that are not explicitly local but shouldn't be on the
+ * public internet, such as 198.18/15 (benchmark), the documentation ones
+ * (192.0.0/24, 192.0.2/24, etc) and even CGN (100.64/10) but these ones are
+ * not supposed to be used in production on local networks, so either they are
+ * expected to reproduce a public setup and they should be seen as untrusted,
+ * or they may convey traffic from untrusted sources (CGN), so let's consider
+ * them as untrusted.
+ */
+int is_ip_untrusted(const struct sockaddr_storage *addr)
+{
+	const struct in6_addr *a6;
+	uint64_t hi, lo;
+	uint32_t v4;
+	int i;
+
+	if (addr->ss_family == AF_INET) {
+		v4 = ntohl(((const struct sockaddr_in *)addr)->sin_addr.s_addr);
+		/* fall back to network check below */
+	}
+	else if (addr->ss_family == AF_INET6) {
+		a6 = &((const struct sockaddr_in6 *)addr)->sin6_addr;
+		hi = read_n64(&a6->s6_addr[0]);
+		lo = read_n64(&a6->s6_addr[8]);
+
+		/* non-local net ? */
+		if (hi) {
+			for (i = 0; i < sizeof(ipv6_trusted) / sizeof(*ipv6_trusted); i++)
+				if ((hi & ipv6_trusted[i].mask) == ipv6_trusted[i].net)
+					return 0;
+			/* not local hence untrusted */
+			return 1;
+		}
+
+		if ((lo >> 32) != 0xffff) {
+			/* :: (unspecified) and ::1 (loopback) are trusted */
+			return lo > 1;
+		}
+
+		/* IPv4-mapped (RFC4291): ::ffff:a.b.c.d */
+		v4 = (uint32_t)lo;
+		/* fall back to network check below */
+	}
+	else {
+		/* other families are local */
+		return 0;
+	}
+
+	/* check IPv4 networks */
+	for (i = 0; i < sizeof(ipv4_trusted) / sizeof(*ipv4_trusted); i++)
+		if ((v4 & ipv4_trusted[i].mask) == ipv4_trusted[i].net)
+			return 0;
+	return 1;
+}
+
 /* copy IP address from <source> into <dest>
  * The caller must allocate and clear <dest> before calling.
  * The source must be in either AF_INET or AF_INET6 family, or the destination
@@ -3892,6 +3488,72 @@ size_t ipaddrcpy(unsigned char *buf, const struct sockaddr_storage *saddr)
 	return p - buf;
 }
 
+/* cache of conversions from time_t to struct tm via localtime() and gmtime(). */
+static THREAD_LOCAL struct {
+	time_t sec;
+	struct tm tm;
+} localtime_cache[TIME_CACHE_SLOTS], gmtime_cache[TIME_CACHE_SLOTS];
+
+/* slot where most recent value was stored */
+static THREAD_LOCAL uint localtime_cache_slot, gmtime_cache_slot;
+
+/* This function converts the time_t value <now> into a broken out struct tm
+ * which must be allocated by the caller. It is highly recommended to use this
+ * function instead of localtime() because that one requires a time_t* which
+ * is not always compatible with tv_sec depending on OS/hardware combinations.
+ * Also it implements a cache that avoids internal libc contention on tz_lock
+ * when entering __tz_convert().
+ */
+void get_localtime(const time_t now, struct tm *tm)
+{
+	uint32_t idx;
+
+	/* visit recent entries in age order */
+	idx = localtime_cache_slot;
+	do {
+		if (likely(localtime_cache[idx].sec == now)) {
+			/* that's a hit, return the cached entry */
+			*tm = localtime_cache[idx].tm;
+			return;
+		}
+		idx = (idx - 1) % TIME_CACHE_SLOTS;
+	} while (idx != localtime_cache_slot);
+
+	/* that's a miss, convert the time and cache it */
+	localtime_r(&now, tm);
+	localtime_cache_slot = (localtime_cache_slot + 1) % TIME_CACHE_SLOTS;
+	localtime_cache[localtime_cache_slot].sec = now;
+	localtime_cache[localtime_cache_slot].tm = *tm;
+}
+
+/* This function converts the time_t value <now> into a broken out struct tm
+ * which must be allocated by the caller. It is highly recommended to use this
+ * function instead of gmtime() because that one requires a time_t* which
+ * is not always compatible with tv_sec depending on OS/hardware combinations.
+ * Also it implements a cache that avoids internal libc contention on tz_lock
+ * when entering __tz_convert().
+ */
+void get_gmtime(const time_t now, struct tm *tm)
+{
+	uint32_t idx;
+
+	/* visit recent entries in age order */
+	idx = gmtime_cache_slot;
+	do {
+		if (likely(gmtime_cache[idx].sec == now)) {
+			/* that's a hit, return the cached entry */
+			*tm = gmtime_cache[idx].tm;
+			return;
+		}
+		idx = (idx - 1) % TIME_CACHE_SLOTS;
+	} while (idx != gmtime_cache_slot);
+
+	/* that's a miss, convert the time and cache it */
+	gmtime_r(&now, tm);
+	gmtime_cache_slot = (gmtime_cache_slot + 1) % TIME_CACHE_SLOTS;
+	gmtime_cache[gmtime_cache_slot].sec = now;
+	gmtime_cache[gmtime_cache_slot].tm = *tm;
+}
 
 char *human_time(int t, short hz_div) {
 	static char rv[sizeof("24855d23h")+1];	// longest of "23h59m" and "59m59s"
@@ -5430,387 +5092,6 @@ void debug_hexdump(FILE *out, const char *pfx, const char *buf,
 	}
 }
 
-/* Tries to report the executable path name on platforms supporting this. If
- * not found or not possible, returns NULL.
- */
-const char *get_exec_path()
-{
-	const char *ret = NULL;
-
-#if defined(__linux__) && defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 16))
-	long execfn = getauxval(AT_EXECFN);
-
-	if (execfn && execfn != ENOENT)
-		ret = (const char *)execfn;
-#elif defined(__FreeBSD__)
-#if __FreeBSD_version < 1300058
-	Elf_Auxinfo *auxv;
-	for (auxv = __elf_aux_vector; auxv->a_type != AT_NULL; ++auxv) {
-		if (auxv->a_type == AT_EXECPATH) {
-			ret = (const char *)auxv->a_un.a_ptr;
-			break;
-		}
-	}
-#else
-	static char execpath[MAXPATHLEN];
-
-	if (execpath[0] == '\0')
-		elf_aux_info(AT_EXECPATH, execpath, MAXPATHLEN);
-	if (execpath[0] != '\0')
-		ret = execpath;
-#endif
-#elif defined(__NetBSD__)
-	AuxInfo *auxv;
-	for (auxv = _dlauxinfo(); auxv->a_type != AT_NULL; ++auxv) {
-		if (auxv->a_type == AT_SUN_EXECNAME) {
-			ret = (const char *)auxv->a_v;
-			break;
-		}
-	}
-#elif defined(__sun)
-	ret = getexecname();
-#endif
-	return ret;
-}
-
-#if (defined(__ELF__) && !defined(__linux__)) || defined(USE_DL)
-/* calls dladdr() or dladdr1() on <addr> and <dli>. If dladdr1 is available,
- * also returns the symbol size in <size>, otherwise returns 0 there.
- */
-static int dladdr_and_size(const void *addr, Dl_info *dli, size_t *size)
-{
-	int ret;
-#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 3)) // most detailed one
-	const ElfW(Sym) *sym __attribute__((may_alias));
-
-	ret = dladdr1(addr, dli, (void **)&sym, RTLD_DL_SYMENT);
-	if (ret)
-		*size = sym ? sym->st_size : 0;
-#else
-#if defined(__sun)
-	ret = dladdr((void *)addr, dli);
-#else
-	ret = dladdr(addr, dli);
-#endif
-	*size = 0;
-#endif
-	return ret;
-}
-
-/* Sets build_is_static to true if we detect a static build. Some older glibcs
- * tend to crash inside dlsym() in static builds, but tests show that at least
- * dladdr() still works (and will fail to resolve anything of course). Thus we
- * try to determine if we're on a static build to avoid calling dlsym() in this
- * case.
- */
-void check_if_static_build()
-{
-	Dl_info dli = { };
-	size_t size = 0;
-
-	/* Now let's try to be smarter */
-	if (!dladdr_and_size(&main, &dli, &size))
-		build_is_static = 1;
-	else
-		build_is_static = 0;
-}
-
-INITCALL0(STG_PREPARE, check_if_static_build);
-
-/* Tries to retrieve the address of the first occurrence symbol <name>.
- * Note that NULL in return is not always an error as a symbol may have that
- * address in special situations.
- */
-void *get_sym_curr_addr(const char *name)
-{
-	void *ptr = NULL;
-
-#ifdef RTLD_DEFAULT
-	if (!build_is_static)
-		ptr = dlsym(RTLD_DEFAULT, name);
-#endif
-	return ptr;
-}
-
-
-/* Tries to retrieve the address of the next occurrence of symbol <name>
- * Note that NULL in return is not always an error as a symbol may have that
- * address in special situations.
- */
-void *get_sym_next_addr(const char *name)
-{
-	void *ptr = NULL;
-
-#ifdef RTLD_NEXT
-	if (!build_is_static)
-		ptr = dlsym(RTLD_NEXT, name);
-#endif
-	return ptr;
-}
-
-#else /* elf & linux & dl */
-
-/* no possible resolving on other platforms at the moment */
-void *get_sym_curr_addr(const char *name)
-{
-	return NULL;
-}
-
-void *get_sym_next_addr(const char *name)
-{
-	return NULL;
-}
-
-#endif /* elf & linux & dl */
-
-/* Tries to append to buffer <buf> some indications about the symbol at address
- * <addr> using the following form:
- *   lib:+0xoffset              (unresolvable address from lib's base)
- *   main+0xoffset              (unresolvable address from main (+/-))
- *   lib:main+0xoffset          (unresolvable lib address from main (+/-))
- *   name                       (resolved exact exec address)
- *   lib:name                   (resolved exact lib address)
- *   name+0xoffset/0xsize       (resolved address within exec symbol)
- *   lib:name+0xoffset/0xsize   (resolved address within lib symbol)
- *
- * The file name (lib or executable) is limited to what lies between the last
- * '/' and the first following '.'. An optional prefix <pfx> is prepended before
- * the output if not null. The file is not dumped when it's the same as the one
- * that contains the "main" symbol, or when __ELF__ && USE_DL are not set.
- *
- * The symbol's base address is returned, or NULL when unresolved, in order to
- * allow the caller to match it against known ones.
- */
-const void *resolve_sym_name(struct buffer *buf, const char *pfx, const void *addr)
-{
-	const struct {
-		const void *func;
-		const char *name;
-	} fcts[] = {
-#define DEF_SYM(sym, ...) { .func = ({ __VA_ARGS__; sym; }), .name = #sym }
-		DEF_SYM(process_stream),
-		DEF_SYM(task_run_applet),
-		DEF_SYM(run_poll_loop),
-		DEF_SYM(run_tasks_from_lists),
-		DEF_SYM(process_runnable_tasks),
-		DEF_SYM(sc_conn_io_cb),
-		DEF_SYM(sock_conn_iocb),
-		DEF_SYM(dgram_fd_handler),
-		DEF_SYM(listener_accept),
-		DEF_SYM(manage_global_listener_queue),
-		DEF_SYM(poller_pipe_io_handler),
-		DEF_SYM(mworker_accept_wrapper),
-		DEF_SYM(session_expire_embryonic),
-		DEF_SYM(ha_dump_backtrace, extern void ha_dump_backtrace(struct buffer *, const char *, int)),
-		DEF_SYM(cli_io_handler, extern void cli_io_handler(struct appctx*)),
-#ifdef USE_THREAD
-		DEF_SYM(accept_queue_process),
-#endif
-#ifdef USE_LUA
-		DEF_SYM(hlua_process_task),
-#endif
-#ifdef SSL_MODE_ASYNC
-		DEF_SYM(ssl_async_fd_free),
-		DEF_SYM(ssl_async_fd_handler),
-#endif
-#ifdef USE_QUIC
-		DEF_SYM(quic_conn_sock_fd_iocb),
-#endif
-#undef DEF_SYM
-	};
-
-#if (defined(__ELF__) && !defined(__linux__)) || defined(USE_DL)
-	static Dl_info dli_main;
-	static int dli_main_done; // 0 = not resolved, 1 = resolve in progress, 2 = done
-	__decl_thread_var(static HA_SPINLOCK_T dladdr_lock);
-	sigset_t new_mask, old_mask;
-	int isolated;
-	Dl_info dli;
-	size_t size = 0;
-	const char *fname, *p;
-#endif
-	size_t dist, best_dist;
-	int i, best_idx;
-
-	if (pfx)
-		chunk_appendf(buf, "%s", pfx);
-
-	best_idx = -1; best_dist = ~0;
-	for (i = 0; i < sizeof(fcts) / sizeof(fcts[0]); i++) {
-		if (addr < (void*)fcts[i].func)
-			continue;
-		dist = addr - (void*)fcts[i].func;
-		if (dist < (1<<18) && dist < best_dist) {
-			best_dist = dist;
-			best_idx = i;
-			if (!dist)
-				break;
-		}
-	}
-
-	/* if that's an exact match, no need to call dl_addr. This happens
-	 * when showing callback pointers for example, but not in backtraces.
-	 */
-	if (!best_dist)
-		goto use_array;
-
-#if (defined(__ELF__) && !defined(__linux__)) || defined(USE_DL)
-	/* Now let's try to be smarter */
-
-	/* dladdr_and_size() can be super expensive and will often rely on a
-	 * mutex inside the library to deal with concurrent accesses. We don't
-	 * want to inflict this to parallel callers who could wait much too
-	 * long (e.g. during a wdt warning). Thus, we'll do the following:
-	 *   - if we're isolated or in a panic, we're safe and don't need to
-	 *     lock so we don't wait.
-	 *   - otherwise we use a trylock and we fail on conflict so that
-	 *     no one waits when there is contention.
-	 */
-	isolated = thread_isolated() || (get_tainted() & TAINTED_PANIC);
-
-	if (!isolated &&
-	    HA_SPIN_TRYLOCK(OTHER_LOCK, &dladdr_lock) != 0)
-		goto use_array;
-
-	/* make sure we don't re-enter from wdt nor debug coming from other
-	 * threads as dladdr() is not re-entrant. We'll block these sensitive
-	 * signals while possibly dumping a backtrace.
-	 */
-	sigemptyset(&new_mask);
-#ifdef WDTSIG
-	sigaddset(&new_mask, WDTSIG);
-#endif
-#ifdef DEBUGSIG
-	sigaddset(&new_mask, DEBUGSIG);
-#endif
-	ha_sigmask(SIG_BLOCK, &new_mask, &old_mask);
-
-	/* now resolve the symbol */
-	i = dladdr_and_size(addr, &dli, &size);
-
-	if (!i) {
-		/* unblock temporarily blocked signals */
-		ha_sigmask(SIG_SETMASK, &old_mask, NULL);
-
-		if (!isolated)
-			HA_SPIN_UNLOCK(OTHER_LOCK, &dladdr_lock);
-		goto use_array;
-	}
-
-	/* 1. prefix the library name if it's not the same object as the one
-	 * that contains the main function. The name is picked between last '/'
-	 * and first following '.'.
-	 */
-
-	/* let's check main only once, no need to do it all the time */
-
-	i = HA_ATOMIC_LOAD(&dli_main_done);
-	while (i < 2) {
-		i = 0;
-		if (HA_ATOMIC_CAS(&dli_main_done, &i, 1)) {
-			/* we're the first ones, resolve it */
-			if (!dladdr(main, &dli_main))
-				dli_main.dli_fbase = NULL;
-			HA_ATOMIC_STORE(&dli_main_done, 2); // done
-			break;
-		}
-		ha_thread_relax();
-	}
-
-	/* unblock temporarily blocked signals */
-	ha_sigmask(SIG_SETMASK, &old_mask, NULL);
-
-	if (!isolated)
-		HA_SPIN_UNLOCK(OTHER_LOCK, &dladdr_lock);
-
-	if (dli_main.dli_fbase != dli.dli_fbase) {
-		fname = dli.dli_fname;
-		p = strrchr(fname, '/');
-		if (p++)
-			fname = p;
-		p = strchr(fname, '.');
-		if (!p)
-			p = fname + strlen(fname);
-
-		chunk_appendf(buf, "%.*s:", (int)(long)(p - fname), fname);
-	}
-
-	/* 2. symbol name */
-	if (dli.dli_sname) {
-		/* known, dump it and return symbol's address (exact or relative) */
-		chunk_appendf(buf, "%s", dli.dli_sname);
-		if (addr != dli.dli_saddr) {
-			chunk_appendf(buf, "+%#lx", (long)(addr - dli.dli_saddr));
-			if (size)
-				chunk_appendf(buf, "/%#lx", (long)size);
-		}
-		return dli.dli_saddr;
-	}
-	else if (dli_main.dli_fbase != dli.dli_fbase) {
-		/* unresolved symbol from a known library, report relative offset */
-		chunk_appendf(buf, "+%#lx", (long)(addr - dli.dli_fbase));
-		return NULL;
-	}
-#endif /* __ELF__ && !__linux__ || USE_DL */
- use_array:
-	/* either exact match from the array, or unresolved symbol for which we
-	 * may have a close match. Otherwise we report an offset relative to main.
-	 */
-	if (best_idx >= 0) {
-		chunk_appendf(buf, "%s", fcts[best_idx].name);
-		if (best_dist)
-			chunk_appendf(buf, "+%#lx", (long)best_dist);
-		return best_dist == 0 ? addr : NULL;
-	}
-	else if ((void*)addr < (void*)main)
-		chunk_appendf(buf, "main-%#lx", (long)((void*)main - addr));
-	else
-		chunk_appendf(buf, "main+%#lx", (long)(addr - (void*)main));
-	return NULL;
-}
-
-/* Tries to append to buffer <buf> the DSO name containing the symbol at address
- * <addr>. The name (lib or executable) is limited to what lies between the last
- * '/' and the first following '.'. An optional prefix <pfx> is prepended before
- * the output if not null. It returns "*unknown*" when the symbol is not found.
- *
- * The symbol's address is returned, or NULL when unresolved, in order to allow
- * the caller to match it against known ones.
- */
-const void *resolve_dso_name(struct buffer *buf, const char *pfx, const void *addr)
-{
-#if (defined(__ELF__) && !defined(__linux__)) || defined(USE_DL)
-	Dl_info dli;
-	size_t size;
-	const char *fname, *p;
-
-	/* Now let's try to be smarter */
-	if (!dladdr_and_size(addr, &dli, &size))
-		goto unknown;
-
-	if (pfx) {
-		chunk_appendf(buf, "%s", pfx);
-		pfx = NULL;
-	}
-
-	/* keep the part between '/' and '.' */
-	fname = dli.dli_fname;
-	p = strrchr(fname, '/');
-	if (p++)
-		fname = p;
-	p = strchr(fname, '.');
-	if (!p)
-		p = fname + strlen(fname);
-	chunk_appendf(buf, "%.*s", (int)(long)(p - fname), fname);
-	return addr;
- unknown:
-#endif /* __ELF__ && !__linux__ || USE_DL */
-
-	/* unknown symbol */
-	chunk_appendf(buf, "%s*unknown*", pfx ? pfx : "");
-	return NULL;
-}
-
 /* make a simplistic tar header (512 bytes) into output for file name <fname>
  * of size <size> and mode <mode>. An optional prefix directory name can be
  * passed in <pfx>, and an optional symlink destination may be passed in
@@ -6274,25 +5555,6 @@ int parse_dotted_uints(const char *str, unsigned int **nums, size_t *sz)
 	return 1;
 }
 
-
-/* returns the number of bytes needed to encode <v> as a varint. An inline
- * version exists for use with constants (__varint_bytes()).
- */
-int varint_bytes(uint64_t v)
-{
-	int len = 1;
-
-	if (v >= 240) {
-		v = (v - 240) >> 4;
-		while (1) {
-			len++;
-			if (v < 128)
-				break;
-			v = (v - 128) >> 7;
-		}
-	}
-	return len;
-}
 
 /* secret used for XXH hash involved in PRNG */
 static char ha_random_xxh_secret[XXH3_SECRET_DEFAULT_SIZE] ALIGNED(64);
@@ -7026,6 +6288,49 @@ ssize_t read_line_to_trash(const char *path_fmt, ...)
 	return ret;
 }
 
+/* Reads the next line of <file> into <*buf>, whose allocated size is <*size>,
+ * growing the buffer as needed so that the whole line is read whatever its
+ * length. Unlike read_line_to_trash(), the trailing LF if any is kept. <*buf>
+ * must either be NULL, in which case it is allocated, or point to the area of
+ * <*size> bytes it was given by a previous call, and it must be released by the
+ * caller with free(), including after a failure. Returns 1 if a line was read,
+ * 0 at the end of the file or on read error, and -1 on memory allocation or
+ * realloction failure (the caller must free <buf> even in this case).
+ */
+int read_line_to_mem(FILE *file, char **buf, size_t *size)
+{
+	size_t len = 0;
+	char *new_buf;
+
+	if (!*buf) {
+		*buf = malloc(LINESIZE);
+		if (!*buf)
+			return -1;
+		*size = LINESIZE;
+	}
+
+	while (1) {
+		/* fgets() only overwrites the last byte when it fills the buffer.
+		 * Checking it instead of the string length also works when the
+		 * line contains NUL bytes.
+		 */
+		(*buf)[*size - 1] = 1;
+		if (fgets(*buf + len, *size - len, file) == NULL)
+			return (len && !ferror(file)) ? 1 : 0;
+
+		if ((*buf)[*size - 1] || (*buf)[*size - 2] == '\n')
+			return 1;
+
+		/* the buffer is full and the line is not complete yet */
+		len = *size - 1;
+		new_buf = realloc(*buf, *size * 2);
+		if (!new_buf)
+			return -1;
+		*buf = new_buf;
+		*size *= 2;
+	}
+}
+
 /* This is used to sanitize an input line that's about to be used for error reporting.
  * It will adjust <line> to print approximately <width> chars around <pos>, trying to
  * preserve the beginning, with leading or trailing "..." when the line is truncated.
@@ -7146,6 +6451,62 @@ struct ist env_suggest(struct ist word)
 	return best_name;
 }
 
+/* Look up word <word> among array of words <array>, made of elements of size
+ * <item_sz>. The pointer to the word to find in the array must be at offset
+ * <ofs> in the element. If <nbelem> is >= 0, no word will be looked up past
+ * this number of elements. In any case, a NULL pointer to a word marks the
+ * end of the list. On return, if <idx> is not NULL, it will be set to the
+ * index of the element found, the closest one, or won't be touched if no
+ * element is found. The return value is:
+ *   0 : no element found
+ *   1 : approximate match at position <idx>
+ *   2 : exact match at position <idx>
+ */
+int find_word_index_in_array(const void *array, size_t item_sz, size_t nbelem,
+                             size_t ofs, const char *word, size_t *idx)
+{
+	uint8_t word_sig[1024];
+	uint8_t list_sig[1024];
+	const char *best_ptr = NULL;
+	int dist, best_dist = INT_MAX;
+	const char **match;
+	size_t elem, best_elem = 0;
+
+	make_word_fingerprint(word_sig, word);
+
+	for (elem = 0; elem < nbelem; elem++) {
+		match = (const char **)((const char *)array + ofs + elem * item_sz);
+		if (!*match)
+			break;
+
+		if (strcmp(word, *match) == 0) {
+			/* found exact match */
+			if (idx)
+				*idx = elem;
+			return 2;
+		}
+		make_word_fingerprint(list_sig, *match);
+		dist = word_fingerprint_distance(word_sig, list_sig);
+		if (dist < best_dist) {
+			best_dist = dist;
+			best_ptr = *match;
+			best_elem = elem;
+		}
+	}
+
+	if (best_dist > 2 * strlen(word) || (best_ptr && best_dist > 2 * strlen(best_ptr)))
+		best_ptr = NULL;
+
+	if (best_ptr) {
+		/* found approximate match */
+		if (idx)
+			*idx = best_elem;
+		return 1;
+	}
+
+	/* not found */
+	return 0;
+}
 
 /* This function hashes a word, scramble is the anonymizing key, returns
  * the hashed word when the key (scramble) != 0, else returns the word.
@@ -7159,7 +6520,7 @@ const char *hash_anon(uint32_t scramble, const char *string2hash, const char *pr
 		index_hash = 0;
 
 	/* don't hash empty strings */
-	if (!string2hash[0] || (string2hash[0] == ' ' && string2hash[1] == 0))
+	if (!string2hash || !string2hash[0] || (string2hash[0] == ' ' && string2hash[1] == 0))
 		return string2hash;
 
 	if (scramble != 0) {
@@ -7386,6 +6747,32 @@ int openssl_compare_current_name(const char *name)
 	return 1;
 }
 
+/*
+ * This function returns whether the SSL library currently loaded is running
+ * in FIPS mode.
+ *
+ * FIPS_mode() is implemented by OpenSSL 1.0.x/1.1.x (including
+ * FIPS-validated builds) as well as by libraries providing a compatible API
+ * such as AWS-LC. It was removed in OpenSSL 3.0, replaced by a provider-based
+ * FIPS model: EVP_default_properties_is_fips_enabled() reports whether the
+ * default library context currently resolves algorithm fetches to the FIPS
+ * provider, which is the closest 3.x equivalent.
+ *
+ *  1 : FIPS mode is enabled
+ *  0 : FIPS mode is disabled
+ * -2 : not applicable, the loaded SSL library does not support FIPS mode
+ */
+int openssl_fips_mode(void)
+{
+#if defined(USE_OPENSSL) && (HA_OPENSSL_VERSION_NUMBER < 0x3000000fL)
+	return FIPS_mode() ? 1 : 0;
+#elif defined(USE_OPENSSL) && (HA_OPENSSL_VERSION_NUMBER >= 0x3000000fL)
+	return EVP_default_properties_is_fips_enabled(NULL) ? 1 : 0;
+#else
+	return -2;
+#endif
+}
+
 /* prctl/PR_SET_VMA wrapper to easily give a name to virtual memory areas,
  * knowing their address and size.
  *
@@ -7473,130 +6860,6 @@ void vma_set_name(void *addr, size_t size, const char *type, const char *name)
 {
 	vma_set_name_id(addr, size, type, name, ~0);
 }
-
-#if defined(RTLD_DEFAULT) || defined(RTLD_NEXT)
-/* redefine dlopen() so that we can detect unexpected replacement of some
- * critical symbols, typically init/alloc/free functions coming from alternate
- * libraries. When called, a tainted flag is set (TAINTED_SHARED_LIBS).
- * It's important to understand that the dynamic linker will present the
- * first loaded of each symbol to all libs, so that if haproxy is linked
- * with a new lib that uses a static inline or a #define to replace an old
- * function, and a dependency was linked against an older version of that
- * lib that had a function there, that lib would use all of the newer
- * versions of the functions that are already loaded in haproxy, except
- * for that unique function which would continue to be the old one. This
- * creates all sort of problems when init code allocates smaller structs
- * than required for example but uses new functions on them, etc. Thus what
- * we do here is to try to detect API consistency: we take a fingerprint of
- * a number of known functions, and verify that if they change in a loaded
- * library, either there all appeared or all disappeared, but not partially.
- * We can check up to 64 symbols that belong to individual groups that are
- * checked together.
- */
-void *dlopen(const char *filename, int flags)
-{
-	static void *(*_dlopen)(const char *filename, int flags);
-	struct {
-		const char *name;
-		uint64_t bit, grp;
-		void *curr, *next;
-	} check_syms[] = {
-		/* openssl's libcrypto checks: group bits 0x1f */
-		{ .name="OPENSSL_init",                  .bit = 0x0000000000000001, .grp = 0x000000000000001f, }, // openssl 1.0 / 1.1 / 3.0
-		{ .name="OPENSSL_init_crypto",           .bit = 0x0000000000000002, .grp = 0x000000000000001f, }, // openssl 1.1 / 3.0
-		{ .name="ENGINE_init",                   .bit = 0x0000000000000004, .grp = 0x000000000000001f, }, // openssl 1.x / 3.x with engine
-		{ .name="EVP_CIPHER_CTX_init",           .bit = 0x0000000000000008, .grp = 0x000000000000001f, }, // openssl 1.0
-		{ .name="HMAC_Init",                     .bit = 0x0000000000000010, .grp = 0x000000000000001f, }, // openssl 1.x
-
-		/* openssl's libssl checks: group bits 0x3e0 */
-		{ .name="OPENSSL_init_ssl",              .bit = 0x0000000000000020, .grp = 0x00000000000003e0, }, // openssl 1.1 / 3.0
-		{ .name="SSL_library_init",              .bit = 0x0000000000000040, .grp = 0x00000000000003e0, }, // openssl 1.x
-		{ .name="SSL_is_quic",                   .bit = 0x0000000000000080, .grp = 0x00000000000003e0, }, // quictls
-		{ .name="SSL_CTX_new_ex",                .bit = 0x0000000000000100, .grp = 0x00000000000003e0, }, // openssl 3.x
-		{ .name="SSL_CTX_get0_security_ex_data", .bit = 0x0000000000000200, .grp = 0x00000000000003e0, }, // openssl 1.x / 3.x
-
-		/* insert only above, 0 must be the last one */
-		{ 0 },
-	};
-	const char *trace;
-	uint64_t own_fp, lib_fp; // symbols fingerprints
-	void *addr;
-	void *ret;
-	int sym = 0;
-
-	if (!_dlopen) {
-		_dlopen = get_sym_next_addr("dlopen");
-		if (!_dlopen || _dlopen == dlopen) {
-			_dlopen = NULL;
-			return NULL;
-		}
-	}
-
-	/* save a few pointers to critical symbols. We keep a copy of both the
-	 * current and the next value, because we might already have replaced
-	 * some of them in an inconsistent way (i.e. not all), and we're only
-	 * interested in verifying that a loaded library doesn't come with a
-	 * completely different definition that would be incompatible. We'll
-	 * keep a fingerprint of our own symbols.
-	 */
-	own_fp = 0;
-	for (sym = 0; check_syms[sym].name; sym++) {
-		check_syms[sym].curr = get_sym_curr_addr(check_syms[sym].name);
-		check_syms[sym].next = get_sym_next_addr(check_syms[sym].name);
-		if (check_syms[sym].curr || check_syms[sym].next)
-			own_fp |= check_syms[sym].bit;
-	}
-
-	/* now open the requested lib */
-	ret = _dlopen(filename, flags);
-	if (!ret)
-		return ret;
-
-	mark_tainted(TAINTED_SHARED_LIBS);
-
-	/* and check that critical symbols didn't change */
-	lib_fp = 0;
-	for (sym = 0; check_syms[sym].name; sym++) {
-		addr = dlsym(ret, check_syms[sym].name);
-		if (addr)
-			lib_fp |= check_syms[sym].bit;
-	}
-
-	if (lib_fp != own_fp) {
-		/* let's check what changed:  */
-		uint64_t mask = 0;
-
-		for (sym = 0; check_syms[sym].name; sym++) {
-			mask = check_syms[sym].grp;
-
-			/* new group of symbols. If they all appeared together
-			 * their use will be consistent. If none appears, it's
-			 * just that the lib doesn't use them. If some appear
-			 * or disappear, it means the lib relies on a different
-			 * dependency and will end up with a mix.
-			 */
-			if (!(own_fp & mask) || !(lib_fp & mask) ||
-			    (own_fp & mask) == (lib_fp & mask))
-				continue;
-
-			/* let's report a symbol that really changes */
-			if (!((own_fp ^ lib_fp) & check_syms[sym].bit))
-				continue;
-
-			/* OK it's clear that this symbol was redefined */
-			mark_tainted(TAINTED_REDEFINITION);
-
-			trace = hlua_show_current_location("\n    ");
-			ha_warning("dlopen(): shared library '%s' brings a different and inconsistent definition of symbol '%s'. The process cannot be trusted anymore!%s%s\n",
-				   filename, check_syms[sym].name,
-				   trace ? " Suspected call location: \n    " : "",
-				   trace ? trace : "");
-		}
-	}
-
-	return ret;
-}
-#endif
 
 static int init_tools_per_thread()
 {
@@ -7865,18 +7128,23 @@ out:
 }
 
 /*
- * free() an array of strings terminated by a NULL entry
- * set the pointer to NULL
+ * Free a NULL-terminated array of strings, including the array itself,
+ * and set the pointer to NULL. Both array == NULL and *array == NULL are safe.
  */
 void ha_freearray(char ***array)
 {
 	int i;
-	char **r = *array;
+	char **r;
+
+	if (!array)
+		return;
+
+	r = *array;
 
 	for (i = 0; r && r[i]; i++) {
 		ha_free(&r[i]);
 	}
-	*array = NULL;
+	ha_free(array);
 }
 
 /*

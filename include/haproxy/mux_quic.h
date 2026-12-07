@@ -6,12 +6,13 @@
 #error "Must define USE_OPENSSL"
 #endif
 
+#include <haproxy/mux_quic-t.h>
+
 #include <haproxy/api.h>
 #include <haproxy/connection.h>
+#include <haproxy/global-t.h>
 #include <haproxy/list.h>
-#include <haproxy/mux_quic-t.h>
 #include <haproxy/quic_tune.h>
-#include <haproxy/stconn.h>
 
 #include <haproxy/h3.h>
 #include <haproxy/hq_interop.h>
@@ -44,8 +45,7 @@ int qcc_release_stream_txbuf(struct qcs *qcs);
 int qcc_stream_can_send(const struct qcs *qcs);
 void qcc_reset_stream(struct qcs *qcs, int err, int term_evt);
 void qcc_send_stream(struct qcs *qcs, int urg, int count);
-void qcc_abort_stream_read(struct qcs *qcs);
-void qcc_update_shut_id(struct qcc *qcc, uint64_t val);
+void qcc_abort_stream_read(struct qcs *qcs, int err);
 int qcc_recv(struct qcc *qcc, uint64_t id, uint64_t len, uint64_t offset,
              char fin, char *data);
 int qcc_recv_max_data(struct qcc *qcc, uint64_t max);

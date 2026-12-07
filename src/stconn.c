@@ -29,8 +29,43 @@
 DECLARE_TYPED_POOL(pool_head_connstream, "stconn", struct stconn);
 DECLARE_TYPED_POOL(pool_head_sedesc, "sedesc", struct sedesc);
 
+/* Only used by haload */
+extern __attribute__((weak))
+struct task *hld_strm_task(struct task *t, void *context, unsigned int state)
+{
+       return NULL;
+}
+
 static int sc_conn_recv(struct stconn *sc);
 static int sc_conn_send(struct stconn *sc);
+
+/* Forwards the <kip> hint from the producer to the consumer side, but only
+ * when the app layer committed to forward the data as-is. <kip> and <kop>
+ * are hints on the data the producer will emit, possibly before the app layer
+ * has seen them, so they must not be trusted for anything else than an
+ * optimization: here, announcing a chunk size that covers the whole payload
+ * at once. When data filters are registered on the channel, they may alter or
+ * drop any part of the payload after <kip> was accounted for, so <kop> could
+ * become a stale or wrong value. It is only safe to forward <kip> once the
+ * app layer committed to forward everything (infinite forwarding).
+ *
+ * Before that, data may be forwarded and emitted by the consumer while <kip>
+ * still accounts for them. Forwarding <kip> later would then lead to a <kop>
+ * value higher than the remaining payload. So, when the app layer has not
+ * committed yet, <kip> is reset instead. It is conservative: <kop> may be
+ * lower than the remaining payload, but never higher.
+ *
+ * It must be called right before the endpoint callback which may consume
+ * <kop>, so the hint is only forwarded when a callback is really invoked.
+ */
+void sc_ep_fwd_kip_when_committed(struct stconn *sc_in, struct stconn *sc_out)
+{
+	if (sc_ic(sc_in)->to_forward != CHN_INFINITE_FORWARD) {
+		sc_in->sedesc->kip = 0;
+		return;
+	}
+	sc_ep_fwd_kip(sc_in, sc_out);
+}
 
 /* Initializes an endpoint */
 void sedesc_init(struct sedesc *sedesc)
@@ -91,6 +126,9 @@ void se_shutdown(struct sedesc *sedesc, enum se_shut_mode mode)
 	struct se_abort_info *reason = NULL;
 	unsigned int flags = 0;
 
+	/* Should never happen, placed here to be sure we forgot nothing */
+	BUG_ON(!(mode & (SE_SHW_SILENT|SE_SHW_NORMAL)));
+
 	if ((mode & (SE_SHW_SILENT|SE_SHW_NORMAL)) && !se_fl_test(sedesc, SE_FL_SHW)) {
 		se_report_term_evt(sedesc, se_tevt_type_shutw);
 		flags |= (mode & SE_SHW_NORMAL) ? SE_FL_SHWN : SE_FL_SHWS;
@@ -134,7 +172,7 @@ void se_shutdown(struct sedesc *sedesc, enum se_shut_mode mode)
  * function. The caller must, at least, set the SE_FL_ORPHAN or SE_FL_DETACHED
  * flag.
  */
-static struct stconn *sc_new(struct sedesc *sedesc)
+struct stconn *sc_new(struct sedesc *sedesc)
 {
 	struct stconn *sc;
 
@@ -298,6 +336,17 @@ int sc_attach_mux(struct stconn *sc, void *sd, void *ctx)
 			sc->wait_event.events = 0;
 		}
 	}
+	else if (sc_hldstream(sc)) {
+		if (!sc->wait_event.tasklet) {
+			sc->wait_event.tasklet = tasklet_new();
+			if (!sc->wait_event.tasklet)
+				return -1;
+			sc->wait_event.tasklet->process = hld_strm_task;
+			sc->wait_event.tasklet->expire = TICK_ETERNITY;
+			sc->wait_event.tasklet->context = __sc_hldstream(sc);;
+			sc->wait_event.events = 0;
+		}
+	}
 
 	sedesc->se = sd;
 	sedesc->conn = ctx;
@@ -367,14 +416,15 @@ int sc_attach_hstream(struct stconn *sc, struct hstream *hs)
 	return 0;
 }
 
-/* Detaches the stconn from the endpoint, if any. For a connecrion, if a
+/* Detaches the stconn from the endpoint, if any, and replace it with
+ * <newse> (which must be NULL for a pure detach). For a connection, if a
  * mux owns the connection ->detach() callback is called. Otherwise, it means
  * the stream connector owns the connection. In this case the connection is closed
  * and released. For an applet, the appctx is released. If still allocated, the
  * endpoint is reset and flag as detached. If the app layer is also detached,
  * the stream connector is released.
  */
-static void sc_detach_endp(struct stconn **scp)
+static void sc_replace_endp(struct stconn **scp, struct sedesc *newse)
 {
 	struct stconn *sc = *scp;
 	struct xref *peer;
@@ -397,7 +447,7 @@ static void sc_detach_endp(struct stconn **scp)
 				conn->mux->unsubscribe(sc, sc->wait_event.events, &sc->wait_event);
 			se_fl_set(sedesc, SE_FL_ORPHAN);
 			sedesc->sc = NULL;
-			sc->sedesc = NULL;
+			sc->sedesc = newse;
 			CALL_MUX_NO_RET(conn->mux, detach(sedesc));
 		}
 		else {
@@ -416,12 +466,12 @@ static void sc_detach_endp(struct stconn **scp)
 
 		sc_ep_set(sc, SE_FL_ORPHAN);
 		sc->sedesc->sc = NULL;
-		sc->sedesc = NULL;
+		sc->sedesc = newse;
 		se_shutdown(appctx->sedesc, SE_SHR_RESET|SE_SHW_NORMAL);
 		appctx_free(appctx);
 	}
 
-	if (sc->sedesc) {
+	if (sc->sedesc != newse) {
 		/* the SD wasn't used and can be recycled */
 		sc->sedesc->se     = NULL;
 		sc->sedesc->conn   = NULL;
@@ -461,7 +511,7 @@ static void sc_detach_app(struct stconn **scp)
  */
 void sc_destroy(struct stconn *sc)
 {
-	sc_detach_endp(&sc);
+	sc_replace_endp(&sc, NULL);
 	sc_detach_app(&sc);
 	BUG_ON_HOT(sc);
 }
@@ -482,7 +532,7 @@ int sc_reset_endp(struct stconn *sc)
 		 * reset. The app is still attached, the sc will not be
 		 * released.
 		 */
-		sc_detach_endp(&sc);
+		sc_replace_endp(&sc, NULL);
 		return 0;
 	}
 
@@ -493,10 +543,9 @@ int sc_reset_endp(struct stconn *sc)
 		return -1;
 
 	/* The app is still attached, the sc will not be released */
-	sc_detach_endp(&sc);
+	sc_replace_endp(&sc, new_sd);
 	BUG_ON(!sc);
-	BUG_ON(sc->sedesc);
-	sc->sedesc = new_sd;
+	BUG_ON(sc->sedesc != new_sd);
 	sc->sedesc->sc = sc;
 	sc->bytes_in = sc->bytes_out = 0;
 	sc_ep_set(sc, SE_FL_DETACHED);
@@ -506,13 +555,21 @@ int sc_reset_endp(struct stconn *sc)
 
 /* Create an applet to handle a stream connector as a new appctx. The SC will
  * wake it up every time it is solicited. The appctx must be deleted by the task
- * handler using sc_detach_endp(), possibly from within the function itself.
+ * handler using sc_replace_endp(), possibly from within the function itself.
  * It also pre-initializes the applet's context and returns it (or NULL in case
  * it could not be allocated).
+ *
+ * It must only be called on a detached stream connector, with no endpoint
+ * attached. It fails if the SE_FL_DETACHED flag is not set, because it is
+ * cleared when an applet is attached. This way, it is not possible to install
+ * an applet on a stream connector with an applet already attached.
  */
 struct appctx *sc_applet_create(struct stconn *sc, struct applet *app)
 {
 	struct appctx *appctx;
+
+	if (!sc_ep_test(sc, SE_FL_DETACHED))
+		return NULL;
 
 	appctx = appctx_new_here(app, sc->sedesc);
 	if (!appctx)
@@ -522,10 +579,8 @@ struct appctx *sc_applet_create(struct stconn *sc, struct applet *app)
 		return NULL;
 	}
 	appctx->t->nice = __sc_strm(sc)->task->nice;
-	applet_need_more_data(appctx);
-	appctx_wakeup(appctx);
-
-	sc->state = SC_ST_RDY;
+	applet_wont_consume(appctx);
+	sc_wont_read(sc);
 	return appctx;
 }
 
@@ -696,8 +751,11 @@ void sc_chk_rcv(struct stconn *sc)
 
 	if (sc_ep_test(sc, SE_FL_APPLET_NEED_CONN) &&
 	    sc_state_in(sc_opposite(sc)->state, SC_SB_RDY|SC_SB_EST|SC_SB_DIS|SC_SB_CLO)) {
-		sc_ep_clr(sc, SE_FL_APPLET_NEED_CONN);
-		sc_ep_report_read_activity(sc);
+		/* connection available (or closed), so wake applet up to handle
+		 * the event. here we are not in the applet context (but most
+		 * probably in the connection context).
+		 */
+		appctx_wakeup(__sc_appctx(sc));
 	}
 
 	if (!sc_is_recv_allowed(sc))
@@ -1127,7 +1185,7 @@ int sc_conn_recv(struct stconn *sc)
 			flags |= CO_RFL_BUF_FLUSH;
 			goto abort_fastfwd;
 		}
-		sc_ep_fwd_kip(sc, sc_opposite(sc));
+		sc_ep_fwd_kip_when_committed(sc, sc_opposite(sc));
 		ret = CALL_MUX_WITH_RET(conn->mux, fastfwd(sc, ic->to_forward, flags));
 		if (ret < 0)
 			goto abort_fastfwd;
@@ -1427,8 +1485,6 @@ int sc_conn_send(struct stconn *sc)
 	if (!conn->mux)
 		return 0;
 
-	sc_ep_fwd_kip(sco, sc);
-
 	if (sc_ep_have_ff_data(sc)) {
 		unsigned int send_flag = 0;
 
@@ -1445,6 +1501,7 @@ int sc_conn_send(struct stconn *sc)
 		if (oc->flags & CF_STREAMER)
 			send_flag |= CO_SFL_STREAMER;
 
+		sc_ep_fwd_kip_when_committed(sco, sc);
 		ret = CALL_MUX_WITH_RET(conn->mux, resume_fastfwd(sc, send_flag));
 		if (ret > 0) {
 			sc->bytes_out += ret;
@@ -1522,6 +1579,8 @@ int sc_conn_send(struct stconn *sc)
 
 		if ((sc->flags & SC_FL_SHUT_WANTED) && co_data(oc) == c_data(oc))
 			send_flag |= CO_SFL_LAST_DATA;
+
+		sc_ep_fwd_kip_when_committed(sco, sc);
 
 		ret = CALL_MUX_WITH_RET(conn->mux, snd_buf(sc, &oc->buf, co_data(oc), send_flag));
 		if (ret > 0) {
@@ -1821,7 +1880,7 @@ int sc_applet_recv(struct stconn *sc)
 			flags |= CO_RFL_BUF_FLUSH;
 			goto abort_fastfwd;
 		}
-		sc_ep_fwd_kip(sc, sc_opposite(sc));
+		sc_ep_fwd_kip_when_committed(sc, sc_opposite(sc));
 		ret = appctx_fastfwd(sc, ic->to_forward, flags);
 		if (ret < 0)
 			goto abort_fastfwd;
@@ -2003,6 +2062,12 @@ int sc_applet_sync_recv(struct stconn *sc)
 	if (!appctx_app_test(__sc_appctx(sc), APPLET_FL_NEW_API))
 		return 0;
 
+	if (sc_ep_test(sc, SE_FL_APPLET_NEED_CONN) &&
+	    sc_state_in(sc_opposite(sc)->state, SC_SB_RDY|SC_SB_EST|SC_SB_DIS|SC_SB_CLO)) {
+		sc_ep_clr(sc, SE_FL_APPLET_NEED_CONN);
+		sc_ep_report_read_activity(sc);
+	}
+
 	if (!sc_state_in(sc->state, SC_SB_RDY|SC_SB_EST))
 		return 0;
 
@@ -2045,8 +2110,6 @@ int sc_applet_send(struct stconn *sc)
 	if (se_fl_test(sc->sedesc, SE_FL_ORPHAN))
 		return 0;
 
-	sc_ep_fwd_kip(sco, sc);
-
 	/* TODO: Splicing is not supported, so it is not possible to have FF data stuck into the I/O buf */
 	BUG_ON(sc_ep_have_ff_data(sc));
 
@@ -2055,6 +2118,8 @@ int sc_applet_send(struct stconn *sc)
 
 		if ((sc->flags & SC_FL_SHUT_WANTED) && co_data(oc) == c_data(oc))
 			send_flag |= CO_SFL_LAST_DATA;
+
+		sc_ep_fwd_kip_when_committed(sco, sc);
 
 		ret = appctx_snd_buf(sc, &oc->buf, co_data(oc), send_flag);
 		if (ret > 0) {
@@ -2208,7 +2273,7 @@ void sc_conn_commit_endp_upgrade(struct stconn *sc)
 {
 	if (!sc_ep_test(sc, SE_FL_DETACHED))
 		return;
-	sc_detach_endp(&sc);
+	sc_replace_endp(&sc, NULL);
 	/* Because it was already set as detached, the sedesc must be preserved */
 	BUG_ON(!sc);
 	BUG_ON(!sc->sedesc);

@@ -3,7 +3,6 @@
 #include <stdio.h>
 
 #include <haproxy/jwt.h>
-#include <haproxy/tools.h>
 #include <haproxy/base64.h>
 #include <haproxy/chunk.h>
 #include <haproxy/init.h>
@@ -142,7 +141,8 @@ static inline int parse_alg_enc(struct buffer *buf, struct alg_enc *array)
 	int val = -1;
 
 	while (item->name) {
-		if (strncmp(item->name, b_orig(buf), (int)b_data(buf)) == 0) {
+		if (strlen(item->name) == b_data(buf) &&
+		    memcmp(item->name, b_orig(buf), b_data(buf)) == 0) {
 			if (item->enabled == ALG_ENC_DISABLED)
 				return -1;
 			val = item->value;
@@ -404,6 +404,13 @@ static int decrypt_cek_aeskw(struct buffer *cek, struct buffer *decrypted_cek, s
 	 */
 	EVP_CIPHER_CTX_set_flags(ctx, EVP_CIPHER_CTX_FLAG_WRAP_ALLOW);
 #endif
+
+	/* <crypt_alg> comes from the token's JOSE header, so the attacker picks
+	 * the key size while the secret is operator-provided: refuse to run if
+	 * the secret is shorter than what the cipher will read.
+	 */
+	if (b_data(secret) < EVP_CIPHER_key_length(cipher))
+		goto end;
 
 	iv_size = EVP_CIPHER_iv_length(cipher);
 	iv = alloc_trash_chunk();
@@ -840,15 +847,15 @@ static int do_decrypt_cek_rsa(struct buffer *cek, struct buffer *decrypted_cek,
 			int i;
 			unsigned char *p = (unsigned char *)b_orig(decrypted_cek);
 
-			/* fill 8 bytes at a time */
-			for (i = 0; i <= MAX_DECRYPTED_CEK_LEN - 8; i++) {
+			if (b_size(decrypted_cek) < MAX_DECRYPTED_CEK_LEN)
+				goto end;
+
+			/* fill 8 bytes at a time in a 64 bytes buffer */
+			for (i = 0; i < MAX_DECRYPTED_CEK_LEN; i += 8) {
 				uint64_t r = ha_random64();
 				memcpy(p, &r, 8);
 				p += 8;
 			}
-			/* complete if not multiple of 8 (normally not the case) */
-			for (; i < MAX_DECRYPTED_CEK_LEN; i++)
-				*(p++) = ha_random64();
 
 			outl = MAX_DECRYPTED_CEK_LEN;
 		} else
@@ -877,22 +884,8 @@ static int decrypt_cek_rsa(struct buffer *cek, struct buffer *decrypted_cek,
 	EVP_PKEY *pkey = NULL;
 	int retval = 1;
 
-	struct ckch_store *store = NULL;
-
-	if (HA_SPIN_TRYLOCK(CKCH_LOCK, &ckch_lock))
+	if (jwt_tree_get_pkey(b_orig(cert), &pkey, 0))
 		goto end;
-
-	store = ckchs_lookup(b_orig(cert));
-	if (!store || !store->data->key || !store->conf.jwt) {
-		HA_SPIN_UNLOCK(CKCH_LOCK, &ckch_lock);
-		goto end;
-	}
-
-	pkey = store->data->key;
-
-	EVP_PKEY_up_ref(pkey);
-
-	HA_SPIN_UNLOCK(CKCH_LOCK, &ckch_lock);
 
 	if (do_decrypt_cek_rsa(cek, decrypted_cek, pkey, crypt_alg))
 		goto end;
@@ -1251,6 +1244,12 @@ static int sample_conv_jwt_decrypt_cert(const struct arg *args, struct sample *s
 		}
 		(*cek)->data = size;
 	}
+	else if (items[JWE_ELT_CEK].length) {
+		/* With direct key agreement the JWE Encrypted Key must be
+		 * empty (RFC 7516 section 5.2 step 10).
+		 */
+		goto end;
+	}
 
 	decrypted_cek = alloc_trash_chunk();
 	if (!decrypted_cek) {
@@ -1260,22 +1259,9 @@ static int sample_conv_jwt_decrypt_cert(const struct arg *args, struct sample *s
 	if (rsa && decrypt_cek_rsa(*cek, decrypted_cek, cert, alg))
 		goto end;
 	else if (ec) {
-		struct ckch_store *store = NULL;
-
-		if (HA_SPIN_TRYLOCK(CKCH_LOCK, &ckch_lock))
+		/* Look for a private key in the JWT tree. */
+		if (jwt_tree_get_pkey(b_orig(cert), &privkey, 0))
 			goto end;
-
-		store = ckchs_lookup(b_orig(cert));
-		if (!store || !store->data->key || !store->conf.jwt) {
-			HA_SPIN_UNLOCK(CKCH_LOCK, &ckch_lock);
-			goto end;
-		}
-
-		privkey = store->data->key;
-
-		EVP_PKEY_up_ref(privkey);
-
-		HA_SPIN_UNLOCK(CKCH_LOCK, &ckch_lock);
 
 		if (do_decrypt_cek_ec((cek != NULL) ? *cek : NULL, decrypted_cek,
 				      privkey, fields.pubkey,
@@ -1314,24 +1300,20 @@ end:
 static int sample_conv_jwt_decrypt_cert_check(struct arg *args, struct sample_conv *conv,
                                               const char *file, int line, char **err)
 {
+	int retval = 0;
+
 	vars_check_arg(&args[0], NULL);
 
 	if (args[0].type == ARGT_STR) {
-		struct ckch_store *store = NULL;
 
-		if (HA_SPIN_TRYLOCK(CKCH_LOCK, &ckch_lock))
-			return 0;
-		store = ckchs_lookup(args[0].data.str.area);
-		if (!store) {
+		retval = jwt_tree_get_pkey(args[0].data.str.area, NULL, 0);
+		if (retval == JWT_VRFY_UNKNOWN_CERT) {
 			memprintf(err, "unknown certificate %s", args[0].data.str.area);
-			HA_SPIN_UNLOCK(CKCH_LOCK, &ckch_lock);
 			return 0;
-		} else if (!store->conf.jwt) {
-			memprintf(err, "unusable certificate %s (\"jwt\" option not set to \"on\")", args[0].data.str.area);
-			HA_SPIN_UNLOCK(CKCH_LOCK, &ckch_lock);
+		} else if (retval == JWT_VRFY_UNAVAIL_CERT) {
+			memprintf(err, "unusable certificate %s (missing private key or \"jwt\" option not set to \"on\")", args[0].data.str.area);
 			return 0;
 		}
-		HA_SPIN_UNLOCK(CKCH_LOCK, &ckch_lock);
 	}
 
 	return 1;
@@ -1590,7 +1572,8 @@ static inline int curve_param_to_pubkey(int nid, BIGNUM *x, BIGNUM *y, struct bu
 	if (!ec_point)
 		goto end;
 
-	if (EC_POINT_set_affine_coordinates(group, ec_point, x, y, bnctx) < 0)
+	/* returns 0, not a negative value, for a point which is not on the curve */
+	if (EC_POINT_set_affine_coordinates(group, ec_point, x, y, bnctx) != 1)
 		goto end;
 
 	out->data = EC_POINT_point2oct(group, ec_point, POINT_CONVERSION_UNCOMPRESSED,
@@ -1684,10 +1667,10 @@ end:
 	if (!ec_key)
 		goto end;
 
-	if (nums[EC_BIGNUM_D] && EC_KEY_set_private_key(ec_key, nums[EC_BIGNUM_D]) < 0)
+	if (nums[EC_BIGNUM_D] && EC_KEY_set_private_key(ec_key, nums[EC_BIGNUM_D]) != 1)
 		goto end;
 
-	if (EC_KEY_set_public_key_affine_coordinates(ec_key, nums[EC_BIGNUM_X], nums[EC_BIGNUM_Y]) < 0)
+	if (EC_KEY_set_public_key_affine_coordinates(ec_key, nums[EC_BIGNUM_X], nums[EC_BIGNUM_Y]) != 1)
 		goto end;
 
 	if (EC_KEY_check_key(ec_key) == 0)
@@ -2020,6 +2003,12 @@ static int sample_conv_jwt_decrypt_jwk(const struct arg *args, struct sample *sm
 		goto end;
 
 	if (dir) {
+		/* With direct encryption the JWE Encrypted Key must be empty
+		 * (RFC 7516 section 5.2 step 10).
+		 */
+		if (items[JWE_ELT_CEK].length)
+			goto end;
+
 		/* The secret given as parameter should be used directly to
 		 * decode the encrypted content. */
 		decrypted_cek = alloc_trash_chunk();
@@ -2045,6 +2034,12 @@ static int sample_conv_jwt_decrypt_jwk(const struct arg *args, struct sample *sm
 				goto end;
 			}
 			(*cek)->data = size;
+		}
+		else if (items[JWE_ELT_CEK].length) {
+			/* With direct key agreement the JWE Encrypted Key must
+			 * be empty (RFC 7516 section 5.2 step 10).
+			 */
+			goto end;
 		}
 
 		decrypted_cek = alloc_trash_chunk();
@@ -2248,7 +2243,7 @@ static int jwe_parse_global_alg_enc_list(char **args, int section_type, struct p
 
 		/* If "ALL" is used all previously disabled algo will be
 		 * reenabled */
-		if (strncmp(alg, "ALL", alg_end - alg) == 0) {
+		if (alg_end - alg == 3 && strncmp(alg, "ALL", alg_end - alg) == 0) {
 			set_all_alg_enc_flags(arr, ALG_ENC_ENABLED);
 		} else {
 			if (set_alg_enc_flag(arr, alg, alg_end-alg, value) != 0) {

@@ -21,9 +21,9 @@
 #include <haproxy/backend.h>
 #include <haproxy/errors.h>
 #include <haproxy/guid.h>
+#include <haproxy/proxy.h>
 #include <haproxy/queue.h>
 #include <haproxy/server.h>
-#include <haproxy/tools.h>
 #include <haproxy/xxhash.h>
 
 /* Return next tree node after <node> which must still be in the tree, or be
@@ -240,7 +240,7 @@ static void chash_set_server_status_down(struct server *srv)
 			 */
 			struct server *srv2 = p->lbprm.fbck;
 			do {
-				srv2 = srv2->next;
+				srv2 = proxy_next_server(srv2);
 			} while (srv2 &&
 				 !((srv2->flags & SRV_F_BACKUP) &&
 				   srv_willbe_usable(srv2)));
@@ -301,7 +301,7 @@ static void chash_set_server_status_up(struct server *srv)
 				 */
 				struct server *srv2 = srv;
 				do {
-					srv2 = srv2->next;
+					srv2 = proxy_next_server(srv2);
 				} while (srv2 && (srv2 != p->lbprm.fbck));
 				if (srv2)
 					p->lbprm.fbck = srv;
@@ -418,18 +418,19 @@ struct server *chash_get_server_hash(struct proxy *p, unsigned int hash, const s
 	struct server *nsrv, *psrv;
 	struct eb_root *root;
 	unsigned int dn, dp;
+	int tot = 0;
 	int loop;
 	int hashafnty;
 
 	HA_RWLOCK_RDLOCK(LBPRM_LOCK, &p->lbprm.lock);
 
-	if (p->srv_act)
+	if ((tot = p->srv_act))
 		root = &p->lbprm.chash.act;
 	else if (p->lbprm.fbck) {
 		nsrv = p->lbprm.fbck;
 		goto out;
 	}
-	else if (p->srv_bck)
+	else if ((tot = p->srv_bck))
 		root = &p->lbprm.chash.bck;
 	else {
 		nsrv = NULL;
@@ -445,11 +446,16 @@ struct server *chash_get_server_hash(struct proxy *p, unsigned int hash, const s
 		goto out;
 	}
 
+	nsrv = eb32_entry(next, struct tree_occ, node)->server;
+
+	/* if there's only one server, no need to go further */
+	if (tot == 1)
+		goto out;
+
 	prev = eb32_prev(next);
 	if (!prev)
 		prev = eb32_last(root);
 
-	nsrv = eb32_entry(next, struct tree_occ, node)->server;
 	psrv = eb32_entry(prev, struct tree_occ, node)->server;
 
 	/* OK we're located between two servers, let's
@@ -464,6 +470,11 @@ struct server *chash_get_server_hash(struct proxy *p, unsigned int hash, const s
 		nsrv = psrv;
 	}
 
+	/* arbitrary search limitation to twice the number of server, offering
+	 * enough chances to spot a non-saturated server when using maxconn
+	 * with many servers.
+	 */
+	tot *= 2;
 	loop = 0;
 	hashafnty = p->options3 & PR_O3_HASHAFNTY_MASK;
 
@@ -476,13 +487,29 @@ struct server *chash_get_server_hash(struct proxy *p, unsigned int hash, const s
 				nsrv->maxconn &&
 				nsrv->maxqueue &&
 				nsrv->served + nsrv->queueslength >= srv_dynamic_maxconn(nsrv) + nsrv->maxqueue)) {
-		next = eb32_next(next);
-		if (!next) {
-			next = eb32_first(root);
-			if (++loop > 1) // protection against accidental loop
-				break;
-		}
-		nsrv = eb32_entry(next, struct tree_occ, node)->server;
+		/* try to find another server in consecutive nodes */
+		int tries = 3;
+		struct server *osrv = nsrv;
+
+		do {
+			next = eb32_next(next);
+			if (!next) {
+				next = eb32_first(root);
+				if (++loop > 1) // protection against accidental loop
+					goto out;
+			}
+			nsrv = eb32_entry(next, struct tree_occ, node)->server;
+
+			/* too many times the same server => strongly imbalanced
+			 * weights, don't insist, we can have up to 4k of these!
+			 */
+			if (--tries <= 0)
+				goto out;
+		} while (unlikely(nsrv == osrv));
+
+		/* tried too many servers ? */
+		if (--tot <= 0)
+			goto out;
 	}
 
  out:
@@ -500,6 +527,7 @@ struct server *chash_get_next_server(struct proxy *p, struct server *srvtoavoid)
 	struct server *srv, *avoided;
 	struct eb32_node *node, *stop, *avoided_node;
 	struct eb_root *root;
+	int wrapped = 0;
 
 	srv = avoided = NULL;
 	avoided_node = NULL;
@@ -524,8 +552,16 @@ struct server *chash_get_next_server(struct proxy *p, struct server *srvtoavoid)
 
 		if (node)
 			node = eb32_next(node);
-		if (!node)
+		if (!node) {
+			/* Reaching the end of the tree twice means that <stop>
+			 * does not belong to <root> (e.g. active servers found
+			 * from .last when only backup usable). So let's count
+			 * wraps to avoid looping forever.
+			 */
+			if (wrapped++)
+				break;
 			node = eb32_first(root);
+		}
 
 		p->lbprm.chash.last = node;
 		if (!node) {
@@ -605,7 +641,7 @@ static int chash_init_server_tree(struct proxy *p)
 	struct eb_root init_head = EB_ROOT;
 
 	p->lbprm.wdiv = BE_WEIGHT_SCALE;
-	for (srv = p->srv; srv; srv = srv->next) {
+	list_for_each_entry(srv, &p->servers, el_px) {
 		srv->next_eweight = (srv->uweight * p->lbprm.wdiv + p->lbprm.wmult - 1) / p->lbprm.wmult;
 		srv_lb_commit_status(srv);
 	}
@@ -618,7 +654,7 @@ static int chash_init_server_tree(struct proxy *p)
 	p->lbprm.chash.last = NULL;
 
 	/* queue active and backup servers in two distinct groups */
-	for (srv = p->srv; srv; srv = srv->next) {
+	list_for_each_entry(srv, &p->servers, el_px) {
 		srv->lb_tree = (srv->flags & SRV_F_BACKUP) ? &p->lbprm.chash.bck : &p->lbprm.chash.act;
 		srv->lb_nodes_tot = srv->uweight * BE_WEIGHT_SCALE;
 		srv->lb_nodes_now = 0;

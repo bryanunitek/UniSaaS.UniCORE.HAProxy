@@ -23,7 +23,6 @@
 #include <haproxy/sample.h>
 #include <haproxy/sc_strm.h>
 #include <haproxy/stconn.h>
-#include <haproxy/tools.h>
 
 
 /* Parse an IPv4 or IPv6 address and store it into the sample.
@@ -236,7 +235,7 @@ static int sample_conv_map(const struct arg *arg_p, struct sample *smp, void *pr
 				len = exp_replace(str->area, str->size,
 				                  tmptrash->area,
 				                  pat->data->u.str.area,
-				                  (regmatch_t *)smp->ctx.a[0]);
+				                  pmatch);
 				free_trash_chunk(tmptrash);
 
 				if (len == -1)
@@ -926,6 +925,7 @@ static int cli_parse_add_map(char **args, char *payload, struct appctx *appctx, 
 			char *key   = args[3];
 			char *value = args[4];
 			size_t l;
+			char delim;
 
 			if (payload) {
 				/* key and value passed as payload, one pair per line */
@@ -933,23 +933,30 @@ static int cli_parse_add_map(char **args, char *payload, struct appctx *appctx, 
 					break;
 
 				key = payload;
-				l = strcspn(key, " \t");
+				l = strcspn(key, " \t\n");
 				payload += l;
-
-				if (!*payload && ctx->display_flags == PAT_REF_MAP)
-					return cli_dynerr(appctx, memprintf(&err, "Missing value for key '%s'.\n", key));
-
+				delim = *payload;
 				key[l] = 0;
-				payload++;
 
-				/* value */
-				payload += strspn(payload, " \t");
-				value = payload;
-				l = strcspn(value, "\n");
-				payload += l;
-				if (*payload)
+				if (delim != ' ' && delim != '\t') {
+					/* no value on this line */
+					if (ctx->display_flags == PAT_REF_MAP)
+						return cli_dynerr(appctx, memprintf(&err, "Missing value for key '%s'.\n", key));
+					if (delim)
+						payload++;
+				}
+				else {
 					payload++;
-				value[l] = 0;
+
+					/* value */
+					payload += strspn(payload, " \t");
+					value = payload;
+					l = strcspn(value, "\n");
+					payload += l;
+					if (*payload)
+						payload++;
+					value[l] = 0;
+				}
 			}
 
 			if (ctx->display_flags != PAT_REF_MAP)
@@ -998,8 +1005,12 @@ static int cli_parse_del_map(char **args, char *payload, struct appctx *appctx, 
 	/* Lookup the reference in the maps. */
 	ctx->ref = pat_ref_lookup_ref(args[2]);
 	if (!ctx->ref ||
-	    !(ctx->ref->flags & ctx->display_flags))
-		return cli_err(appctx, "Unknown map identifier. Please use #<id> or <file>.\n");
+	    !(ctx->ref->flags & ctx->display_flags)) {
+		if (ctx->display_flags == PAT_REF_MAP)
+			return cli_err(appctx, "Unknown map identifier. Please use #<id> or <file>.\n");
+		else
+			return cli_err(appctx, "Unknown ACL identifier. Please use #<id> or <file>.\n");
+	}
 
 	/* If the entry identifier start with a '#', it is considered as
 	 * pointer id

@@ -50,6 +50,7 @@
 #define SSL_SOCK_SEND_UNLIMITED     0x00000004
 #define SSL_SOCK_RECV_HEARTBEAT     0x00000008
 #define SSL_SOCK_SEND_MORE          0x00000010  /* set MSG_MORE at lower levels */
+#define SSL_SOCK_SESS_TIMEOUT_SET   0x00000020  /* TLS1.3 session timeout already set */
 
 /* bits 0xFFFFFF00 are reserved to store verify errors.
  * The CA en CRT error codes will be stored on 7 bits each
@@ -255,6 +256,9 @@ struct ssl_keylog {
 #define SSL_SOCK_F_KTLS_RECV            (1 << 3) /* kTLS receive is configure on that socket */
 #define SSL_SOCK_F_CTRL_SEND            (1 << 4) /* We want to send a kTLS control message for that socket */
 #define SSL_SOCK_F_HAS_ALPN             (1 << 5) /* An ALPN has been negotiated */
+#define SSL_SOCK_F_KTLS_ULP             (1 << 6) /* TLS ULP is enabled on that socket */
+#define SSL_SOCK_F_KTLS_RX_CTRL         (1 << 7) /* a non-app-data record is blocking kTLS splicing, fall back to a buffered read to consume it */
+#define SSL_SOCK_F_KILL                 (1 << 9) /* connection must be aborted (e.g. KeyUpdate flood) */
 
 struct ssl_sock_ctx {
 	struct connection *conn;
@@ -269,6 +273,8 @@ struct ssl_sock_ctx {
 	struct buffer early_buf;      /* buffer to store the early data received */
 	int sent_early_data;          /* Amount of early data we sent so far */
 	int flags;                    /* Various flags for the ssl_sock_ctx */
+	uint keyupdate_tokens;        /* remaining TLS1.3 KeyUpdate token budget */
+	uint keyupdate_last_ms;       /* last KeyUpdate token refill */
 #ifdef HA_USE_KTLS
 	char record_type;             /* Record type to use if not just sending application data */
 #endif
@@ -286,6 +292,7 @@ struct global_ssl {
 	int  skip_self_issued_ca;
 
 	int  async;                 /* whether we use ssl async mode */
+	int ktls_unsafe;             /* allow kTLS despite the library kTLS bug */
 
 	char *listen_default_ciphers;
 	char *connect_default_ciphers;
@@ -318,6 +325,8 @@ struct global_ssl {
 	int ctx_cache; /* max number of entries in the ssl_ctx cache. */
 	int capture_buffer_size; /* Size of the capture buffer. */
 	int keylog; /* activate keylog  */
+	int bogus_keylogfile; /* do not remove SSLKEYLOGFILE from the environment */
+	uint keyupdate_max; /* max received TLS1.3 KeyUpdates per second per connection (0 == unlimited) */
 	int extra_files; /* which files not defined in the configuration file are we looking for */
 	int extra_files_noext; /* whether we remove the extension when looking up a extra file */
 	int security_level;    /* configure the openssl security level */
@@ -326,6 +335,7 @@ struct global_ssl {
 	struct {
 		unsigned int delay_max;
 		unsigned int delay_min;
+		int http_timeout; /* in milliseconds */
 		int mode; /* default mode used for ocsp auto-update (off, on) */
 		int disable;
 	} ocsp_update;

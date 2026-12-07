@@ -23,12 +23,13 @@
 #include <haproxy/proxy.h>
 #include <haproxy/sample.h>
 #include <haproxy/stream.h>
-#include <haproxy/tools.h>
 
 #define COMP_STATE_PROCESSING 0x01
 
 const char *http_comp_req_flt_id = "comp-req filter";
 const char *http_comp_res_flt_id = "comp-res filter";
+const char *http_comp_req_filter_cls_name = "http-comp-req";
+const char *http_comp_res_filter_cls_name = "http-comp-res";
 
 struct flt_ops comp_req_ops;
 struct flt_ops comp_res_ops;
@@ -68,7 +69,15 @@ comp_flt_init(struct proxy *px, struct flt_conf *fconf)
 static int
 comp_strm_init(struct stream *s, struct filter *filter)
 {
+	struct comp *comp = FLT_CONF(filter);
 	struct comp_state *st;
+
+	if (filter->config->id == http_comp_req_flt_id &&
+	    (!comp || !comp->algo_req || !(comp->flags & COMP_FL_DIR_REQ)))
+		return 0;
+	else if (filter->config->id == http_comp_res_flt_id &&
+		 (!comp || !comp->algos_res || !(comp->flags & COMP_FL_DIR_RES)))
+		return 0;
 
 	st = pool_alloc(pool_head_comp_state);
 	if (st == NULL)
@@ -79,11 +88,18 @@ comp_strm_init(struct stream *s, struct filter *filter)
 	st->flags     = 0;
 	filter->ctx   = st;
 
-	/* Register post-analyzer on AN_RES_WAIT_HTTP because we need to
-	 * analyze response headers before http-response rules execution
-	 * to be sure we can use res.comp and res.comp_algo sample
-	 * fetches */
-	filter->post_analyzers |= AN_RES_WAIT_HTTP;
+	if (filter->config->id == http_comp_res_flt_id) {
+		/* Register post-analyzer on AN_REQ_HTTP_INNER because we must select the
+		 * response algorithm from the client's "Accept-Encoding" before the
+		 * AN_REQ_FLT_HTTP_HDRS analyzer, so that no decompression filter may have
+		 * rewritten that header yet.
+		 *
+		 * Register post-analyzer on AN_RES_WAIT_HTTP because we need to
+		 * analyze response headers before http-response rules execution
+		 * to be sure we can use res.comp and res.comp_algo sample
+		 * fetches */
+		filter->post_analyzers |= (AN_REQ_HTTP_INNER|AN_RES_WAIT_HTTP);
+	}
 	return 1;
 }
 
@@ -110,6 +126,7 @@ comp_prepare_compress_request(struct comp_state *st, struct stream *s, struct ht
 	struct http_hdr_ctx ctx;
 	struct comp_type *comp_type;
 	unsigned int comp_minsize = 0;
+	int ctype = COMP_CT_GENERIC;
 
 	ctx.blk = NULL;
 	/* Already compressed, don't bother */
@@ -121,7 +138,7 @@ comp_prepare_compress_request(struct comp_state *st, struct stream *s, struct ht
 	comp_type = NULL;
 
 	/* compress only if body size is >= than the min size */
-	if (((msg->flags & HTTP_MSGF_CNT_LEN) || (htx->flags & HTX_FL_EOM)) &&
+	if (((msg->flags & HTTP_MSGF_CNT_LEN) || htx_msg_ended(htx)) &&
 	    ((s->be->comp && (comp_minsize = s->be->comp->minsize_req)) ||
 	     (strm_fe(s)->comp && (comp_minsize = strm_fe(s)->comp->minsize_req)))) {
 		/* small requests should not be compressed */
@@ -135,6 +152,14 @@ comp_prepare_compress_request(struct comp_state *st, struct stream *s, struct ht
 	 */
 	ctx.blk = NULL;
 	if (http_find_header(htx, ist("Content-Type"), &ctx, 1)) {
+		/* text contents may be encoded differently by the algorithm.
+		 * Server-sent events only exist in responses, so a client
+		 * claiming to send some doesn't get the event content type,
+		 * which may cost memory to the algorithm.
+		 */
+		if (ctx.value.len >= 5 && strncasecmp("text/", ctx.value.ptr, 5) == 0)
+			ctype = COMP_CT_TEXT;
+
 		if ((s->be->comp && (comp_type = s->be->comp->types_req)) ||
 		    (strm_fe(s)->comp && (comp_type = strm_fe(s)->comp->types_req))) {
 			for (; comp_type; comp_type = comp_type->next) {
@@ -173,7 +198,7 @@ comp_prepare_compress_request(struct comp_state *st, struct stream *s, struct ht
 		goto fail; /* no algo selected: nothing to do */
 
 	/* initialize compression */
-	if (st->comp_algo->init(&st->comp_ctx, global.tune.comp_maxlevel) < 0)
+	if (st->comp_algo->init(&st->comp_ctx, global.tune.comp_maxlevel, ctype) < 0)
 		goto fail;
 
 	return;
@@ -229,10 +254,7 @@ comp_res_http_headers(struct stream *s, struct filter *filter, struct http_msg *
 	if (!(comp_flags & COMP_FL_DIR_RES))
 		goto end;
 
-
-	if (!(msg->chn->flags & CF_ISRESP))
-		select_compression_request_header(st, s, msg);
-	else {
+	if (msg->chn->flags & CF_ISRESP) {
 		/* Response headers have already been checked in
 		 * comp_res_http_post_analyze callback. */
 		if (st->comp_algo) {
@@ -252,16 +274,18 @@ comp_res_http_post_analyze(struct stream *s, struct filter *filter,
                            struct channel *chn, unsigned an_bit)
 {
 	struct http_txn   *txn = s->txn.http;
-	struct http_msg   *msg = &txn->rsp;
+	struct http_msg   *msg;
 	struct comp_state *st  = filter->ctx;
-
-	if (an_bit != AN_RES_WAIT_HTTP)
-		goto end;
 
 	if (!strm_fe(s)->comp && !s->be->comp)
 		goto end;
 
-	select_compression_response_header(st, s, msg);
+	msg = ((chn->flags & CF_ISRESP) ? &txn->rsp : &txn->req);
+
+	if (!(chn->flags & CF_ISRESP) && an_bit == AN_REQ_HTTP_INNER)
+		select_compression_request_header(st, s, msg);
+	else if ((chn->flags & CF_ISRESP) && an_bit == AN_RES_WAIT_HTTP)
+		select_compression_response_header(st, s, msg);
 
   end:
 	return 1;
@@ -275,74 +299,112 @@ comp_http_payload(struct stream *s, struct filter *filter, struct http_msg *msg,
 	struct htx *htx = htxbuf(&msg->chn->buf);
 	struct htx_ret htxret = htx_find_offset(htx, offset);
 	struct htx_blk *blk, *next;
-	int ret, consumed = 0, to_forward = 0, last = 0;
+	struct buffer *out;
+	int ret, consumed = 0, to_forward = 0, last = 0, flush;
 
 	blk = htxret.blk;
 	offset = htxret.ret;
+
 	for (next = NULL; blk && len; blk = next) {
 		enum htx_blk_type type = htx_get_blk_type(blk);
 		uint32_t sz = htx_get_blksz(blk);
 		struct ist v;
 
 		next = htx_get_next_blk(htx, blk);
-		while (next && htx_get_blk_type(next) == HTX_BLK_UNUSED)
-			next = htx_get_next_blk(htx, next);
 
 		if (!(st->flags & COMP_STATE_PROCESSING))
 			goto consume;
 
-		if (htx_compression_buffer_init(htx, &trash) < 0) {
+		/* The output replaces the input in the HTX, so the chunk must
+		 * be as large as the buffer, which may be a large one.
+		 */
+		out = get_best_trash_chunk(&msg->chn->buf, b_size(&msg->chn->buf));
+		if (!out)
+			goto error;
+
+		if (htx_compression_buffer_init(htx, out) < 0) {
 			msg->chn->flags |= CF_WAKE_WRITE;
 			goto end;
 		}
-
 		switch (type) {
 			case HTX_BLK_DATA:
 				/* it is the last data block */
-				last = ((!next && (htx->flags & HTX_FL_EOM)) || (next && htx_get_blk_type(next) != HTX_BLK_DATA));
+				last = (blk->flags & HTX_BLK_FL_EOM);
 				v = htx_get_blk_value(htx, blk);
 				v = istadv(v, offset);
 				if (v.len > len) {
 					last = 0;
 					v.len = len;
 				}
-				if (v.len > b_size(&trash)) {
+				if (v.len > b_size(out)) {
 					last = 0;
-					v.len = b_size(&trash);
+					v.len = b_size(out);
 				}
 
-				ret = htx_compression_buffer_add_data(st, v.ptr, v.len, &trash, dir);
-				if (ret < 0 || htx_compression_buffer_end(st, &trash, last, dir) < 0)
+				/* The output only needs to be flushed when no other
+				 * DATA block follows in this pass, so that the
+				 * client gets everything while we wait for more.
+				 * Otherwise zlib keeps the last bits for the next
+				 * block, and slz queues the data so that all blocks
+				 * of the pass are compressed at once with their
+				 * whole context. Both save a synchronization point
+				 * per block, which costs up to 5 bytes and closes
+				 * the current huffman block.
+				 */
+				flush = last || v.len == len || !next || htx_get_blk_type(next) != HTX_BLK_DATA;
+
+				ret = htx_compression_buffer_add_data(st, v.ptr, v.len, out, dir);
+				if (ret < 0 || (flush && htx_compression_buffer_end(st, out, last, dir) < 0))
 					goto error;
 				BUG_ON(v.len != ret);
 
-				if (ret == sz && !b_data(&trash))
+				if (ret == sz && !b_data(out))
 					next = htx_remove_blk(htx, blk);
 				else {
-					blk = htx_replace_blk_value(htx, blk, v, ist2(b_head(&trash), b_data(&trash)));
+					blk = htx_replace_blk_value(htx, blk, v, ist2(b_head(out), b_data(out)));
+					if (!blk)
+						goto error;
 					next = htx_get_next_blk(htx, blk);
 				}
 
 				len -= ret;
 				consumed += ret;
-				to_forward += b_data(&trash);
-				if (last)
+				to_forward += b_data(out);
+				if (last) {
 					st->flags &= ~COMP_STATE_PROCESSING;
+
+					/* The compression is finished. The EOM flag was
+					 * carried by this block. It was lost if the block
+					 * was removed and was the last one of the
+					 * message. In this case, it must be restored,
+					 * adding a NOOP block to support it.
+					 */
+					if (!htx_msg_ended(htx)) {
+						unsigned int data = htx->data;
+
+						htx_set_eom(htx);
+						to_forward += htx->data - data;
+					}
+				}
 				break;
 
+			case HTX_BLK_NOOP:
+				if (!(blk->flags & HTX_BLK_FL_EOM))
+					goto consume;
+				__fallthrough;
 			case HTX_BLK_TLR:
 			case HTX_BLK_EOT:
-				if (htx_compression_buffer_end(st, &trash, 1, dir) < 0)
+				if (htx_compression_buffer_end(st, out, 1, dir) < 0)
 					goto error;
-				if (b_data(&trash)) {
-					struct htx_blk *last = htx_add_last_data(htx, ist2(b_head(&trash), b_data(&trash)));
+				if (b_data(out)) {
+					struct htx_blk *last = htx_add_last_data(htx, ist2(b_head(out), b_data(out)));
 					if (!last)
 						goto error;
 					blk = htx_get_next_blk(htx, last);
 					if (!blk)
 						goto error;
 					next = htx_get_next_blk(htx, blk);
-					to_forward += b_data(&trash);
+					to_forward += b_data(out);
 				}
 				st->flags &= ~COMP_STATE_PROCESSING;
 				__fallthrough;
@@ -608,7 +670,6 @@ select_compression_request_header(struct comp_state *st, struct stream *s, struc
 	if (st->comp_algo) {
 		if ((s->be->comp && (s->be->comp->flags & COMP_FL_OFFLOAD)) ||
 		    (strm_fe(s)->comp && (strm_fe(s)->comp->flags & COMP_FL_OFFLOAD))) {
-			http_remove_header(htx, &ctx);
 			ctx.blk = NULL;
 			while (http_find_header(htx, ist("Accept-Encoding"), &ctx, 1))
 				http_remove_header(htx, &ctx);
@@ -642,6 +703,7 @@ select_compression_response_header(struct comp_state *st, struct stream *s, stru
 	struct http_hdr_ctx ctx;
 	struct comp_type *comp_type;
 	unsigned int comp_minsize = 0;
+	int ctype = COMP_CT_GENERIC;
 
 	/* no common compression algorithm was found in request header */
 	if (st->comp_algo == NULL)
@@ -669,7 +731,7 @@ select_compression_response_header(struct comp_state *st, struct stream *s, stru
 		goto fail;
 
 	/* compress only if body size is >= than the min size */
-	if (((msg->flags & HTTP_MSGF_CNT_LEN) || (htx->flags & HTX_FL_EOM)) &&
+	if (((msg->flags & HTTP_MSGF_CNT_LEN) || htx_msg_ended(htx)) &&
 	    ((s->be->comp && (comp_minsize = s->be->comp->minsize_res)) ||
 	     (strm_fe(s)->comp && (comp_minsize = strm_fe(s)->comp->minsize_res)))) {
 		/* small responses should not be compressed */
@@ -713,6 +775,17 @@ select_compression_response_header(struct comp_state *st, struct stream *s, stru
 		if (ctx.value.len >= 9 && strncasecmp("multipart", ctx.value.ptr, 9) == 0)
 			goto fail;
 
+		/* text contents may be encoded differently by the algorithm,
+		 * and so may server-sent events, which are flushed one at a
+		 * time.
+		 */
+		if (ctx.value.len >= 5 && strncasecmp("text/", ctx.value.ptr, 5) == 0) {
+			if (ctx.value.len >= 17 && strncasecmp("event-stream", ctx.value.ptr + 5, 12) == 0)
+				ctype = COMP_CT_EVENT;
+			else
+				ctype = COMP_CT_TEXT;
+		}
+
 		if ((s->be->comp && (comp_type = s->be->comp->types_res)) ||
 		    (strm_fe(s)->comp && (comp_type = strm_fe(s)->comp->types_res))) {
 			for (; comp_type; comp_type = comp_type->next) {
@@ -742,7 +815,7 @@ select_compression_response_header(struct comp_state *st, struct stream *s, stru
 		goto fail;
 
 	/* initialize compression */
-	if (st->comp_algo->init(&st->comp_ctx, global.tune.comp_maxlevel) < 0)
+	if (st->comp_algo->init(&st->comp_ctx, global.tune.comp_maxlevel, ctype) < 0)
 		goto fail;
 	msg->flags |= HTTP_MSGF_COMPRESSING;
 	return 1;
@@ -756,12 +829,30 @@ select_compression_response_header(struct comp_state *st, struct stream *s, stru
 static int
 htx_compression_buffer_init(struct htx *htx, struct buffer *out)
 {
+#if defined(USE_SLZ) && defined(SLZ_MAX_OVERHEAD)
+	/* SLZ publishes the room each call needs beyond its input length,
+	 * including the stored blocks and the lag of its huffman encoding. All
+	 * the DATA blocks of a pass are queued and compressed in a single call
+	 * when the last one is flushed, so the call covers at most the whole
+	 * buffer, hence the use of its size, which keeps the reserve constant
+	 * (52 bytes for buffers up to 64 kB). It is followed by the finish (up
+	 * to 14 bytes for the queue, the last block and the gzip trailer) or a
+	 * flush (10 bytes), and the gzip header (10 bytes) is sent with the
+	 * first output.
+	 */
+	if (htx_free_space(htx) < 24 + SLZ_MAX_OVERHEAD(htx->size))
+		return -1;
+#else
 	/* output stream requires at least 10 bytes for the gzip header, plus
 	 * at least 8 bytes for the gzip trailer (crc+len), plus at most
-	 * 5 bytes per 32kB block and 2 bytes to close the stream.
+	 * 5 bytes per 32kB block and 2 bytes to close the stream. This only
+	 * covers data sent as stored blocks, and no deflater is guaranteed to
+	 * emit less than its input, so the result of htx_replace_blk_value()
+	 * must still be checked.
 	 */
 	if (htx_free_space(htx) < 20 + 5 * ((htx->data + 32767) >> 15))
 		return -1;
+#endif
 	b_reset(out);
 	return 0;
 }
@@ -840,8 +931,8 @@ parse_compression_options(char **args, int section, struct proxy *proxy,
 	int ret = 0;
 	const char *res;
 
-	/* always default to compress responses */
-	comp = proxy_get_comp(proxy, COMP_FL_DIR_RES);
+	/* Algorithms enable their direction unless an explicit direction was set. */
+	comp = proxy_get_comp(proxy, 0);
 	if (comp == NULL) {
 		memprintf(err, "'%s': out of memory.", args[0]);
 		ret = -1;
@@ -871,7 +962,7 @@ parse_compression_options(char **args, int section, struct proxy *proxy,
 				goto end;
 			}
 
-			if (proxy->comp->algos_res->init(&ctx, 9) == 0)
+			if (proxy->comp->algos_res->init(&ctx, 9, COMP_CT_GENERIC) == 0)
 				proxy->comp->algos_res->end(&ctx);
 			else {
 				memprintf(err, "'%s' : Can't init '%s' algorithm.",
@@ -882,6 +973,8 @@ parse_compression_options(char **args, int section, struct proxy *proxy,
 			cur_arg++;
 			continue;
 		}
+		if (!(comp->flags & COMP_FL_DIR_FORCED))
+			comp->flags |= COMP_FL_DIR_RES;
 	}
 	else if (strcmp(args[1], "algo-req") == 0) {
 		struct comp_ctx *ctx;
@@ -898,7 +991,7 @@ parse_compression_options(char **args, int section, struct proxy *proxy,
 			goto end;
 		}
 
-		if (proxy->comp->algo_req->init(&ctx, 9) == 0)
+		if (proxy->comp->algo_req->init(&ctx, 9, COMP_CT_GENERIC) == 0)
 			proxy->comp->algo_req->end(&ctx);
 		else {
 			memprintf(err, "'%s' : Can't init '%s' algorithm.",
@@ -906,6 +999,8 @@ parse_compression_options(char **args, int section, struct proxy *proxy,
 			ret = -1;
 			goto end;
 		}
+		if (!(comp->flags & COMP_FL_DIR_FORCED))
+			comp->flags |= COMP_FL_DIR_REQ;
 	}
 	else if (strcmp(args[1], "offload") == 0) {
 		if (proxy->cap & PR_CAP_DEF) {
@@ -985,12 +1080,12 @@ parse_compression_options(char **args, int section, struct proxy *proxy,
 		}
 		if (strcmp(args[2], "request") == 0) {
 			comp->flags &= ~COMP_FL_DIR_RES;
-			comp->flags |= COMP_FL_DIR_REQ;
+			comp->flags |= (COMP_FL_DIR_FORCED | COMP_FL_DIR_REQ);
 		} else if (strcmp(args[2], "response") == 0) {
 			comp->flags &= ~COMP_FL_DIR_REQ;
-			comp->flags |= COMP_FL_DIR_RES;
+			comp->flags |= (COMP_FL_DIR_FORCED | COMP_FL_DIR_RES);
 		} else if (strcmp(args[2], "both") == 0)
-			comp->flags |= COMP_FL_DIR_REQ | COMP_FL_DIR_RES;
+			comp->flags |= (COMP_FL_DIR_FORCED | COMP_FL_DIR_REQ | COMP_FL_DIR_RES);
 		else {
 			memprintf(err, "'%s' expects 'request', 'response', or 'both'.", args[0]);
 			ret = -1;
@@ -1004,6 +1099,34 @@ parse_compression_options(char **args, int section, struct proxy *proxy,
 		goto end;
 	}
 
+	if (comp->flags & COMP_FL_DIR_REQ) {
+		struct filter_class *cls;
+
+		/* also create the corresponding implicit filter instance.
+		 * There is no id nor argument.
+		 */
+		cls = filter_find_class(http_comp_req_filter_cls_name);
+		if (!cls || flt_add_implicit_instance(proxy, cls, NULL, NULL, file, line) < 0) {
+			memprintf(err, "'%s' : out of memory.", args[0]);
+			ret = -1;
+			goto end;
+		}
+	}
+
+	if (comp->flags & COMP_FL_DIR_RES) {
+		struct filter_class *cls;
+
+		/* also create the corresponding implicit filter instance.
+		 * There is no id nor argument.
+		 */
+		cls = filter_find_class(http_comp_res_filter_cls_name);
+		if (!cls || flt_add_implicit_instance(proxy, cls, NULL, NULL, file, line) < 0) {
+			memprintf(err, "'%s' : out of memory.", args[0]);
+			ret = -1;
+			goto end;
+		}
+	}
+
   end:
 	return ret;
 }
@@ -1012,19 +1135,29 @@ static int
 parse_http_comp_flt(char **args, int *cur_arg, struct proxy *px,
                     struct flt_conf *fconf, char **err, void *private)
 {
-	struct flt_conf *fc, *back;
 	struct flt_conf *fconf_res;
+	struct comp *comp;
 
-	list_for_each_entry_safe(fc, back, &px->filter_configs, list) {
-		if (fc->id == http_comp_req_flt_id || fc->id == http_comp_res_flt_id) {
-			memprintf(err, "%s: Proxy supports only one compression filter\n", px->id);
-			return -1;
-		}
+	if (flt_find_conf(px, http_comp_req_flt_id, FLT_SIDE_GLOBAL, NULL, NULL) ||
+	    flt_find_conf(px, http_comp_res_flt_id, FLT_SIDE_GLOBAL, NULL, NULL)) {
+		memprintf(err, "%s: Proxy supports only one compression filter\n", px->id);
+		return -1;
+	}
+
+	/* Allocate the compression options now, they will be filled by the
+	 * "compression" directives, which may be parsed after this filter
+	 * declaration. The filter config keeps a pointer on them, so they
+	 * must not be reallocated later.
+	 */
+	comp = proxy_get_comp(px, 0);
+	if (!comp) {
+		memprintf(err, "'%s' : out of memory", args[*cur_arg]);
+		return -1;
 	}
 
 	fconf->id   = http_comp_req_flt_id;
 	fconf->name = "comp-req";
-	fconf->conf = NULL;
+	fconf->conf = comp;
 	fconf->ops  = &comp_req_ops;
 
 	/* FILTER API prepared a single filter_conf struct as it is meant to
@@ -1040,13 +1173,14 @@ parse_http_comp_flt(char **args, int *cur_arg, struct proxy *px,
 	}
 	fconf_res->id = http_comp_res_flt_id;
 	fconf_res->name = "comp-res";
-	fconf_res->conf = NULL;
+	fconf_res->conf = comp;
 	fconf_res->ops = &comp_res_ops;
+	fconf_res->flags = FLT_CFG_FL_EXPLICIT;
 
 	/* manually add the fconf_res to the list because filter API doesn't
 	 * know about it
 	 */
-	LIST_APPEND(&px->filter_configs, &fconf_res->list);
+	flt_conf_add(px, fconf_res);
 
 
 	(*cur_arg)++;
@@ -1058,14 +1192,11 @@ static int
 parse_http_comp_req_flt(char **args, int *cur_arg, struct proxy *px,
                         struct flt_conf *fconf, char **err, void *private)
 {
-	struct flt_conf *fc, *back;
 	struct comp *comp;
 
-	list_for_each_entry_safe(fc, back, &px->filter_configs, list) {
-		if (fc->id == http_comp_req_flt_id) {
-			memprintf(err, "%s: Proxy supports only one comp-req filter\n", px->id);
-			return -1;
-		}
+	if (flt_find_conf(px, http_comp_req_flt_id, FLT_SIDE_GLOBAL, NULL, NULL)) {
+		memprintf(err, "%s: Proxy supports only one comp-req filter\n", px->id);
+		return -1;
 	}
 
 	comp = proxy_get_comp(px, 0);
@@ -1076,7 +1207,7 @@ parse_http_comp_req_flt(char **args, int *cur_arg, struct proxy *px,
 	comp->flags |= COMP_FL_DIR_REQ;
 
 	fconf->id   = http_comp_req_flt_id;
-	fconf->conf = NULL;
+	fconf->conf = px->comp;
 	fconf->ops  = &comp_req_ops;
 	(*cur_arg)++;
 
@@ -1087,14 +1218,11 @@ static int
 parse_http_comp_res_flt(char **args, int *cur_arg, struct proxy *px,
                         struct flt_conf *fconf, char **err, void *private)
 {
-	struct flt_conf *fc, *back;
 	struct comp *comp;
 
-	list_for_each_entry_safe(fc, back, &px->filter_configs, list) {
-		if (fc->id == http_comp_res_flt_id) {
-			memprintf(err, "%s: Proxy supports only one comp-res filter\n", px->id);
-			return -1;
-		}
+	if (flt_find_conf(px, http_comp_res_flt_id, FLT_SIDE_GLOBAL, NULL, NULL)) {
+		memprintf(err, "%s: Proxy supports only one comp-res filter\n", px->id);
+		return -1;
 	}
 
 	comp = proxy_get_comp(px, 0);
@@ -1105,10 +1233,105 @@ parse_http_comp_res_flt(char **args, int *cur_arg, struct proxy *px,
 	comp->flags |= COMP_FL_DIR_RES;
 
 	fconf->id   = http_comp_res_flt_id;
-	fconf->conf = NULL;
+	fconf->conf = px->comp;
 	fconf->ops  = &comp_res_ops;
 	(*cur_arg)++;
 
+	return 0;
+}
+
+/* Parse the arguments of a "http-comp-req" filter instance. No argument is
+ * expected.
+ * Returns 0 on success, < 0 on error.
+ */
+int http_comp_req_flt_parse_instance(char **args, struct proxy *px, struct filter_instance *inst, char **err)
+{
+	struct comp *comp;
+
+	if (*args) {
+		memprintf(err, "'filter-config %s' : unexpected argument '%s'",
+		          http_comp_req_filter_cls_name, args[0]);
+		return -1;
+	}
+
+	comp = proxy_get_comp(px, 0);
+	if (comp == NULL) {
+		memprintf(err, "out of memory");
+		return -1;
+	}
+	/* Implicit instances mirror options; they must not restore a direction
+	 * removed by a later option or a local defaults override.
+	 */
+	if (!(inst->flags & FLT_INST_F_IMPLICIT))
+		comp->flags |= COMP_FL_DIR_REQ;
+
+	inst->fconf->id   = http_comp_req_flt_id;
+	inst->fconf->conf = px->comp;
+	inst->fconf->ops  = &comp_req_ops;
+	return 0;
+}
+
+/* Parse the arguments of a "http-comp-res" filter instance. No argument is
+ * expected.
+ * Returns 0 on success, < 0 on error.
+ */
+int http_comp_res_flt_parse_instance(char **args, struct proxy *px, struct filter_instance *inst, char **err)
+{
+	struct comp *comp;
+
+	if (*args) {
+		memprintf(err, "'filter-config %s' : unexpected argument '%s'",
+		          http_comp_res_filter_cls_name, args[0]);
+		return -1;
+	}
+
+	comp = proxy_get_comp(px, 0);
+	if (comp == NULL) {
+		memprintf(err, "out of memory");
+		return -1;
+	}
+	if (!(inst->flags & FLT_INST_F_IMPLICIT))
+		comp->flags |= COMP_FL_DIR_RES;
+
+	inst->fconf->id   = http_comp_res_flt_id;
+	inst->fconf->conf = px->comp;
+	inst->fconf->ops  = &comp_res_ops;
+	return 0;
+}
+
+/* Context for http_comp_check_order() */
+struct http_comp_check_ctx {
+	struct proxy *px;
+	int comp_req_seen;
+	int comp_res_seen;
+};
+
+/* Checks the filter <f> against the compression filters being checked. It
+ * is used to know if a compression filter is already declared and to report
+ * an explicitly declared cache filter placed after a compression filter on
+ * the response. Implicit filters are automatically ordered, so no error is
+ * reported for them.
+ * Returns non-zero to stop the iteration on error, 0 otherwise.
+ */
+static int http_comp_check_order(struct flt_conf *f, void *data)
+{
+	struct http_comp_check_ctx *ctx = data;
+
+	if (f->id == http_comp_req_flt_id) {
+		ctx->comp_req_seen = 1;
+		return 0;
+	}
+	if (f->id == http_comp_res_flt_id) {
+		ctx->comp_res_seen = 1;
+		return 0;
+	}
+	if (flt_use_legacy_filter(ctx->px) && f->id == cache_store_flt_id &&
+	    (f->flags & FLT_CFG_FL_EXPLICIT) && ctx->comp_res_seen) {
+		ha_alert("config: %s '%s': unable to enable the compression filter on response "
+			 "before any cache filter.\n",
+			 proxy_type_str(ctx->px), ctx->px->id);
+		return 1;
+	}
 	return 0;
 }
 
@@ -1116,65 +1339,50 @@ int
 check_implicit_http_comp_flt(struct proxy *proxy)
 {
 	struct flt_conf *fconf;
-	struct flt_conf *fconf_req = NULL;
-	struct flt_conf *fconf_res = NULL;
-	int explicit = 0;
-	int comp = 0;
+	struct http_comp_check_ctx ctx = { .px = proxy, .comp_req_seen = 0, .comp_res_seen = 0};
 	int err = 0;
 
 	if (proxy->comp == NULL)
 		goto end;
-	if (!LIST_ISEMPTY(&proxy->filter_configs)) {
-		list_for_each_entry(fconf, &proxy->filter_configs, list) {
-			if (fconf->id == http_comp_req_flt_id || fconf->id == http_comp_res_flt_id)
-				comp = 1;
-			else if (fconf->id == cache_store_flt_id) {
-				if (comp) {
-					ha_alert("config: %s '%s': unable to enable the compression filter "
-						 "before any cache filter.\n",
-						 proxy_type_str(proxy), proxy->id);
-					err++;
-					goto end;
-				}
-			}
-			else if (fconf->id == fcgi_flt_id)
-				continue;
-			else
-				explicit = 1;
-		}
-	}
-	if (comp)
-		goto end;
-	else if (explicit) {
-		ha_alert("config: %s '%s': require an explicit filter declaration to use "
-			 "HTTP compression\n", proxy_type_str(proxy), proxy->id);
+
+	if (flt_foreach_conf(proxy, FLT_SIDE_GLOBAL, http_comp_check_order, &ctx)) {
 		err++;
 		goto end;
 	}
 
-	/* Implicit declaration of the compression filter is always the last
-	 * one */
-	fconf_req = calloc(1, sizeof(*fconf));
-	fconf_res = calloc(1, sizeof(*fconf));
-	if (!fconf_req || !fconf_res) {
-		ha_alert("config: %s '%s': out of memory\n",
-			 proxy_type_str(proxy), proxy->id);
-		ha_free(&fconf_req);
-		ha_free(&fconf_res);
-		err++;
-		goto end;
+	if ((proxy->comp->flags & COMP_FL_DIR_REQ) && !ctx.comp_req_seen) {
+		/* Implicit declaration of the request compression filter is always the
+		 * last one. Its final position is forced by
+		 * flt_reorder_implicit_conf().
+		 */
+		fconf = calloc(1, sizeof(*fconf));
+		if (!fconf)
+			goto out_of_memory;
+		fconf->id   = http_comp_req_flt_id;
+		fconf->conf = proxy->comp;
+		fconf->ops  = &comp_req_ops;
+		flt_conf_add(proxy, fconf);
 	}
-	fconf_req->id   = http_comp_req_flt_id;
-	fconf_req->conf = NULL;
-	fconf_req->ops  = &comp_req_ops;
-	LIST_APPEND(&proxy->filter_configs, &fconf_req->list);
-
-	fconf_res->id   = http_comp_res_flt_id;
-	fconf_res->conf = NULL;
-	fconf_res->ops  = &comp_res_ops;
-	LIST_APPEND(&proxy->filter_configs, &fconf_res->list);
+	if ((proxy->comp->flags & COMP_FL_DIR_RES) && !ctx.comp_res_seen) {
+		/* Implicit declaration of the response compression filter is always the
+		 * last one. Its final position is forced by
+		 * flt_reorder_implicit_conf().
+		 */
+		fconf = calloc(1, sizeof(*fconf));
+		if (!fconf)
+			goto out_of_memory;
+		fconf->id   = http_comp_res_flt_id;
+		fconf->conf = proxy->comp;
+		fconf->ops  = &comp_res_ops;
+		flt_conf_add(proxy, fconf);
+	}
  end:
 	return err;
+
+ out_of_memory:
+	ha_alert("config: %s '%s': out of memory\n", proxy_type_str(proxy), proxy->id);
+	err++;
+	goto end;
 }
 
 /*

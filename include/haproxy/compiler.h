@@ -123,6 +123,18 @@
 #  define __fallthrough do { } while (0)
 #endif
 
+/* tail-call elimination (turn the final call of a function into a jump). This
+ * applies to the calling function. Clang has no function attribute to enable
+ * this optimization. Modern versions have a "musttail" attribute at the
+ * statement level (per-return), but that's harder to turn into something
+ * portable.
+ */
+#if !defined(__clang__) && __has_attribute(optimize)
+#  define eliminate_tail_calls __attribute__((optimize("optimize-sibling-calls")))
+#else
+#  define eliminate_tail_calls
+#endif
+
 #if !defined(__GNUC__)
 /* Some versions of glibc irresponsibly redefine __attribute__() to empty for
  * non-gcc compilers, and as such, silently break all constructors with other
@@ -590,5 +602,16 @@
 #    define __nonstring
 #  endif
 #endif
+
+/* Eats all arguments ignoring their types and contents. This is useful
+ * to avoid "foo declared but not used" warnings. A first non-empty arg
+ * is required by the function, but it's inserted by the macro.
+ */
+#define __eat_all_args(...) ___eat_all_args(0, __VA_ARGS__)
+static inline __attribute__((always_inline)) void ___eat_all_args(int ignore, ...)
+{
+	(void)ignore;
+}
+
 
 #endif /* _HAPROXY_COMPILER_H */

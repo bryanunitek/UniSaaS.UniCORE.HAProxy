@@ -178,7 +178,6 @@ struct ha_rwlock {
  */
 enum lock_label {
 	TASK_RQ_LOCK,
-	TASK_WQ_LOCK,
 	LISTENER_LOCK,
 	PROXY_LOCK,
 	SERVER_LOCK,
@@ -218,6 +217,7 @@ enum lock_label {
 	CACHE_LOCK,
 	GUID_LOCK,
 	PROXIES_DEL_LOCK,
+	JWT_LOCK,
 	OTHER_LOCK,
 	/* WT: make sure never to use these ones outside of development,
 	 * we need them for lock profiling!
@@ -227,6 +227,7 @@ enum lock_label {
 	DEBUG3_LOCK,
 	DEBUG4_LOCK,
 	DEBUG5_LOCK,
+	EXTRAS_LOCK,
 	LOCK_LABELS
 };
 

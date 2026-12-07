@@ -28,6 +28,7 @@
 #include <haproxy/cli.h>
 #include <haproxy/counters.h>
 #include <haproxy/errors.h>
+#include <haproxy/event_hdl.h>
 #include <haproxy/fd.h>
 #include <haproxy/filters.h>
 #include <haproxy/frontend.h>
@@ -58,22 +59,32 @@
 #include <haproxy/quic_tune.h>
 #include <haproxy/server-t.h>
 #include <haproxy/signal.h>
+#include <haproxy/ssl_utils.h>
 #include <haproxy/stats.h>
 #include <haproxy/stconn.h>
 #include <haproxy/stream.h>
+#include <haproxy/stress.h>
 #include <haproxy/task.h>
 #include <haproxy/tcpcheck.h>
 #include <haproxy/thread.h>
 #include <haproxy/time.h>
-#include <haproxy/tools.h>
 #include <haproxy/uri_auth.h>
 
 /* Lock to ensure multiple backends deletion concurrently is safe */
 __decl_spinlock(proxies_del_lock);
 
 int listeners;	/* # of proxy listeners, set by cfgparse */
-struct proxy *proxies_list  = NULL;     /* list of main proxies */
-struct list proxies = LIST_HEAD_INIT(proxies); /* list of all proxies */
+
+/* List of non-default and non-internal proxies, except mworker and cli_fe which are stored in it.
+ * Used for check_config_validity() post init and most runtime operations (stats, ...).
+ */
+struct list main_proxies = LIST_HEAD_INIT(main_proxies);
+
+/* List of all proxies, except defaults.
+ * Currently only used for post_proxy_check_fct and post_server_check_fct post init.
+ */
+struct list all_proxies = LIST_HEAD_INIT(all_proxies);
+
 struct ceb_root *used_proxy_id = NULL; /* list of proxy IDs in use */
 struct ceb_root *proxy_by_name = NULL; /* tree of proxies sorted by name */
 struct ceb_root *defproxy_by_name = NULL; /* tree of default proxies sorted by name (dups possible) */
@@ -81,6 +92,12 @@ struct list defaults_list = LIST_HEAD_INIT(defaults_list); /* list of all defaul
 unsigned int error_snapshot_id = 0;     /* global ID assigned to each error then incremented */
 
 unsigned int dynpx_next_id = 0; /* lowest ID assigned to dynamic proxies */
+
+/* CLI context used during "show backend" and "show default-server/defaults" */
+struct show_be_ctx {
+	struct proxy *px;
+	struct watcher px_watch; /* watcher to automatically update px pointer on backend deletion */
+};
 
 /* CLI context used during "show servers {state|conn}" */
 struct show_srv_ctx {
@@ -92,9 +109,16 @@ struct show_srv_ctx {
 		SHOW_SRV_HEAD = 0,
 		SHOW_SRV_LIST,
 	} state;
+
+	struct watcher px_watch;  /* watcher to automatically update px on backend deletion */
+	struct watcher srv_watch; /* watcher to automatically update sv on server deletion */
 };
 
-/* proxy->options */
+/* proxy->options. For unsupported ones, pass 0 in the "cap" (PR_CAP_*) field.
+ * If this is due to feature removal, the val field can contain the version the
+ * option was removed in the "val" (PR_O_*) field as (major<<8)+minor (e.g.
+ * 0x305 for "3.5"). Pass zero there to indicate build options instead.
+ */
 const struct cfg_opt cfg_opts[] =
 {
 	{ "abortonclose", PR_O_ABRT_CLOSE, PR_CAP_BE|PR_CAP_FE, 0, 0 },
@@ -113,11 +137,7 @@ const struct cfg_opt cfg_opts[] =
 	{ "nolinger",     PR_O_TCP_NOLING, PR_CAP_FE | PR_CAP_BE, 0, 0 },
 	{ "persist",      PR_O_PERSIST,    PR_CAP_BE, 0, 0 },
 	{ "srvtcpka",     PR_O_TCP_SRV_KA, PR_CAP_BE, 0, 0 },
-#ifdef USE_TPROXY
-	{ "transparent",  PR_O_TRANSP,     PR_CAP_BE, 0, 0 },
-#else
-	{ "transparent",  0, 0, 0, 0 },
-#endif
+	{ "transparent",  0x305, 0, 0, 0 },
 
 	{ NULL, 0, 0, 0, 0 }
 };
@@ -307,7 +327,8 @@ static inline void proxy_free_common(struct proxy *px)
  */
 void deinit_proxy(struct proxy *p)
 {
-	struct server *s;
+	struct server *s, *s_back;
+	struct server *defsrv;
 	struct cap_hdr *h,*h_next;
 	struct listener *l,*l_next;
 	struct bind_conf *bind_conf, *bind_back;
@@ -387,15 +408,14 @@ void deinit_proxy(struct proxy *p)
 		h = h_next;
 	}/* end while(h) */
 
-	s = p->srv;
-	while (s) {
+	list_for_each_entry_safe(s, s_back, &p->servers, el_px) {
 		list_for_each_entry(srvdf, &server_deinit_list, list)
 			srvdf->fct(s);
 
 		if (p->lbprm.ops && p->lbprm.ops->server_deinit)
 			p->lbprm.ops->server_deinit(s);
 
-		s = srv_drop(s);
+		srv_drop(s);
 	}/* end while(s) */
 
 	/* also free default-server parameters since some of them might have
@@ -404,6 +424,12 @@ void deinit_proxy(struct proxy *p)
 	if (p->defsrv) {
 		srv_free_params(p->defsrv);
 		srv_free(&p->defsrv);
+	}
+
+	while ((defsrv = cebuis_item_first(&p->defsrv_by_name, conf.name_node, id, struct server))) {
+		cebuis_item_delete(&p->defsrv_by_name, conf.name_node, id, defsrv);
+		srv_free_params(defsrv);
+		srv_free(&defsrv);
 	}
 
 	if (p->lbprm.ops && p->lbprm.ops->proxy_deinit)
@@ -449,9 +475,13 @@ void deinit_proxy(struct proxy *p)
 	free(p->desc);
 
 	task_destroy(p->task);
+	if (p->purge_task)
+		task_kill(p->purge_task);
 
 	pool_destroy(p->req_cap_pool);
 	pool_destroy(p->rsp_cap_pool);
+
+	event_hdl_sub_list_destroy(&p->e_subs);
 
 	stktable_deinit(p->table);
 	ha_free(&p->table);
@@ -478,6 +508,100 @@ void proxy_drop(struct proxy *p)
 
 	deinit_proxy(p);
 	ha_free(&p);
+}
+
+/* Try to delete servers flagged for purge in <px> backend.
+ *
+ * This function must only runs in thread isolation. To avoid too long run, at
+ * most <max_srv_delete> instances are removed until the function returns, so
+ * that the caller can yield.
+ *
+ * Returns 0 if either all scheduled servers are deleted or iteration stopped
+ * on a server is still active. A non zero is used when <max_srv_delete> count
+ * of servers were removed and purge list is not yet empty.
+ */
+static int proxy_purge_servers(struct proxy *px, int max_srv_delete)
+{
+	struct server *srv;
+
+	while (!LIST_ISEMPTY(&px->servers_purge)) {
+		if (!max_srv_delete)
+			break;
+
+		srv = LIST_NEXT(&px->servers_purge, struct server *, el_alt);
+		if (!(srv->flags & SRV_F_TO_PURGE)) {
+			LIST_DEL_INIT(&srv->el_alt);
+			proxy_cancel_purge(px);
+			continue;
+		}
+
+		/* A non removable server must not be flagged for purge. */
+		BUG_ON(srv->flags & (SRV_F_NON_PURGEABLE | SRV_F_NAME_REFD));
+
+		if (srv_in_use(srv))
+			break;
+
+		ha_notice("Server '%s/%s' purged.\n", px->id, srv->id);
+		srv_unregister(srv);
+		srv_drop(srv);
+		--max_srv_delete;
+	}
+
+	return !(LIST_ISEMPTY(&px->servers_purge) || max_srv_delete);
+}
+
+/* Proxy purge task handler, only used by user configured backend instances.
+ * Its objective is to remove any servers flagged with purge or the backend
+ * instance itself.
+ */
+struct task *proxy_process_purge(struct task *t, void *context, unsigned int state)
+{
+	struct proxy *px = context;
+	/* constant for max number of server delete before yield */
+	const int max_srv_delete = 50;
+
+	/* Must not dereference <px> before entering thread isolation and
+	 * checking task state, as proxy_drop() performed outside isolation
+	 * during "del backend".
+	 */
+
+	thread_isolate_full();
+
+	if (t->state & TASK_KILLED) {
+		/* Task killed indicate that the proxy instance has been freed.
+		 * Mandatory check after entering thread isolation.
+		 */
+		goto requeue;
+	}
+
+	if (!LIST_ISEMPTY(&px->servers_purge)) {
+		if (proxy_purge_servers(px, max_srv_delete)) {
+			task_wakeup(px->purge_task, TASK_WOKEN_OTHER);
+			goto requeue;
+		}
+	}
+
+	if (LIST_ISEMPTY(&px->servers_purge) && (px->flags & PR_FL_TO_PURGE)) {
+		/* If backend is published again, purge must be cancelled. */
+		BUG_ON(!(px->flags & PR_FL_BE_UNPUBLISHED));
+
+		if (!px->beconn) {
+			ha_notice("Backend '%s' purged.\n", px->id);
+			be_unregister(px);
+			proxy_drop(px);
+			px = NULL;
+		}
+	}
+
+	/* Set next task execution or cancel it if no more work to do. */
+	if (px && (!LIST_ISEMPTY(&px->servers_purge) || (px->flags & PR_FL_TO_PURGE)))
+		t->expire = tick_add(now_ms, MS_TO_TICKS(1000));
+	else
+		t->expire = TICK_ETERNITY;
+
+ requeue:
+	thread_release();
+	return t;
 }
 
 /*
@@ -538,6 +662,30 @@ enum pr_mode str_to_proxy_mode(const char *mode)
 	return PR_MODES;
 }
 
+/* proxy event publishing helper: publish in both global and
+ * proxy dedicated subscription list.
+ */
+#define _proxy_event_hdl_publish(e, d, px)                               \
+        ({                                                               \
+                /* publish in proxy dedicated sub list */                \
+                event_hdl_publish(&px->e_subs, e, EVENT_HDL_CB_DATA(&d));\
+                /* publish in global subscription list */                \
+                event_hdl_publish(NULL, e, EVENT_HDL_CB_DATA(&d)) ;      \
+        })
+
+/* fill common proxy event data members struct
+ * must be called with server lock or under thread isolate
+ */
+static inline void _proxy_event_hdl_prepare(struct event_hdl_cb_data_proxy *cb_data,
+                                            struct proxy *proxy)
+{
+	/* safe data assignments */
+	cb_data->safe.cap = proxy->cap;
+	cb_data->safe.uuid = proxy->uuid;
+	snprintf(cb_data->safe.name, sizeof(cb_data->safe.name), "%s", proxy->id);
+	snprintf(cb_data->safe.guid, sizeof(cb_data->safe.guid), "%s", proxy->guid.key);
+}
+
 /* try to find among known options the one that looks closest to <word> by
  * counting transitions between letters, digits and other characters. Will
  * return the best matching word if found, otherwise NULL. An optional array
@@ -569,6 +717,15 @@ const char *proxy_find_best_option(const char *word, const char **extra)
 		if (dist < best_dist) {
 			best_dist = dist;
 			best_ptr = cfg_opts2[index].name;
+		}
+	}
+
+	for (index = 0; cfg_opts3[index].name; index++) {
+		make_word_fingerprint(list_sig, cfg_opts3[index].name);
+		dist = word_fingerprint_distance(word_sig, list_sig);
+		if (dist < best_dist) {
+			best_dist = dist;
+			best_ptr = cfg_opts3[index].name;
 		}
 	}
 
@@ -1210,6 +1367,29 @@ static int proxy_parse_tcpka_intvl(char **args, int section, struct proxy *proxy
 }
 #endif
 
+/* Parser for "be-unpublished" proxy keyword. */
+static int proxy_parse_be_unpublished(char **args, int section_type, struct proxy *curpx,
+                                      const struct proxy *defpx, const char *file, int line,
+                                      char **err)
+{
+	if (curpx->cap & PR_CAP_DEF) {
+		memprintf(err, "'%s' not allowed in 'defaults' section.", args[0]);
+		goto err;
+	}
+
+	if (!(curpx->cap & PR_CAP_BE)) {
+		memprintf(err, "'%s' only available in backend or listen section.", args[0]);
+		goto err;
+	}
+
+	curpx->flags |= PR_FL_BE_UNPUBLISHED;
+
+	return 0;
+
+ err:
+	return -1;
+}
+
 static int proxy_parse_force_be_switch(char **args, int section_type, struct proxy *curpx,
                                        const struct proxy *defpx, const char *file, int line,
                                        char **err)
@@ -1550,6 +1730,8 @@ void init_new_proxy(struct proxy *p)
 	memset(p, 0, sizeof(struct proxy));
 	p->obj_type = OBJ_TYPE_PROXY;
 	LIST_INIT(&p->global_list);
+	LIST_INIT(&p->servers);
+	LIST_INIT(&p->servers_purge);
 	LIST_INIT(&p->el);
 	LIST_INIT(&p->acl);
 	LIST_INIT(&p->http_req_rules);
@@ -1577,9 +1759,17 @@ void init_new_proxy(struct proxy *p)
 	LIST_INIT(&p->conf.args.list);
 	LIST_INIT(&p->conf.lf_checks);
 	LIST_INIT(&p->filter_configs);
+	LIST_INIT(&p->filters_req_configs);
+	LIST_INIT(&p->filters_res_configs);
+	LIST_INIT(&p->filter_instances);
+	LIST_INIT(&p->filter_req_instances);
+	LIST_INIT(&p->filter_res_instances);
+	LIST_INIT(&p->conf.filter_refs);
+	LIST_INIT(&p->conf.filter_req_refs);
+	LIST_INIT(&p->conf.filter_res_refs);
+	LIST_INIT(&p->conf.filter_enabled);
+	LIST_INIT(&p->conf.filter_sequences);
 	LIST_INIT(&p->tcpcheck.preset_vars);
-	LIST_INIT(&p->filter_sequence.req);
-	LIST_INIT(&p->filter_sequence.res);
 
 	MT_LIST_INIT(&p->lbprm.lb_free_list);
 
@@ -1642,6 +1832,7 @@ int proxy_init_per_thr(struct proxy *px)
 
 int proxy_finalize(struct proxy *px, int *err_code)
 {
+	struct list tmp_list = LIST_HEAD_INIT(tmp_list);
 	struct bind_conf *bind_conf;
 	struct server *newsrv;
 	struct switching_rule *rule;
@@ -1653,6 +1844,11 @@ int proxy_finalize(struct proxy *px, int *err_code)
 	int cfgerr = 0;
 	char *err = NULL;
 	int i;
+
+	/* "tune.h2.fe.enabled off" implies "option disable-h2-upgrade" */
+	if ((px->cap & PR_CAP_FE) && (px->mode == PR_MODE_HTTP) &&
+	    (global.tune.options2 & GTUNE2_DISABLE_H2_FE))
+		px->options2 |= PR_O2_NO_H2_UPGRADE;
 
 	/* check and reduce the bind-proc of each listener */
 	list_for_each_entry(bind_conf, &px->conf.bind, by_fe) {
@@ -1759,6 +1955,8 @@ int proxy_finalize(struct proxy *px, int *err_code)
 		}
 #endif /* TLSEXT_TYPE_application_layer_protocol_negotiation */
 
+		if ((global.tune.options2 & GTUNE2_DISABLE_H2_FE) && px->mode == PR_MODE_HTTP && bind_conf->ssl_conf.alpn_str)
+			alpn_remove_token(bind_conf->ssl_conf.alpn_str, &bind_conf->ssl_conf.alpn_len, ist("h2"), 0);
 
 		if (px->mode == PR_MODE_HTTP && global.tune.bufsize < 16384) {
 #ifdef OPENSSL_NPN_NEGOTIATED
@@ -1875,32 +2073,14 @@ int proxy_finalize(struct proxy *px, int *err_code)
 	}
 
 	if (px->cap & PR_CAP_BE) {
-		if (px->lbprm.algo & BE_LB_KIND) {
-			if (px->options & PR_O_TRANSP) {
-				ha_alert("%s '%s' cannot use both transparent and balance mode.\n",
-				         proxy_type_str(px), px->id);
-				cfgerr++;
-			}
-			else if (px->options & PR_O_DISPATCH) {
-				ha_warning("dispatch address of %s '%s' will be ignored in balance mode.\n",
-				           proxy_type_str(px), px->id);
-				*err_code |= ERR_WARN;
-			}
-		}
-		else if (!(px->options & (PR_O_TRANSP | PR_O_DISPATCH))) {
-			/* If no LB algo is set in a backend, and we're not in
-			 * transparent mode, dispatch mode nor proxy mode, we
+		if (!(px->lbprm.algo & BE_LB_KIND)) {
+			/* If no LB algo is set in a backend, we
 			 * want to use balance random by default.
 			 */
 			px->lbprm.algo &= ~BE_LB_ALGO;
 			px->lbprm.algo |= BE_LB_ALGO_RND;
 		}
 	}
-
-	if (px->options & PR_O_DISPATCH)
-		px->options &= ~PR_O_TRANSP;
-	else if (px->options & PR_O_TRANSP)
-		px->options &= ~PR_O_DISPATCH;
 
 	if ((px->tcpcheck.flags & TCPCHK_FL_UNUSED_HTTP_RS)) {
 		ha_warning("%s '%s' uses http-check rules without 'option httpchk', so the rules are ignored.\n",
@@ -1994,7 +2174,7 @@ int proxy_finalize(struct proxy *px, int *err_code)
 			free(px->defbe.name);
 			px->defbe.be = target;
 			/* Emit a warning if this proxy also has some servers */
-			if (px->srv) {
+			if (!LIST_ISEMPTY(&px->servers)) {
 				ha_warning("In proxy '%s', the 'default_backend' rule always has precedence over the servers, which will never be used.\n",
 				           px->id);
 				*err_code |= ERR_WARN;
@@ -2137,7 +2317,7 @@ int proxy_finalize(struct proxy *px, int *err_code)
 		}
 		ha_free(&srule->srv.name);
 		srule->srv.ptr = target;
-		target->flags |= SRV_F_NON_PURGEABLE;
+		target->flags |= SRV_F_NAME_REFD;
 	}
 
 	/* find the target table for 'stick' rules */
@@ -2173,7 +2353,7 @@ int proxy_finalize(struct proxy *px, int *err_code)
 #endif
 
 	/* Warn is a switch-mode http is used on a TCP listener with servers but no backend */
-	if (!px->defbe.name && LIST_ISEMPTY(&px->switching_rules) && px->srv) {
+	if (!px->defbe.name && LIST_ISEMPTY(&px->switching_rules) && !LIST_ISEMPTY(&px->servers)) {
 		if ((px->options & PR_O_HTTP_UPG) && px->mode == PR_MODE_TCP)
 			ha_warning("Proxy '%s' : 'switch-mode http' configured for a %s %s with no backend. "
 			           "Incoming connections upgraded to HTTP cannot be routed to TCP servers\n",
@@ -2433,7 +2613,7 @@ int proxy_finalize(struct proxy *px, int *err_code)
 
 	if (!(px->cap & PR_CAP_INT) && (px->mode == PR_MODE_TCP || px->mode == PR_MODE_HTTP) &&
 	    (((px->cap & PR_CAP_FE) && !px->timeout.client) ||
-	     ((px->cap & PR_CAP_BE) && (px->srv) &&
+	     ((px->cap & PR_CAP_BE) && !LIST_ISEMPTY(&px->servers) &&
 	      (!px->timeout.connect ||
 	       (!px->timeout.server && (px->mode == PR_MODE_HTTP || !px->timeout.tunnel)))))) {
 		ha_warning("missing timeouts for %s '%s'.\n"
@@ -2493,49 +2673,9 @@ int proxy_finalize(struct proxy *px, int *err_code)
 			break;
 	}
 
-	/* first, we will invert the servers list order */
-	newsrv = NULL;
-	while (px->srv) {
-		struct server *next;
-
-		next = px->srv->next;
-		px->srv->next = newsrv;
-		newsrv = px->srv;
-		if (!next)
-			break;
-		px->srv = next;
-	}
-
-	/* Check that no server name conflicts. This causes trouble in the stats.
-	 * We only emit an error for the first conflict affecting each server,
-	 * in order to avoid combinatory explosion if all servers have the same
-	 * name. Since servers names are stored in a tree before landing here,
-	 * we simply have to check for the current server's duplicates to spot
-	 * conflicts.
-	 */
-	for (newsrv = px->srv; newsrv; newsrv = newsrv->next) {
-		struct server *other_srv;
-
-		/* Note: internal servers are not always registered and
-		 * they do not conflict.
-		 */
-		if (!ceb_intree(&newsrv->conf.name_node))
-			continue;
-
-		if ((other_srv = cebis_item_prev_dup(&px->conf.used_server_name, conf.name_node, id, newsrv))) {
-			ha_alert("parsing [%s:%d] : %s '%s', another server named '%s' was already defined at line %d, please use distinct names.\n",
-			         newsrv->conf.file, newsrv->conf.line,
-			         proxy_type_str(px), px->id,
-			         newsrv->id, other_srv->conf.line);
-			cfgerr++;
-			continue;
-		}
-	}
-
 	/* assign automatic UIDs to servers which don't have one yet */
 	next_id = 1;
-	newsrv = px->srv;
-	while (newsrv != NULL) {
+	list_for_each_entry(newsrv, &px->servers, el_px) {
 		if (!newsrv->puid) {
 			/* server ID not set, use automatic numbering with first
 			 * spare entry starting with next_svid.
@@ -2546,7 +2686,6 @@ int proxy_finalize(struct proxy *px, int *err_code)
 		}
 
 		next_id++;
-		newsrv = newsrv->next;
 	}
 
 	px->lbprm.wmult = 1; /* default weight multiplier */
@@ -2557,8 +2696,7 @@ int proxy_finalize(struct proxy *px, int *err_code)
 	 * tasks to fill the emptied slots when a connection leaves.
 	 * Also, resolve deferred tracking dependency if needed.
 	 */
-	newsrv = px->srv;
-	while (newsrv != NULL) {
+	list_for_each_entry(newsrv, &px->servers, el_px) {
 		set_usermsgs_ctx(newsrv->conf.file, newsrv->conf.line, &newsrv->obj_type);
 
 		srv_minmax_conn_apply(newsrv);
@@ -2574,10 +2712,9 @@ int proxy_finalize(struct proxy *px, int *err_code)
 		if (newsrv->use_ssl == 1 || newsrv->check.use_ssl == 1 ||
 		    (newsrv->check.tcpcheck->flags & TCPCHK_FL_USE_SSL) ||
 		    ((newsrv->flags & SRV_F_DEFSRV_USE_SSL) && newsrv->use_ssl != 1)) {
+			/* QUIC servers are also updated here. */
 			if (xprt_get(XPRT_SSL) && xprt_get(XPRT_SSL)->prepare_srv)
 				cfgerr += xprt_get(XPRT_SSL)->prepare_srv(newsrv);
-			else if (xprt_get(XPRT_QUIC) && xprt_get(XPRT_QUIC)->prepare_srv)
-				cfgerr += xprt_get(XPRT_QUIC)->prepare_srv(newsrv);
 		}
 
 		/* In HTTP only, if the SNI is not set and we can rely on the
@@ -2612,7 +2749,6 @@ int proxy_finalize(struct proxy *px, int *err_code)
 
 	next_srv:
 		reset_usermsgs_ctx();
-		newsrv = newsrv->next;
 	}
 
 	/*
@@ -2623,11 +2759,8 @@ int proxy_finalize(struct proxy *px, int *err_code)
 	 * have been provided yet.
 	 */
 	if (px->ck_opts & PR_CK_DYNAMIC) {
-		newsrv = px->srv;
-		while (newsrv != NULL) {
+		list_for_each_entry(newsrv, &px->servers, el_px)
 			srv_set_dyncookie(newsrv);
-			newsrv = newsrv->next;
-		}
 
 	}
 	/* We have to initialize the server lookup mechanism depending
@@ -2749,8 +2882,7 @@ int proxy_finalize(struct proxy *px, int *err_code)
 	/*
 	 * ensure that we're not cross-dressing a TCP server into HTTP.
 	 */
-	newsrv = px->srv;
-	while (newsrv != NULL) {
+	list_for_each_entry(newsrv, &px->servers, el_px) {
 		if ((px->mode != PR_MODE_HTTP) && newsrv->rdr_len) {
 			ha_alert("%s '%s' : server cannot have cookie or redirect prefix in non-HTTP mode.\n",
 			         proxy_type_str(px), px->id);
@@ -2783,15 +2915,23 @@ int proxy_finalize(struct proxy *px, int *err_code)
 		if (px->mode == PR_MODE_SPOP)
 			px->options |= PR_O_REUSE_ALWS;
 
-		if ((px->mode != PR_MODE_HTTP) && newsrv->flags & SRV_F_RHTTP) {
-			ha_alert("%s '%s' : server %s uses reverse HTTP addressing which can only be used with HTTP mode.\n",
-			         proxy_type_str(px), px->id, newsrv->id);
-			cfgerr++;
-			*err_code |= ERR_FATAL | ERR_ALERT;
-			goto out;
+		if (newsrv->flags & SRV_F_RHTTP) {
+			if ((global.tune.options & GTUNE_NO_TG_FD_SHARING) &&
+			    (global.nbtgroups > 1)) {
+				ha_alert("%s '%s' : server %s uses reverse HTTP addressing which is incompatible with tune.fd.tables per-thread-group.\n",
+				         proxy_type_str(px), px->id, newsrv->id);
+				cfgerr++;
+				*err_code |= ERR_FATAL | ERR_ALERT;
+				goto out;
+			}
+			if (px->mode != PR_MODE_HTTP) {
+				ha_alert("%s '%s' : server %s uses reverse HTTP addressing which can only be used with HTTP mode.\n",
+					 proxy_type_str(px), px->id, newsrv->id);
+				cfgerr++;
+				*err_code |= ERR_FATAL | ERR_ALERT;
+				goto out;
+			}
 		}
-
-		newsrv = newsrv->next;
 	}
 
 	/* Check filter configuration, if any */
@@ -2819,7 +2959,7 @@ int proxy_finalize(struct proxy *px, int *err_code)
 		px->fe_req_ana |= AN_REQ_SWITCHING_RULES;
 
 		/* Add filters analyzers if needed */
-		if (!LIST_ISEMPTY(&px->filter_configs)) {
+		if (flt_has_filter(px)) {
 			px->fe_req_ana |= AN_REQ_FLT_START_FE | AN_REQ_FLT_XFER_DATA | AN_REQ_FLT_END;
 			px->fe_rsp_ana |= AN_RES_FLT_START_FE | AN_RES_FLT_XFER_DATA | AN_RES_FLT_END;
 		}
@@ -2846,7 +2986,7 @@ int proxy_finalize(struct proxy *px, int *err_code)
 			px->be_req_ana |= AN_REQ_PRST_RDP_COOKIE;
 
 		/* Add filters analyzers if needed */
-		if (!LIST_ISEMPTY(&px->filter_configs)) {
+		if (flt_has_filter(px)) {
 			px->be_req_ana |= AN_REQ_FLT_START_BE | AN_REQ_FLT_XFER_DATA | AN_REQ_FLT_END;
 			px->be_rsp_ana |= AN_RES_FLT_START_BE | AN_RES_FLT_XFER_DATA | AN_RES_FLT_END;
 		}
@@ -2854,7 +2994,7 @@ int proxy_finalize(struct proxy *px, int *err_code)
 
 	/* Check the mux protocols, if any, for each server attached to
 	 * the current proxy */
-	for (newsrv = px->srv; newsrv; newsrv = newsrv->next) {
+	list_for_each_entry(newsrv, &px->servers, el_px) {
 		int mode = conn_pr_mode_to_proto_mode(px->mode);
 		const struct mux_proto_list *mux_ent;
 
@@ -2946,8 +3086,9 @@ static void defaults_px_free(struct proxy *defproxy)
 	proxy_free_common(defproxy);
 
 	/* default proxy specific cleanup */
+	flt_free_instances(defproxy);
 	if (defproxy->defsrv)
-		ha_free((char **)&defproxy->defsrv->conf.file);
+		srv_free_params(defproxy->defsrv);
 	ha_free(&defproxy->defbe.name);
 	srv_free(&defproxy->defsrv);
 
@@ -3157,6 +3298,46 @@ int proxy_ref_defaults(struct proxy *px, struct proxy *defpx, char **errmsg)
 		defaults_px_ref(defpx, px);
 	}
 
+	/* Explicit filter instances and enable/sequence directives may only be
+	 * inherited by proxies of one type, never by listen or defaults sections.
+	 * Implicit instances do not restrict inheritance.
+	 */
+	if (flt_has_explicit_config(defpx)) {
+		if (px->cap & PR_CAP_DEF) {
+			memprintf(errmsg, "a defaults section cannot inherit from a defaults section defining"
+				 " filter directives (defaults section at %s:%d)",
+				 defpx->conf.file, defpx->conf.line);
+			err_code |= ERR_ALERT | ERR_ABORT;
+			goto out;
+		}
+		else if ((px->cap & PR_CAP_LISTEN) == PR_CAP_LISTEN) {
+			memprintf(errmsg, "a listen section cannot inherit from a defaults section defining"
+				 " filter directives (defaults section at %s:%d)",
+				 defpx->conf.file, defpx->conf.line);
+			err_code |= ERR_ALERT | ERR_ABORT;
+			goto out;
+		}
+		else if ((defcap == PR_CAP_BE || defcap == PR_CAP_FE) && (px->cap & PR_CAP_LISTEN) != defcap) {
+			memprintf(errmsg, "frontends and backends cannot inherit from the same defaults section"
+				 " if it defines filter directives (defaults section at %s:%d)",
+				 defpx->conf.file, defpx->conf.line);
+			err_code |= ERR_ALERT | ERR_ABORT;
+			goto out;
+		}
+		defpx->cap = (defpx->cap & ~PR_CAP_LISTEN) | (px->cap & PR_CAP_LISTEN);
+	}
+
+	/* The proxy inherits the filter instances of its defaults section. It
+	 * happens before its own directives are parsed, so that locally defined
+	 * ones can replace the inherited ones.
+	 */
+	if (flt_copy_instances(px, defpx) < 0) {
+		memprintf(errmsg, "out of memory while inheriting filter instances from defaults section (at %s:%d)",
+		          defpx->conf.file, defpx->conf.line);
+		err_code |= ERR_ALERT | ERR_FATAL;
+		goto out;
+	}
+
 	if (defpx->tcpcheck.rs && (defpx->tcpcheck.rs->flags & TCPCHK_RULES_PROTO_CHK) &&
 	    (px->cap & PR_CAP_LISTEN) == PR_CAP_BE) {
 		/* If the current default proxy defines tcpcheck rules, the
@@ -3208,12 +3389,37 @@ int setup_new_proxy(struct proxy *px, const char *name, unsigned int cap, char *
 	px->cap = cap;
 	px->last_change = ns_to_sec(now_ns);
 
+	/* Create the filter class references. Filters are not supported on
+	 * internal proxies, they are skipped for them.
+	 */
+	if (!(cap & PR_CAP_INT) && flt_init_class_refs(px) < 0) {
+		memprintf(errmsg, "out of memory");
+		goto fail;
+	}
+
 	/* Internal proxies or with empty name are not stored in the named tree. */
 	if (name && name[0] != '\0' && !(cap & PR_CAP_INT))
 		proxy_store_name(px);
 
-	if (!(cap & PR_CAP_DEF))
-		LIST_APPEND(&proxies, &px->global_list);
+	/* Allocate purge task for proxies with backend capabilities - restricted
+	 * to user visible instances, i.e. listen/backend from the config file
+	 * or added at runtime via CLI.
+	 */
+	if ((cap & (PR_CAP_BE|PR_CAP_LB)) == (PR_CAP_BE|PR_CAP_LB)) {
+		px->purge_task = task_new_anywhere();
+		if (!px->purge_task) {
+			memprintf(errmsg, "out of memory while allocating purge task");
+			goto fail;
+		}
+		px->purge_task->context = px;
+		px->purge_task->process = proxy_process_purge;
+		px->purge_task->expire = TICK_ETERNITY;
+	}
+
+	if (!(cap & PR_CAP_DEF)) {
+		LIST_APPEND(&all_proxies, &px->global_list);
+		event_hdl_sub_list_init(&px->e_subs);
+	}
 
 	return 1;
 
@@ -3225,6 +3431,11 @@ int setup_new_proxy(struct proxy *px, const char *name, unsigned int cap, char *
 	ha_free(&px->id);
 	counters_fe_shared_drop(&px->fe_counters.shared);
 	counters_be_shared_drop(&px->be_counters.shared);
+
+	if (px->purge_task) {
+		task_destroy(px->purge_task);
+		px->purge_task = NULL;
+	}
 
 	return 0;
 }
@@ -3345,13 +3556,13 @@ static int proxy_defproxy_cpy(struct proxy *curproxy, const struct proxy *defpro
 				return 1;
 			}
 
-			curproxy->defsrv->id = "default-server";
+			curproxy->defsrv->id = NULL;
 			srv_settings_init(curproxy->defsrv);
 		}
 		srv_settings_cpy(curproxy->defsrv, defproxy->defsrv, 0);
 	}
 
-	curproxy->flags = (defproxy->flags & PR_FL_DISABLED); /* Only inherit from disabled flag */
+	curproxy->flags = (defproxy->flags & (PR_FL_DISABLED | PR_FL_DEF_EXPLICIT_MODE)); /* Only inherit disabled + explicit_mode flags */
 	curproxy->options = defproxy->options;
 	curproxy->options2 = defproxy->options2;
 	curproxy->no_options = defproxy->no_options;
@@ -3538,6 +3749,20 @@ static int proxy_defproxy_cpy(struct proxy *curproxy, const struct proxy *defpro
 		curproxy->comp->minsize_res = defproxy->comp->minsize_res;
 		curproxy->comp->minsize_req = defproxy->comp->minsize_req;
 		curproxy->comp->flags = defproxy->comp->flags;
+	}
+
+	/* default decompression options */
+	if (defproxy->decomp != NULL) {
+		curproxy->decomp = calloc(1, sizeof(*curproxy->decomp));
+		if (!curproxy->decomp) {
+			memprintf(errmsg, "proxy '%s': out of memory for default decompression options", curproxy->id);
+			return 1;
+		}
+		curproxy->decomp->req.algos = defproxy->decomp->req.algos;
+		curproxy->decomp->req.flags = defproxy->decomp->req.flags;
+		curproxy->decomp->res.algos = defproxy->decomp->res.algos;
+		curproxy->decomp->res.flags = defproxy->decomp->res.flags;
+		curproxy->decomp->flags = defproxy->decomp->flags;
 	}
 
 	if (defproxy->check_path)
@@ -3737,7 +3962,7 @@ struct task *manage_proxy(struct task *t, void *context, unsigned int state)
 		goto out;
 
 	if (p->fe_sps_lim &&
-	    (wait = COUNTERS_SHARED_TOTAL_ARG2(p->fe_counters.shared.tg, sess_per_sec, next_event_delay, p->fe_sps_lim, 0))) {
+	    (wait = proxy_fe_sess_delay(p))) {
 
 		/* we're blocking because a limit was reached on the number of
 		 * requests/s on the frontend. We want to re-check ASAP, which
@@ -3872,15 +4097,13 @@ struct task *hard_stop(struct task *t, void *context, unsigned int state)
 
 	ha_warning("soft-stop running for too long, performing a hard-stop.\n");
 	send_log(NULL, LOG_WARNING, "soft-stop running for too long, performing a hard-stop.\n");
-	p = proxies_list;
-	while (p) {
+	list_for_each_entry(p, &main_proxies, el) {
 		if ((p->cap & PR_CAP_FE) && (p->feconn > 0)) {
 			ha_warning("Proxy %s hard-stopped (%d remaining conns will be closed).\n",
 				   p->id, p->feconn);
 			send_log(p, LOG_WARNING, "Proxy %s hard-stopped (%d remaining conns will be closed).\n",
 				p->id, p->feconn);
 		}
-		p = p->next;
 	}
 
 	thread_isolate();
@@ -3932,12 +4155,10 @@ static void do_soft_stop_now()
 	thread_release();
 
 	/* Loop on proxies to stop backends */
-	p = proxies_list;
-	while (p) {
+	list_for_each_entry(p, &main_proxies, el) {
 		HA_RWLOCK_WRLOCK(PROXY_LOCK, &p->lock);
 		proxy_cond_disable(p);
 		HA_RWLOCK_WRUNLOCK(PROXY_LOCK, &p->lock);
-		p = p->next;
 	}
 
 	/* signal zero is used to broadcast the "stopping" event */
@@ -3995,13 +4216,14 @@ int pause_proxy(struct proxy *p)
 
 	HA_RWLOCK_WRLOCK(PROXY_LOCK, &p->lock);
 
-	if (!(p->cap & PR_CAP_FE) || (p->flags & (PR_FL_DISABLED|PR_FL_STOPPED)) || !p->li_ready)
+	if (!(p->cap & PR_CAP_FE) || (p->flags & (PR_FL_DISABLED|PR_FL_STOPPED)) ||
+	    (!p->li_ready && !tg_agents_enabled))
 		goto end;
 
 	list_for_each_entry(l, &p->conf.listeners, by_fe)
 		suspend_listener(l, 1, 0);
 
-	if (p->li_ready) {
+	if (p->li_ready && !tg_agents_enabled) {
 		ha_warning("%s %s failed to enter pause mode.\n", proxy_cap_str(p->cap), p->id);
 		send_log(p, LOG_WARNING, "%s %s failed to enter pause mode.\n", proxy_cap_str(p->cap), p->id);
 		HA_RWLOCK_WRUNLOCK(PROXY_LOCK, &p->lock);
@@ -4052,7 +4274,8 @@ int resume_proxy(struct proxy *p)
 
 	HA_RWLOCK_WRLOCK(PROXY_LOCK, &p->lock);
 
-	if ((p->flags & (PR_FL_DISABLED|PR_FL_STOPPED)) || !p->li_paused)
+	if ((p->flags & (PR_FL_DISABLED|PR_FL_STOPPED)) ||
+	    (!p->li_paused && !tg_agents_enabled))
 		goto end;
 
 	fail = 0;
@@ -4279,7 +4502,7 @@ void proxy_adjust_all_maxconn()
 	struct proxy *curproxy;
 	struct switching_rule *swrule1, *swrule2;
 
-	for (curproxy = proxies_list; curproxy; curproxy = curproxy->next) {
+	list_for_each_entry(curproxy, &main_proxies, el) {
 		if (curproxy->flags & (PR_FL_DISABLED|PR_FL_STOPPED))
 			continue;
 
@@ -4323,7 +4546,7 @@ void proxy_adjust_all_maxconn()
 	/* automatically compute fullconn if not set. We must not do it in the
 	 * loop above because cross-references are not yet fully resolved.
 	 */
-	for (curproxy = proxies_list; curproxy; curproxy = curproxy->next) {
+	list_for_each_entry(curproxy, &main_proxies, el) {
 		if (curproxy->flags & (PR_FL_DISABLED|PR_FL_STOPPED))
 			continue;
 
@@ -4349,14 +4572,14 @@ static int post_section_px_cleanup()
 {
 	if (!curproxy)
 		return 0; // nothing to do
-	if ((curproxy->cap & PR_CAP_LISTEN) && !(curproxy->cap & PR_CAP_DEF)) {
-		/* This is a regular proxy (not defaults). It doesn't need
-		 * to keep a default-server section if it still had one. We
-		 * want to keep it for defaults however, obviously.
-		 */
 
-		if (curproxy->defsrv) {
-			ha_free((char **)&curproxy->defsrv->conf.file);
+	/* Perform clean up of empty default-server in proxies. This is not
+	 * executed for defaults section as this may still be useful.
+	 */
+	if ((curproxy->cap & PR_CAP_LISTEN) && !(curproxy->cap & PR_CAP_DEF)) {
+		/* Unnamed default-server is removed if it does not define specific setting. */
+		if (curproxy->defsrv && !(curproxy->defsrv->flags & SRV_F_UMODIFIED)) {
+			srv_free_params(curproxy->defsrv);
 			srv_free(&curproxy->defsrv);
 		}
 	}
@@ -4395,6 +4618,7 @@ static struct cfg_kw_list cfg_kws = {ILH, {
 	{ CFG_LISTEN, "clitcpka-intvl", proxy_parse_tcpka_intvl },
 	{ CFG_LISTEN, "srvtcpka-intvl", proxy_parse_tcpka_intvl },
 #endif
+	{ CFG_LISTEN, "be-unpublished", proxy_parse_be_unpublished },
 	{ CFG_LISTEN, "force-be-switch", proxy_parse_force_be_switch },
 	{ CFG_LISTEN, "guid", proxy_parse_guid },
 	{ 0, NULL, NULL },
@@ -4444,6 +4668,110 @@ struct proxy *cli_find_backend(struct appctx *appctx, const char *arg)
 	return px;
 }
 
+/* Parser for "show default-server [<backend>] command.
+ * Returns 0 unless a requested backend is unknown.
+ */
+static int cli_parse_show_default_server(char **args, char *payload, struct appctx *appctx, void *private)
+{
+	struct show_be_ctx *ctx = applet_reserve_svcctx(appctx, sizeof(*ctx));
+
+	/* Watch proxies list as backends may be deleted during iteration. No
+	 * need to watch for servers as default-server instances cannot be
+	 * removed.
+	 */
+	watcher_init(&ctx->px_watch, &ctx->px, offsetof(struct proxy, watcher_list));
+
+	/* check if a backend name has been provided */
+	if (*args[2]) {
+		ctx->px = proxy_be_by_name(args[2]);
+		if (!ctx->px)
+			return cli_err(appctx, "Can't find backend.\n");
+	}
+	else {
+		/* Only attach the watcher if full iteration is requested. */
+		watcher_attach(&ctx->px_watch, main_proxies_first());
+	}
+
+	return 0;
+}
+
+/* Handler for "show default-server [<backend>] command.
+ * Returns 1 on completion or 0 to yield due to output blocked.
+ */
+static int cli_io_handler_show_default_server(struct appctx *appctx)
+{
+	struct show_be_ctx *ctx = appctx->svcctx;
+	struct server *defsrv;
+	int prefix;
+
+	for (; ctx->px; watcher_next(&ctx->px_watch, main_proxies_next(ctx->px))) {
+		chunk_reset(&trash);
+		prefix = 1;
+
+		/* servers are only in backends */
+		if ((ctx->px->cap & PR_CAP_BE) && !(ctx->px->cap & PR_CAP_INT)) {
+			/* Dump unnamed default-server if allocated. */
+			if (ctx->px->defsrv) {
+				chunk_appendf(&trash, "* %s\n", ctx->px->id);
+				prefix = 0;
+			}
+
+			/* Dump named default-server instances. */
+			for (defsrv = cebuis_item_first(&ctx->px->defsrv_by_name, conf.name_node, id, struct server);
+			     defsrv; defsrv = cebuis_item_next(&ctx->px->defsrv_by_name, conf.name_node, id, defsrv)) {
+				chunk_appendf(&trash, "%s %s/%s\n",
+				              prefix ? "*" : " ", ctx->px->id, defsrv->id);
+				prefix = 0;
+			}
+
+			if (STRESS_RUN1(applet_putchk_stress(appctx, &trash) == -1,
+			                applet_putchk(appctx, &trash) == -1)) {
+				return 0;
+			}
+		}
+
+		/* Watcher is not attached if a specific backend has been requested. */
+		if (!watcher_is_attached(&ctx->px_watch))
+			break;
+	}
+
+	return 1;
+}
+
+/* release handler for "show default-server" */
+static void cli_io_release_show_default_server(struct appctx *appctx)
+{
+	struct show_be_ctx *ctx = appctx->svcctx;
+	watcher_detach(&ctx->px_watch);
+}
+
+/* Handler for "show defaults" command. */
+static int cli_io_handler_show_defaults(struct appctx *appctx)
+{
+	struct show_be_ctx *ctx = applet_reserve_svcctx(appctx, sizeof(*ctx));
+
+	if (!ctx->px) {
+		/* No need to use ctx <px_watch> as defaults proxies cannot be removed at runtime. */
+		ctx->px = !LIST_ISEMPTY(&defaults_list) ?
+		  LIST_ELEM(defaults_list.n, struct proxy *, el) : NULL;
+	}
+
+	while (ctx->px) {
+		chunk_reset(&trash);
+		chunk_appendf(&trash, "%s\n", ctx->px->id);
+
+		if (STRESS_RUN1(applet_putchk_stress(appctx, &trash) == -1,
+		                applet_putchk(appctx, &trash) == -1)) {
+			return 0;
+		}
+
+		if (ctx->px->el.n == &defaults_list)
+			break;
+		ctx->px = LIST_ELEM(ctx->px->el.n, struct proxy *, el);
+	}
+
+	return 1;
+}
 
 /* parse a "show servers [state|conn]" CLI line, returns 0 if it wants to start
  * the dump or 1 if it stops immediately. If an argument is specified, it will
@@ -4457,6 +4785,9 @@ static int cli_parse_show_servers(char **args, char *payload, struct appctx *app
 
 	ctx->show_conn = *args[2] == 'c'; // "conn" vs "state"
 
+	watcher_init(&ctx->px_watch,  &ctx->px, offsetof(struct proxy,  watcher_list));
+	watcher_init(&ctx->srv_watch, &ctx->sv, offsetof(struct server, watcher_list));
+
 	/* check if a backend name has been provided */
 	if (*args[3]) {
 		/* read server state from local file */
@@ -4465,7 +4796,7 @@ static int cli_parse_show_servers(char **args, char *payload, struct appctx *app
 		if (!px)
 			return cli_err(appctx, "Can't find backend.\n");
 
-		ctx->px = px;
+		watcher_attach(&ctx->px_watch, px);
 		ctx->only_pxid = px->uuid;
 	}
 	return 0;
@@ -4507,9 +4838,9 @@ static int dump_servers_state(struct appctx *appctx)
 	char *srvrecord;
 
 	if (!ctx->sv)
-		ctx->sv = px->srv;
+		watcher_attach(&ctx->srv_watch, proxy_first_server(px));
 
-	for (; ctx->sv != NULL; ctx->sv = srv->next) {
+	for (; ctx->sv; watcher_next(&ctx->srv_watch, proxy_next_server(ctx->sv))) {
 		srv = ctx->sv;
 
 		dump_server_addr(&srv->addr, srv_addr);
@@ -4566,7 +4897,8 @@ static int dump_servers_state(struct appctx *appctx)
 			chunk_appendf(&trash, "\n");
 		}
 
-		if (applet_putchk(appctx, &trash) == -1) {
+		if (STRESS_RUN1(applet_putchk_stress(appctx, &trash) == -1,
+		                applet_putchk(appctx, &trash) == -1)) {
 			return 0;
 		}
 	}
@@ -4596,10 +4928,10 @@ static int cli_io_handler_servers_state(struct appctx *appctx)
 		ctx->state = SHOW_SRV_LIST;
 
 		if (!ctx->px)
-			ctx->px = proxies_list;
+			watcher_attach(&ctx->px_watch, main_proxies_first());
 	}
 
-	for (; ctx->px != NULL; ctx->px = curproxy->next) {
+	for (; ctx->px; watcher_next(&ctx->px_watch, main_proxies_next(ctx->px))) {
 		curproxy = ctx->px;
 		/* servers are only in backends */
 		if ((curproxy->cap & PR_CAP_BE) && !(curproxy->cap & PR_CAP_INT)) {
@@ -4607,11 +4939,21 @@ static int cli_io_handler_servers_state(struct appctx *appctx)
 				return 0;
 		}
 		/* only the selected proxy is dumped */
-		if (ctx->only_pxid)
+		if (ctx->only_pxid) {
+			watcher_detach(&ctx->px_watch);
 			break;
+		}
 	}
 
 	return 1;
+}
+
+/* release handler for "show servers conn|state" */
+static void cli_io_release_show_servers(struct appctx *appctx)
+{
+	struct show_srv_ctx *ctx = appctx->svcctx;
+	watcher_detach(&ctx->px_watch);
+	watcher_detach(&ctx->srv_watch);
 }
 
 /* Parses backend list and simply report backend names. It keeps the proxy
@@ -4619,31 +4961,44 @@ static int cli_io_handler_servers_state(struct appctx *appctx)
  */
 static int cli_io_handler_show_backend(struct appctx *appctx)
 {
+	struct show_be_ctx *ctx = applet_reserve_svcctx(appctx, sizeof(*ctx));
 	struct proxy *curproxy;
 
 	chunk_reset(&trash);
 
-	if (!appctx->svcctx) {
+	if (!ctx->px) {
 		chunk_printf(&trash, "# name\n");
 		if (applet_putchk(appctx, &trash) == -1)
 			return 0;
 
-		appctx->svcctx = proxies_list;
+		watcher_init(&ctx->px_watch, &ctx->px, offsetof(struct proxy, watcher_list));
+		/* This will automatically update ctx->px pointer. */
+		watcher_attach(&ctx->px_watch, main_proxies_first());
 	}
 
-	for (; appctx->svcctx != NULL; appctx->svcctx = curproxy->next) {
-		curproxy = appctx->svcctx;
+	for (; ctx->px; watcher_next(&ctx->px_watch, main_proxies_next(ctx->px))) {
+		curproxy = ctx->px;
 
 		/* looking for non-internal backends only */
 		if ((curproxy->cap & (PR_CAP_BE|PR_CAP_INT)) != PR_CAP_BE)
 			continue;
 
 		chunk_appendf(&trash, "%s\n", curproxy->id);
-		if (applet_putchk(appctx, &trash) == -1)
+		if (STRESS_RUN1(applet_putchk_stress(appctx, &trash) == -1,
+		                applet_putchk(appctx, &trash) == -1)) {
 			return 0;
+		}
 	}
 
 	return 1;
+}
+
+/* release handler for "show backend" */
+static void cli_io_release_show_backend(struct appctx *appctx)
+{
+	struct show_be_ctx *ctx = appctx->svcctx;
+	if (ctx->px)
+		watcher_detach(&ctx->px_watch);
 }
 
 /* Parses the "enable dynamic-cookies backend" directive, it always returns 1.
@@ -4672,7 +5027,7 @@ static int cli_parse_enable_dyncookie_backend(char **args, char *payload, struct
 	px->ck_opts |= PR_CK_DYNAMIC;
 	HA_RWLOCK_WRUNLOCK(PROXY_LOCK, &px->lock);
 
-	for (s = px->srv; s != NULL; s = s->next) {
+	list_for_each_entry(s, &px->servers, el_px) {
 		HA_SPIN_LOCK(SERVER_LOCK, &s->lock);
 		srv_set_dyncookie(s);
 		HA_SPIN_UNLOCK(SERVER_LOCK, &s->lock);
@@ -4707,7 +5062,7 @@ static int cli_parse_disable_dyncookie_backend(char **args, char *payload, struc
 	px->ck_opts &= ~PR_CK_DYNAMIC;
 	HA_RWLOCK_WRUNLOCK(PROXY_LOCK, &px->lock);
 
-	for (s = px->srv; s != NULL; s = s->next) {
+	list_for_each_entry(s, &px->servers, el_px) {
 		HA_SPIN_LOCK(SERVER_LOCK, &s->lock);
 		if (!(s->flags & SRV_F_COOKIESET))
 			ha_free(&s->cookie);
@@ -4752,7 +5107,7 @@ static int cli_parse_set_dyncookie_key_backend(char **args, char *payload, struc
 	px->dyncookie_key = newkey;
 	HA_RWLOCK_WRUNLOCK(PROXY_LOCK, &px->lock);
 
-	for (s = px->srv; s != NULL; s = s->next) {
+	list_for_each_entry(s, &px->servers, el_px) {
 		HA_SPIN_LOCK(SERVER_LOCK, &s->lock);
 		srv_set_dyncookie(s);
 		HA_SPIN_UNLOCK(SERVER_LOCK, &s->lock);
@@ -4834,8 +5189,9 @@ static int cli_parse_shutdown_frontend(char **args, char *payload, struct appctx
  */
 static int cli_parse_add_backend(char **args, char *payload, struct appctx *appctx, void *private)
 {
-	struct proxy *px, *defpx, *next;
+	struct proxy *px, *defpx;
 	struct post_proxy_check_fct *ppcf;
+	struct event_hdl_cb_data_proxy e_cb_data;
 	const char *be_name, *def_name, *guid = NULL, *err;
 	char *msg = NULL;
 	enum pr_mode mode = 0;
@@ -4918,7 +5274,7 @@ static int cli_parse_add_backend(char **args, char *payload, struct appctx *appc
 		goto err;
 	}
 
-	px = alloc_new_proxy(be_name, PR_CAP_BE, &msg);
+	px = alloc_new_proxy(be_name, PR_CAP_BE|PR_CAP_LB, &msg);
 	if (!px)
 		goto err;
 
@@ -4937,6 +5293,15 @@ static int cli_parse_add_backend(char **args, char *payload, struct appctx *appc
 	if (proxy_ref_defaults(px, defpx, &msg))
 		goto err;
 
+	/* Finalize the filter instances inherited from <defpx>, before the
+	 * proxy finalization so the filter analyzers are enabled if needed.
+	 */
+	err_code |= flt_start_new_proxy(px);
+	if (err_code & (ERR_ABORT|ERR_FATAL)) {
+		memprintf(&msg, "failed to finalize the filter instances");
+		goto err;
+	}
+
 	proxy_init_per_thr(px);
 
 	if (proxy_finalize(px, &err_code))
@@ -4946,6 +5311,16 @@ static int cli_parse_add_backend(char **args, char *payload, struct appctx *appc
 		err_code |= ppcf->fct(px);
 		if (err_code & (ERR_ABORT|ERR_FATAL))
 			goto err;
+	}
+
+	/* Initialize the filters on every thread, after the post-proxy-check
+	 * callbacks which validate the instances, while the threads are still
+	 * isolated.
+	 */
+	err_code |= flt_init_new_proxy(px);
+	if (err_code & (ERR_ABORT|ERR_FATAL)) {
+		memprintf(&msg, "failed to initialize the filters");
+		goto err;
 	}
 
 	px->flags |= PR_FL_BE_UNPUBLISHED;
@@ -4969,15 +5344,15 @@ static int cli_parse_add_backend(char **args, char *payload, struct appctx *appc
 	proxy_index_id(px);
 	dynpx_next_id = px->uuid;
 
-	if (!proxies_list) {
-		proxies_list = px;
-	}
-	else {
-		for (next = proxies_list; next->next; next = next->next)
-			;
-		next->next = px;
-	}
-	px->next = NULL;
+	/* Insert <px> into <main_proxies> list of visible proxies. Note that
+	 * insertion in <all_proxies> has already been performed in
+	 * setup_new_proxy() via alloc_new_proxy().
+	 */
+	main_proxies_register(px);
+
+	/* backend creation cannot fail anymore, time to publish the PROXY_ADD event */
+	_proxy_event_hdl_prepare(&e_cb_data, px);
+	_proxy_event_hdl_publish(EVENT_HDL_SUB_PROXY_ADD, e_cb_data, px);
 
 	thread_release();
 
@@ -5008,7 +5383,10 @@ static int cli_parse_add_backend(char **args, char *payload, struct appctx *appc
 	return 1;
 }
 
-/* Test if the backend instance named <bename> can be deleted.
+/* Test if the backend instance named <bename> can be deleted. If <del_mode> is
+ * set to synchronous operation, the backend's server list must already be empty.
+ * In asynchronous deletion mode, the remaining servers must be also flagged
+ * for background deletion.
  *
  * Returns a positive integer if backend can be deleted. Else, 0 is returned if
  * backend should be deletable after some delay. A negative value indicates
@@ -5018,9 +5396,11 @@ static int cli_parse_add_backend(char **args, char *payload, struct appctx *appc
  * is found. If <pm> is not NULL, it will be used on error to point to the
  * description failure.
  */
-int be_check_for_deletion(const char *bename, struct proxy **pb, const char **pm)
+int be_check_for_deletion(const char *bename, enum pr_del_mode del_mode,
+                          struct proxy **pb, const char **pm)
 {
 	struct proxy *be = NULL;
+	struct server *srv;
 	const char *msg = NULL;
 	int ret;
 
@@ -5034,11 +5414,6 @@ int be_check_for_deletion(const char *bename, struct proxy **pb, const char **pm
 
 	if (be->cap & PR_CAP_FE) {
 		msg = "Cannot delete a listen section.";
-		goto out;
-	}
-
-	if (be->options & (PR_O_DISPATCH|PR_O_TRANSP)) {
-		msg = "Deletion of backend with deprecated dispatch/transparent options is not supported.";
 		goto out;
 	}
 
@@ -5062,9 +5437,19 @@ int be_check_for_deletion(const char *bename, struct proxy **pb, const char **pm
 		goto out;
 	}
 
-	if (be->srv) {
-		msg = "Only a backend without server can be deleted.";
-		goto out;
+	if (!LIST_ISEMPTY(&be->servers)) {
+		if (del_mode == PR_DEL_MODE_SYNC) {
+			msg = "Only a backend without server can be deleted.";
+			goto out;
+		}
+
+		/* To allow background deletion of a proxy, all its servers have to be also flagged. */
+		list_for_each_entry(srv, &be->servers, el_px) {
+			if (!(srv->flags & SRV_F_TO_PURGE)) {
+				msg = "At least one server not flagged for purge.";
+				goto out;
+			}
+		}
 	}
 
 	/* Second, conditions that may change over time */
@@ -5085,11 +5470,54 @@ int be_check_for_deletion(const char *bename, struct proxy **pb, const char **pm
 	return ret;
 }
 
+/* Removes <px> from its attach point in the process.
+ *
+ * This operation is mandatory prior the runtime removal of a backend. Once
+ * detached, the backend is flagged for deletion.
+ *
+ * This function cannot fail. This operation is not thread-safe and must only
+ * be called under thread isolation.
+ */
+void be_unregister(struct proxy *px)
+{
+	struct event_hdl_cb_data_proxy e_cb_data;
+	struct watcher *px_watch;
+
+	/* must be a plain backend, not a frontend nor a listen */
+	BUG_ON((px->cap & PR_CAP_LISTEN) != PR_CAP_BE);
+
+	while (!MT_LIST_ISEMPTY(&px->watcher_list)) {
+		px_watch = MT_LIST_NEXT(&px->watcher_list, struct watcher *, el);
+		watcher_next(px_watch, main_proxies_next(px));
+	}
+
+	ceb32_item_delete(&used_proxy_id, conf.uuid_node, uuid, px);
+	cebis_item_delete(&proxy_by_name, conf.name_node, id, px);
+
+	/* Detach backend from global main_proxies. */
+	LIST_DELETE(&px->el);
+
+	px->flags |= PR_FL_DELETED;
+	/* Mark purge as completed. Necessary when proxy is deleted via a
+	 * concurrent "del backend", or if proxy remains after proxy_drop() to
+	 * ensure purge task won't run again.
+	 */
+	px->flags &= ~PR_FL_TO_PURGE;
+
+	/* Deinitialize the per-thread filters in the context of every thread,
+	 * before the proxy is destroyed, while the threads are still isolated.
+	 */
+	flt_deinit_new_proxy(px);
+
+	/* backend deletion cannot fail anymore, time to publish the PROXY_DEL event */
+	_proxy_event_hdl_prepare(&e_cb_data, px);
+	_proxy_event_hdl_publish(EVENT_HDL_SUB_PROXY_DEL, e_cb_data, px);
+}
+
 /* Handler for "delete backend". Runs under thread isolation. Always returns 1. */
 static int cli_parse_delete_backend(char **args, char *payload, struct appctx *appctx, void *private)
 {
-	struct watcher *px_watch;
-	struct proxy *px, *prev;
+	struct proxy *px;
 	const char *msg;
 	char *be_name;
 	int ret;
@@ -5105,33 +5533,13 @@ static int cli_parse_delete_backend(char **args, char *payload, struct appctx *a
 	thread_isolate_full();
 
 	be_name = args[2];
-	ret = be_check_for_deletion(be_name, &px, &msg);
+	ret = be_check_for_deletion(be_name, PR_DEL_MODE_SYNC, &px, &msg);
 	if (ret <= 0) {
 		cli_err(appctx, msg);
 		goto out;
 	}
 
-	while (!MT_LIST_ISEMPTY(&px->watcher_list)) {
-		px_watch = MT_LIST_NEXT(&px->watcher_list, struct watcher *, el);
-		watcher_next(px_watch, px->next);
-	}
-
-	ceb32_item_delete(&used_proxy_id, conf.uuid_node, uuid, px);
-	cebis_item_delete(&proxy_by_name, conf.name_node, id, px);
-
-	/* Detach backend from global proxies_list. */
-	if (proxies_list == px) {
-		proxies_list = px->next;
-	}
-	else {
-		for (prev = proxies_list->next; prev && prev->next != px; prev = prev->next)
-			;
-		BUG_ON(!prev); /* Proxy instance not found in global list ? */
-		prev->next = px->next;
-	}
-
-	px->flags |= PR_FL_DELETED;
-
+	be_unregister(px);
 	thread_release();
 
 	ha_notice("Backend deleted.\n");
@@ -5164,7 +5572,7 @@ static int cli_parse_disable_frontend(char **args, char *payload, struct appctx 
 	if (px->flags & (PR_FL_DISABLED|PR_FL_STOPPED))
 		return cli_msg(appctx, LOG_NOTICE, "Frontend was previously shut down, cannot disable.\n");
 
-	if (!px->li_ready)
+	if (!px->li_ready && !tg_agents_enabled)
 		return cli_msg(appctx, LOG_NOTICE, "All sockets are already disabled.\n");
 
 	/* pause_proxy will take PROXY_LOCK */
@@ -5195,7 +5603,7 @@ static int cli_parse_enable_frontend(char **args, char *payload, struct appctx *
 	if (px->flags & (PR_FL_DISABLED|PR_FL_STOPPED))
 		return cli_err(appctx, "Frontend was previously shut down, cannot enable.\n");
 
-	if (px->li_ready == px->li_all)
+	if (px->li_ready == px->li_all && !tg_agents_enabled)
 		return cli_msg(appctx, LOG_NOTICE, "All sockets are already enabled.\n");
 
 	/* resume_proxy will take PROXY_LOCK */
@@ -5208,6 +5616,7 @@ static int cli_parse_enable_frontend(char **args, char *payload, struct appctx *
 
 static int cli_parse_publish_backend(char **args, char *payload, struct appctx *appctx, void *private)
 {
+	struct event_hdl_cb_data_proxy e_cb_data;
 	struct proxy *px;
 
 	usermsgs_clr("CLI");
@@ -5224,14 +5633,69 @@ static int cli_parse_publish_backend(char **args, char *payload, struct appctx *
 
 	thread_isolate();
 	px->flags &= ~PR_FL_BE_UNPUBLISHED;
+	proxy_cancel_purge(px);
+
+	/* backend publish cannot fail anymore, time to publish the PROXY_PUB event */
+	_proxy_event_hdl_prepare(&e_cb_data, px);
+	_proxy_event_hdl_publish(EVENT_HDL_SUB_PROXY_PUB, e_cb_data, px);
+
 	thread_release();
 
 	ha_notice("Backend published.\n");
 	return cli_umsg(appctx, LOG_INFO);
 }
 
+/* Handler for "purge backend". Runs under thread isolation. Always returns 1. */
+static int cli_parse_purge_backend(char **args, char *payload, struct appctx *appctx, void *private)
+{
+	struct proxy *px;
+	const char *msg;
+	char *be_name;
+	int ret;
+
+	usermsgs_clr("CLI");
+
+	if (!cli_has_level(appctx, ACCESS_LVL_ADMIN))
+		return 1;
+
+	if (*args[3]) {
+		cli_err(appctx, "Usage: purge backend <name>.\n");
+		return 1;
+	}
+
+	thread_isolate_full();
+
+	be_name = args[2];
+	ret = be_check_for_deletion(be_name, PR_DEL_MODE_ASYNC, &px, &msg);
+	if (ret < 0) {
+		/* Unremovable backend, cancel purge. */
+		cli_err(appctx, msg);
+		goto out;
+	}
+
+	if (!ret) {
+		px->flags |= PR_FL_TO_PURGE;
+		if (!tick_isset(px->purge_task->expire))
+			px->purge_task->expire = tick_add(now_ms, 50);
+		task_queue(px->purge_task);
+		ha_notice("Backend '%s' flagged for deletion.\n", px->id);
+		cli_msg(appctx, LOG_INFO, "Backend scheduled for purge.\n");
+	}
+	else {
+		be_unregister(px);
+		ha_notice("Backend '%s' deleted.\n", px->id);
+		cli_msg(appctx, LOG_INFO, "Backend deleted.\n");
+		proxy_drop(px);
+	}
+
+ out:
+	thread_release();
+	return 1;
+}
+
 static int cli_parse_unpublish_backend(char **args, char *payload, struct appctx *appctx, void *private)
 {
+	struct event_hdl_cb_data_proxy e_cb_data;
 	struct proxy *px;
 
 	usermsgs_clr("CLI");
@@ -5248,6 +5712,11 @@ static int cli_parse_unpublish_backend(char **args, char *payload, struct appctx
 
 	thread_isolate();
 	px->flags |= PR_FL_BE_UNPUBLISHED;
+	proxy_cancel_purge(px);
+
+	/* backend unpublish cannot fail anymore, time to publish the PROXY_UNPUB event */
+	_proxy_event_hdl_prepare(&e_cb_data, px);
+	_proxy_event_hdl_publish(EVENT_HDL_SUB_PROXY_UNPUB, e_cb_data, px);
 	thread_release();
 
 	ha_notice("Backend unpublished.\n");
@@ -5262,6 +5731,8 @@ struct show_errors_ctx {
 	int iid;		/* if >= 0, ID of the proxy to filter on */
 	int ptr;		/* <0: headers, >=0 : text pointer to restart from */
 	int bol;		/* pointer to beginning of current line */
+
+	struct watcher px_watch; /* watcher to automatically update px pointer on backend deletion */
 };
 
 /* "show errors" handler for the CLI. Returns 0 if wants to continue, 1 to stop
@@ -5294,7 +5765,10 @@ static int cli_parse_show_errors(char **args, char *payload, struct appctx *appc
 		ctx->flag |= 4; // ignore response
 	else if (strcmp(args[3], "response") == 0)
 		ctx->flag |= 2; // ignore request
+
 	ctx->px = NULL;
+	watcher_init(&ctx->px_watch, &ctx->px, offsetof(struct proxy, watcher_list));
+
 	return 0;
 }
 
@@ -5324,7 +5798,7 @@ static int cli_io_handler_show_errors(struct appctx *appctx)
 		if (applet_putchk(appctx, &trash) == -1)
 			goto cant_send;
 
-		ctx->px = proxies_list;
+		watcher_attach(&ctx->px_watch, main_proxies_first());
 		ctx->bol = 0;
 		ctx->ptr = -1;
 	}
@@ -5411,8 +5885,10 @@ static int cli_io_handler_show_errors(struct appctx *appctx)
 
 			chunk_appendf(&trash, "  \n");
 
-			if (applet_putchk(appctx, &trash) == -1)
+			if (STRESS_RUN1(applet_putchk_stress(appctx, &trash) == -1,
+			                applet_putchk(appctx, &trash) == -1)) {
 				goto cant_send_unlock;
+			}
 
 			ctx->ptr = 0;
 			ctx->ev_id = es->ev_id;
@@ -5440,8 +5916,10 @@ static int cli_io_handler_show_errors(struct appctx *appctx)
 				goto cant_send_unlock;
 			}
 
-			if (applet_putchk(appctx, &trash) == -1)
+			if (STRESS_RUN1(applet_putchk_stress(appctx, &trash) == -1,
+			                applet_putchk(appctx, &trash) == -1)) {
 				goto cant_send_unlock;
+			}
 
 			ctx->ptr = newptr;
 			ctx->bol = newline;
@@ -5452,7 +5930,7 @@ static int cli_io_handler_show_errors(struct appctx *appctx)
 		ctx->ptr = -1;
 		ctx->flag ^= 1;
 		if (!(ctx->flag & 1))
-			ctx->px = ctx->px->next;
+			watcher_next(&ctx->px_watch, main_proxies_next(ctx->px));
 	}
 
 	/* dump complete */
@@ -5464,6 +5942,13 @@ static int cli_io_handler_show_errors(struct appctx *appctx)
 	return 0;
 }
 
+/* release handler for "show errors" */
+static void cli_io_release_show_errors(struct appctx *appctx)
+{
+	struct show_errors_ctx *ctx = appctx->svcctx;
+	watcher_detach(&ctx->px_watch);
+}
+
 /* register cli keywords */
 static struct cli_kw_list cli_kws = {{ },{
 	{ { "add", "backend", NULL },                       "add backend <backend>                   : add a new backend",                                              cli_parse_add_backend, NULL, NULL, NULL, 0 },
@@ -5471,16 +5956,19 @@ static struct cli_kw_list cli_kws = {{ },{
 	{ { "disable", "frontend",  NULL },                 "disable frontend <frontend>             : temporarily disable specific frontend",                          cli_parse_disable_frontend, NULL, NULL },
 	{ { "enable", "frontend",  NULL },                  "enable frontend <frontend>              : re-enable specific frontend",                                    cli_parse_enable_frontend, NULL, NULL },
 	{ { "publish", "backend",  NULL },                  "publish backend <backend>               : mark backend as ready for traffic",                              cli_parse_publish_backend, NULL, NULL },
+	{ { "purge", "backend",  NULL },                    "purge backend <backend>                 : remove a backend on background",                                 cli_parse_purge_backend, NULL, NULL },
 	{ { "set", "maxconn", "frontend",  NULL },          "set maxconn frontend <frontend> <value> : change a frontend's maxconn setting",                            cli_parse_set_maxconn_frontend, NULL },
-	{ { "show","servers", "conn",  NULL },              "show servers conn [<backend>]           : dump server connections status (all or for a single backend)",   cli_parse_show_servers, cli_io_handler_servers_state },
-	{ { "show","servers", "state",  NULL },             "show servers state [<backend>]          : dump volatile server information (all or for a single backend)", cli_parse_show_servers, cli_io_handler_servers_state },
-	{ { "show", "backend", NULL },                      "show backend                            : list backends in the current running config", NULL,              cli_io_handler_show_backend },
+	{ { "show", "default-server", NULL },               "show default-server [<backend>]         : list default-server instances in all or a single backend",       cli_parse_show_default_server, cli_io_handler_show_default_server, cli_io_release_show_default_server, },
+	{ { "show", "defaults", NULL },                     "show defaults                           : list all proxies defaults sections",                             NULL, cli_io_handler_show_defaults },
+	{ { "show","servers", "conn",  NULL },              "show servers conn [<backend>]           : dump server connections status (all or for a single backend)",   cli_parse_show_servers, cli_io_handler_servers_state, cli_io_release_show_servers, },
+	{ { "show","servers", "state",  NULL },             "show servers state [<backend>]          : dump volatile server information (all or for a single backend)", cli_parse_show_servers, cli_io_handler_servers_state, cli_io_release_show_servers, },
+	{ { "show", "backend", NULL },                      "show backend                            : list backends in the current running config",                    NULL, cli_io_handler_show_backend, cli_io_release_show_backend, },
 	{ { "shutdown", "frontend",  NULL },                "shutdown frontend <frontend>            : stop a specific frontend",                                       cli_parse_shutdown_frontend, NULL, NULL },
 	{ { "set", "dynamic-cookie-key", "backend", NULL }, "set dynamic-cookie-key backend <bk> <k> : change a backend secret key for dynamic cookies",                cli_parse_set_dyncookie_key_backend, NULL },
 	{ { "unpublish", "backend",  NULL },                "unpublish backend <backend>             : remove backend for traffic processing",                          cli_parse_unpublish_backend, NULL, NULL },
 	{ { "enable", "dynamic-cookie", "backend", NULL },  "enable dynamic-cookie backend <bk>      : enable dynamic cookies on a specific backend",                   cli_parse_enable_dyncookie_backend, NULL },
 	{ { "disable", "dynamic-cookie", "backend", NULL }, "disable dynamic-cookie backend <bk>     : disable dynamic cookies on a specific backend",                  cli_parse_disable_dyncookie_backend, NULL },
-	{ { "show", "errors", NULL },                       "show errors [<px>] [request|response]   : report last request and/or response errors for each proxy",      cli_parse_show_errors, cli_io_handler_show_errors, NULL },
+	{ { "show", "errors", NULL },                       "show errors [<px>] [request|response]   : report last request and/or response errors for each proxy",      cli_parse_show_errors, cli_io_handler_show_errors, cli_io_release_show_errors, },
 	{{},}
 }};
 

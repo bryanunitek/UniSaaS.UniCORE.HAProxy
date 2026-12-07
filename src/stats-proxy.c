@@ -18,7 +18,6 @@
 #include <haproxy/server.h>
 #include <haproxy/stconn.h>
 #include <haproxy/time.h>
-#include <haproxy/tools.h>
 
 /* Common helper to create a new generic metric */
 #define ME_NEW_COMMON(name_f, alt_n, nature, format, offset_f, cap_f, desc_f) \
@@ -196,6 +195,7 @@ const struct stat_col stat_cols_px[ST_I_PX_MAX] = {
 	[ST_I_PX_REQ_OUT]       = ME_NEW_PX_SHARED("reqbout",       "req_bytes_out_total",           FN_COUNTER, FF_U64, req_out,              STATS_PX_CAP_LFBS, "Total number of request bytes sent since process started"),
 	[ST_I_PX_RES_IN]        = ME_NEW_PX_SHARED("resbin",        "res_bytes_in_total",            FN_COUNTER, FF_U64, res_in,               STATS_PX_CAP_LFBS, "Total number of response bytes received since process started"),
 	[ST_I_PX_RES_OUT]       = ME_NEW_PX_SHARED("resbout",       "res_bytes_out_total",           FN_COUNTER, FF_U64, res_out,              STATS_PX_CAP_LFBS, "Total number of response bytes sent since process started"),
+	[ST_I_PX_CACHE_HINT_HITS] = ME_NEW_PX_SHARED("cache_hint_hits",    "http_cache_hint_hits_total", FN_COUNTER, FF_U64, p.http.cache_hint_hits, STATS_PX_CAP__FB_, "Total number of HTTP requests for which a 103 Early Hints response was emitted from the cache on this frontend/backend since the worker process started"),
 
 };
 
@@ -236,6 +236,7 @@ static int stcol_hide(enum stat_idx_px idx, enum obj_type *objt)
 	case ST_I_PX_INTERCEPTED:
 	case ST_I_PX_CACHE_LOOKUPS:
 	case ST_I_PX_CACHE_HITS:
+	case ST_I_PX_CACHE_HINT_HITS:
 		return px->mode != PR_MODE_HTTP;
 
 	case ST_I_PX_CHKFAIL:
@@ -1158,7 +1159,7 @@ static void stats_fill_be_computesrv(struct proxy *px, int *nbup, int *nbsrv, in
 	const struct server *srv;
 
 	nbup_tmp = nbsrv_tmp = totuw_tmp = 0;
-	for (srv = px->srv; srv; srv = srv->next) {
+	list_for_each_entry(srv, &px->servers, el_px) {
 		if (srv->cur_state != SRV_ST_STOPPED) {
 			nbup_tmp++;
 			if (srv_currently_usable(srv) &&
@@ -1252,7 +1253,7 @@ int stats_fill_be_line(struct proxy *px, int flags, struct field *line, int len,
 				break;
 			case ST_I_PX_STATUS:
 				fld = chunk_newstr(out);
-				chunk_appendf(out, "%s", (px->lbprm.tot_weight > 0 || !px->srv) ? "UP" : "DOWN");
+				chunk_appendf(out, "%s", (px->lbprm.tot_weight > 0 || LIST_ISEMPTY(&px->servers)) ? "UP" : "DOWN");
 				if (px->flags & PR_FL_BE_UNPUBLISHED)
 					chunk_appendf(out, " (UNPUB)");
 				if (flags & (STAT_F_HIDE_MAINT|STAT_F_HIDE_DOWN))
@@ -1279,7 +1280,7 @@ int stats_fill_be_line(struct proxy *px, int flags, struct field *line, int len,
 				field = mkf_u32(0, px->srv_bck);
 				break;
 			case ST_I_PX_DOWNTIME:
-				if (px->srv)
+				if (!LIST_ISEMPTY(&px->servers))
 					field = mkf_u32(FN_COUNTER, be_downtime(px));
 				break;
 			case ST_I_PX_PID:
@@ -1388,6 +1389,41 @@ static int stats_dump_be_line(struct stconn *sc, struct proxy *px)
 	return stats_dump_one_line(line, stats_count, appctx);
 }
 
+/* This is used to verify that a given proxy matches one of the scopes defined
+ * by "stats scope" rules. It returns non-zero if the proxy <px> is in any of
+ * the scopes associated with <uri>, or if <uri> doesn't exist or has no scope.
+ * It also accepts the proxy if it matches the requesting one (<http_px>) when
+ * a scope is ".". Otherwise it returns zero indicating that the proxy is out
+ * of scope.
+ */
+int stats_proxy_in_scope(const struct proxy *px, const struct uri_auth *uri,
+                         const struct proxy *http_px)
+{
+	struct stat_scope *scope;
+	int len;
+
+	/* no scope defined ? we're in scope */
+	if (!uri || !uri->scope)
+		return 1;
+
+	/* we have a limited scope, we have to look up the proxy name in all
+	 * defined scopes.
+	 */
+	len = strlen(px->id);
+	for (scope = uri->scope; scope; scope = scope->next) {
+		/* match exact proxy name */
+		if (scope->px_len == len && memcmp(px->id, scope->px_id, len) == 0)
+			break;
+
+		/* match '.' which means 'self' proxy */
+		if (px == http_px && strcmp(scope->px_id, ".") == 0)
+			break;
+	}
+
+	/* scope is non-null if the proxy name was found */
+	return scope != NULL;
+}
+
 /*
  * Dumps statistics for a proxy. The output is sent to the stream connector's
  * input buffer. Returns 0 if it had to stop dumping data because of lack of
@@ -1415,29 +1451,9 @@ more:
 	switch (ctx->px_st) {
 	case STAT_PX_ST_INIT:
 		/* we are on a new proxy */
-		if (uri && uri->scope) {
-			/* we have a limited scope, we have to check the proxy name */
-			struct stat_scope *scope;
-			int len;
-
-			len = strlen(px->id);
-			scope = uri->scope;
-
-			while (scope) {
-				/* match exact proxy name */
-				if (scope->px_len == len && !memcmp(px->id, scope->px_id, len))
-					break;
-
-				/* match '.' which means 'self' proxy */
-				if (strcmp(scope->px_id, ".") == 0 && px == ctx->http_px)
-					break;
-				scope = scope->next;
-			}
-
-			/* proxy name not found : don't dump anything */
-			if (scope == NULL)
-				return 1;
-		}
+		/* Let's skip it if the proxy is out of scope */
+		if (!stats_proxy_in_scope(px, uri, ctx->http_px))
+			return 1;
 
 		/* if the user has requested a limited output and the proxy
 		 * name does not match, skip it.
@@ -1512,7 +1528,7 @@ more:
 		}
 
 		/* for servers ctx.obj2 is set via watcher_attach() */
-		watcher_attach(&ctx->srv_watch, px->srv);
+		watcher_attach(&ctx->srv_watch, proxy_first_server(px));
 		ctx->px_st = STAT_PX_ST_SV;
 
 		__fallthrough;
@@ -1520,7 +1536,7 @@ more:
 	case STAT_PX_ST_SV:
 		/* obj2 is updated and returned through watcher_next() */
 		for (sv = ctx->obj2; sv;
-		     sv = watcher_next(&ctx->srv_watch, sv->next)) {
+		     sv = watcher_next(&ctx->srv_watch, proxy_next_server(sv))) {
 
 			if (stats_is_full(appctx, buf, htx))
 				goto full;
@@ -1618,7 +1634,7 @@ int stats_dump_proxies(struct stconn *sc, struct buffer *buf, struct htx *htx)
 	/* dump proxies */
 	/* obj1 is updated and returned through watcher_next() */
 	for (px = ctx->obj1; px;
-	     px = watcher_next(&ctx->px_watch, px->next)) {
+	     px = watcher_next(&ctx->px_watch, main_proxies_next(px))) {
 
 		if (stats_is_full(appctx, buf, htx))
 			goto full;
@@ -1650,47 +1666,29 @@ void proxy_stats_clear_counters(int clrall, struct list *stat_modules)
 	struct listener *li;
 	struct stats_module *mod;
 
-	for (px = proxies_list; px; px = px->next) {
+	list_for_each_entry(px, &main_proxies, el) {
 		if (clrall) {
-			memset(&px->be_counters, 0, sizeof(px->be_counters));
-			memset(&px->fe_counters, 0, sizeof(px->fe_counters));
+			counters_be_reset(&px->be_counters);
+			counters_fe_reset(&px->fe_counters);
 		}
 		else {
-			px->be_counters.conn_max = 0;
-			px->be_counters.p.http.rps_max = 0;
-			px->be_counters.sps_max = 0;
-			px->be_counters.cps_max = 0;
-			px->be_counters.nbpend_max = 0;
-			px->be_counters.qtime_max = 0;
-			px->be_counters.ctime_max = 0;
-			px->be_counters.dtime_max = 0;
-			px->be_counters.ttime_max = 0;
-
-			px->fe_counters.conn_max = 0;
-			px->fe_counters.p.http.rps_max = 0;
-			px->fe_counters.sps_max = 0;
-			px->fe_counters.cps_max = 0;
+			counters_be_reset_max(&px->be_counters);
+			counters_fe_reset_max(&px->fe_counters);
 		}
 
-		for (sv = px->srv; sv; sv = sv->next)
+		list_for_each_entry(sv, &px->servers, el_px) {
 			if (clrall)
-				memset(&sv->counters, 0, sizeof(sv->counters));
-			else {
-				sv->counters.cur_sess_max = 0;
-				sv->counters.nbpend_max = 0;
-				sv->counters.sps_max = 0;
-				sv->counters.qtime_max = 0;
-				sv->counters.ctime_max = 0;
-				sv->counters.dtime_max = 0;
-				sv->counters.ttime_max = 0;
-			}
+				counters_be_reset(&sv->counters);
+			else
+				counters_be_reset_max(&sv->counters);
+		}
 
 		list_for_each_entry(li, &px->conf.listeners, by_fe)
 			if (li->counters) {
 				if (clrall)
-					memset(li->counters, 0, sizeof(*li->counters));
+					counters_fe_reset(li->counters);
 				else
-					li->counters->conn_max = 0;
+					counters_fe_reset_max(li->counters);
 			}
 	}
 
@@ -1698,7 +1696,7 @@ void proxy_stats_clear_counters(int clrall, struct list *stat_modules)
 		if (!mod->clearable && !clrall)
 			continue;
 
-		for (px = proxies_list; px; px = px->next) {
+		list_for_each_entry(px, &main_proxies, el) {
 			enum stats_domain_px_cap mod_cap = stats_px_get_cap(mod->domain_flags);
 
 			if (px->cap & PR_CAP_FE && mod_cap & STATS_PX_CAP_FE) {
@@ -1716,7 +1714,7 @@ void proxy_stats_clear_counters(int clrall, struct list *stat_modules)
 			}
 
 			if (mod_cap & STATS_PX_CAP_SRV) {
-				for (sv = px->srv; sv; sv = sv->next) {
+				list_for_each_entry(sv, &px->servers, el_px) {
 					EXTRA_COUNTERS_INIT(sv->extra_counters,
 				                            mod,
 					                    mod->counters,
@@ -1733,5 +1731,34 @@ void proxy_stats_clear_counters(int clrall, struct list *stat_modules)
 				}
 			}
 		}
+	}
+}
+
+/* Reset the module-registered extra counters of a single server <sv>, as done
+ * by "clear counters" for every server. Only modules flagged clearable are
+ * reset, matching the OPER-level "clear counters" semantics (the ADMIN-only
+ * "clear counters all" resets non-clearable modules too, but there is no
+ * per-server equivalent of "all"). The native counters are handled separately
+ * by the caller via counters_be_reset().
+ */
+void srv_stats_clear_extra_counters(struct server *sv)
+{
+	struct list *stat_modules = &stats_module_list[STATS_DOMAIN_PROXY];
+	struct stats_module *mod;
+
+	list_for_each_entry(mod, stat_modules, list) {
+		enum stats_domain_px_cap mod_cap = stats_px_get_cap(mod->domain_flags);
+
+		if (!mod->clearable)
+			continue;
+		if (!(mod_cap & STATS_PX_CAP_SRV))
+			continue;
+		if (!sv->extra_counters)
+			continue;
+
+		EXTRA_COUNTERS_INIT(sv->extra_counters,
+		                    mod,
+		                    mod->counters,
+		                    mod->counters_size);
 	}
 }

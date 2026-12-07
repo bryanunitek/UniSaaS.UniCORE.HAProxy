@@ -28,8 +28,8 @@
 #include <haproxy/pool-os.h>
 #include <haproxy/sc_strm.h>
 #include <haproxy/stconn.h>
+#include <haproxy/sym.h>
 #include <haproxy/thread.h>
-#include <haproxy/tools.h>
 
 
 /* These ones are initialized per-thread on startup by init_pools() */
@@ -367,6 +367,13 @@ struct pool_head *create_pool_from_reg(const char *name, struct pool_registratio
 		ha_alert("BUG in the code: at %s:%u, requested creation of pool '%s' aligned to %u "
 			 "while type requires alignment of %u! Please report to developers. Aborting.\n",
 			 reg->file, reg->line, name, alignment, reg->type_align);
+		return NULL;
+	}
+
+	if (invalid_char(name)) {
+		ha_alert("Pool '%s' declared at %s:%u contains invalid chars in its name and "
+			 "cannot be registered. Please report to developers. Aborting.\n",
+			 name, reg->file, reg->line);
 		return NULL;
 	}
 

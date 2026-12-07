@@ -24,6 +24,7 @@
 #define _HAPROXY_HTTP_T_H
 
 #include <inttypes.h>
+#include <import/cebtree.h>
 #include <import/ist.h>
 #include <haproxy/buf-t.h>
 
@@ -58,6 +59,10 @@
 #define HTTP_IS_VER_TOKEN(x) (http_char_classes[(uint8_t)(x)] & HTTP_FLG_VER)
 #define HTTP_IS_DIGIT(x)     (http_char_classes[(uint8_t)(x)] & HTTP_FLG_DIG)
 
+/* Flags for http_get_hdr_param() */
+#define HTTP_PARAM_BADWS  0x00000001  /* tolerate whitespace around '=' (e.g. "Link") */
+#define HTTP_PARAM_NOVAL  0x00000002  /* accept valueless parameters (no '=', e.g. "crossorigin") */
+
 /* Known HTTP methods */
 enum http_meth_t {
 	HTTP_METH_OPTIONS,
@@ -91,6 +96,7 @@ enum {
 	HTTP_ERR_407,
 	HTTP_ERR_408,
 	HTTP_ERR_410,
+	HTTP_ERR_411,
 	HTTP_ERR_413,
 	HTTP_ERR_414,
 	HTTP_ERR_421,
@@ -104,6 +110,24 @@ enum {
 	HTTP_ERR_503,
 	HTTP_ERR_504,
 	HTTP_ERR_SIZE
+};
+
+/* Flags used by HTTP parsers */
+#define HTTP_PF_DIR_RES      0x00000001 /* direction: 0: request; 1: response */
+#define HTTP_PF_UPCASE_OK    0x00000002 /* upper case hdr names: 0: forbidden (h2/h3); 1: ok (h1) */
+#define HTTP_PF_PSEUDO_OK    0x00000004 /* pseudo headers: 0: forbidden (h1); 1: ok (h2/h3) */
+
+
+/* HTTP parser error codes */
+enum http_parser_status {
+	HTTP_PRS_SUCCESS = 0,
+	HTTP_PRS_INV_HNAME, /* invalid character in header/trailer name */
+	HTTP_PRS_INV_HVAL,  /* invalid character in header/trailer value */
+	HTTP_PRS_PHDR_TRL,  /* pseudo-header in trailer */
+	HTTP_PRS_FORB_TRL,  /* forbidden trailer name */
+	HTTP_PRS_TOO_MANY,  /* too many header/trailer fields */
+	HTTP_PRS_TOO_LARGE, /* failed to add header/trailer (too large hdr block) */
+	HTTP_PRS_OTHER,     /* other unreferenced error (mostly for default statement) */
 };
 
 /* Note: the strings below make use of chunks. Chunks may carry an allocated
@@ -174,6 +198,160 @@ struct http_uri_parser {
 	struct ist uri;                     /* HTTP URI for parsing */
 	enum http_uri_parser_state state;   /* already parsed HTTP URI elements */
 	enum http_uri_parser_format format; /* rfc 7230 5.3 HTTP URI format */
+};
+
+/* supported HTTP directions for various processings */
+enum http_dir {
+	HTTP_DIR_NONE = 0,  // never applies
+	HTTP_DIR_REQ  = 1,  // applies to request
+	HTTP_DIR_RES  = 2,  // applies to response
+	HTTP_DIR_BOTH = HTTP_DIR_REQ | HTTP_DIR_RES,  // applies to both
+};
+
+/* known configurable HTTP violations */
+enum http_violation_idx {
+	HTTP_VIO_URL_FRAG = 0,     // fragment in url ('#')
+	HTTP_VIO_URL_NON_ASCII,    // non-ASCII (>=128) in URL
+	HTTP_VIO_STATUS_LONG,      // status longer than 3 characters
+	HTTP_VIO_STATUS_SHORT,     // status shorter than 3 characters
+	HTTP_VIO_HDR_NAME_NON_TOK, // non-token in header name
+	HTTP_VIO_HDR_VALUE_NUL,    // NUL byte in header value
+	HTTP_VIO_TE_BAD,           // inconsistent transfer encoding
+	HTTP_VIO_AUTH_UNPARSABLE,  // unparsable authority
+	HTTP_VIO_AUTH_CONNECT_INV, // invalid authority with CONNECT
+	HTTP_VIO_AUTH_EMPTY_HOST,  // empty host component in authority
+	HTTP_VIO_AUTH_HOST_DIFF,   // authority and host field mismatch
+	HTTP_VIO_VERSION_STRING,   // unsupported version string
+	HTTP_VIO_WEBSOCKET_KEY,    // invalid or missing websocket-key header
+	HTTP_VIO_1XX_HTTP_1_0,     // 1xx in response from or to HTTP/1.0
+	HTTP_VIO_TRACE_CONTENT,    // TRACE with C-L>0 or T-E
+	/* insert new violations above this line */
+	HTTP_VIO_TOTAL_COUNT = 32, // end marker
+	HTTP_VIO_NONE,             // special code for none
+	HTTP_VIO_ALL               // special code for all
+};
+
+struct http_violation {
+	const char *name;
+	enum http_violation_idx index;
+	enum http_dir dir;
+};
+
+/* HTTP hardening masks. A profile is a 32-bit bitmap of such masks, shared by
+ * both directions so that header processing doesn't depend on the side. A bit
+ * set means the corresponding hardening check is enabled.
+ */
+#define HTTP_HRD_NONE                       0x00000000
+/* insert new masks below this line */
+#define HTTP_HRD_REJ_DUP_HOST_HDR           0x00000001
+#define HTTP_HRD_REJ_LCASE_METHOD           0x00000002
+#define HTTP_HRD_REJ_USCORE_HDR_NAM         0x00000004
+#define HTTP_HRD_REJ_USCORE_TLR_NAM         0x00000008
+#define HTTP_HRD_DEL_USCORE_HDR_NAM         0x00000010
+#define HTTP_HRD_DEL_USCORE_TLR_NAM         0x00000020
+#define HTTP_HRD_DEL_UNREG_HDR              0x00000040
+#define HTTP_HRD_DEL_UNREG_TLR              0x00000080
+#define HTTP_HRD_DEL_ALL_TLR                0x00000100
+#define HTTP_HRD_REJ_HDR_FOLD               0x00000200
+#define HTTP_HRD_REJ_CTL_IN_HDR             0x00000400
+#define HTTP_HRD_REJ_CL_TE                  0x00000800
+#define HTTP_HRD_REJ_CL_LEAD_ZERO           0x00001000
+#define HTTP_HRD_REJ_CL_DUP                 0x00002000
+#define HTTP_HRD_REJ_FORB_PAYLOAD           0x00004000
+#define HTTP_HRD_REJ_OOR_STATUS             0x00008000
+#define HTTP_HRD_REJ_ADV_METH               0x00010000
+#define HTTP_HRD_REJ_UNEXP_REQ_PLD          0x00020000
+#define HTTP_HRD_REJ_UNEXP_REQ_UPG          0x00040000
+
+/* insert new masks above this line */
+/* update this one with new rejects */
+#define HTTP_HRD_ALL_REJECT                 (HTTP_HRD_REJ_DUP_HOST_HDR   | \
+                                             HTTP_HRD_REJ_LCASE_METHOD   | \
+                                             HTTP_HRD_REJ_USCORE_HDR_NAM | \
+                                             HTTP_HRD_REJ_USCORE_TLR_NAM | \
+                                             HTTP_HRD_REJ_HDR_FOLD       | \
+                                             HTTP_HRD_REJ_CTL_IN_HDR     | \
+                                             HTTP_HRD_REJ_CL_TE          | \
+                                             HTTP_HRD_REJ_CL_LEAD_ZERO   | \
+                                             HTTP_HRD_REJ_CL_DUP         | \
+                                             HTTP_HRD_REJ_FORB_PAYLOAD   | \
+                                             HTTP_HRD_REJ_OOR_STATUS     | \
+                                             HTTP_HRD_REJ_ADV_METH       | \
+                                             HTTP_HRD_REJ_UNEXP_REQ_PLD  | \
+                                             HTTP_HRD_REJ_UNEXP_REQ_UPG)
+
+#define HTTP_HRD_ALL_DELETE                 (HTTP_HRD_DEL_USCORE_HDR_NAM         | \
+                                             HTTP_HRD_DEL_USCORE_TLR_NAM         | \
+                                             HTTP_HRD_DEL_UNREG_HDR              | \
+                                             HTTP_HRD_DEL_UNREG_TLR              | \
+                                             HTTP_HRD_DEL_ALL_TLR)
+
+#define HTTP_HRD_ALL                        0xFFFFFFFF
+
+/* default policy for a new profile: permissive */
+#define HTTP_HRD_DEFAULT  HTTP_HRD_NONE
+
+/* default contents of the implicit "basic-web", "untrusted" and "trusted" profiles */
+#define HTTP_HRD_BASIC_WEB_DEFAULT             (HTTP_HRD_REJ_LCASE_METHOD    | \
+                                                HTTP_HRD_REJ_HDR_FOLD        | \
+                                                HTTP_HRD_REJ_CTL_IN_HDR      | \
+                                                HTTP_HRD_DEL_USCORE_HDR_NAM  | \
+                                                HTTP_HRD_DEL_USCORE_TLR_NAM  | \
+                                                HTTP_HRD_DEL_UNREG_HDR       | \
+                                                HTTP_HRD_DEL_UNREG_TLR       | \
+                                                HTTP_HRD_DEL_ALL_TLR         | \
+                                                HTTP_HRD_REJ_CL_TE           | \
+                                                HTTP_HRD_REJ_CL_LEAD_ZERO    | \
+                                                HTTP_HRD_REJ_CL_DUP          | \
+                                                HTTP_HRD_REJ_FORB_PAYLOAD    | \
+                                                HTTP_HRD_REJ_OOR_STATUS      | \
+                                                HTTP_HRD_REJ_ADV_METH        | \
+                                                HTTP_HRD_REJ_UNEXP_REQ_PLD   | \
+                                                HTTP_HRD_REJ_UNEXP_REQ_UPG)
+
+#define HTTP_HRD_UNTRUSTED_DEFAULT             (HTTP_HRD_REJ_LCASE_METHOD    | \
+                                                HTTP_HRD_REJ_HDR_FOLD        | \
+                                                HTTP_HRD_REJ_CTL_IN_HDR      | \
+                                                HTTP_HRD_DEL_USCORE_HDR_NAM  | \
+                                                HTTP_HRD_DEL_USCORE_TLR_NAM  | \
+                                                HTTP_HRD_REJ_CL_TE           | \
+                                                HTTP_HRD_REJ_CL_LEAD_ZERO    | \
+                                                HTTP_HRD_REJ_CL_DUP          | \
+                                                HTTP_HRD_REJ_FORB_PAYLOAD    | \
+                                                HTTP_HRD_REJ_OOR_STATUS)
+
+#define HTTP_HRD_TRUSTED_DEFAULT               HTTP_HRD_DEFAULT
+
+/* a hardening keyword */
+struct http_hardening_kw {
+	const char *name;
+	uint32_t mask;
+	enum http_dir dir;
+};
+
+/* An HTTP hardening profile, as declared in an "http-hardening" section and
+ * referenced by "bind" and "server" lines. Profiles are indexed by <name> in a
+ * global tree. By default nothing is hardened, and the <mask> field lists the
+ * extra hardening checks.
+ */
+struct http_hdng_prf {
+	struct ceb_node name_node;  /* indexes <name> in http_hardening_by_name */
+	char *name;                 /* profile name */
+	uint32_t mask;              /* enabled HTTP_HRD_* masks */
+	int line;                   /* line of the declaration */
+	char *file;                 /* file of the declaration */
+};
+
+/* description of a check to be done in the HTTP stack:
+ * - rules = mask of the checks to apply (comes from the profile) ;
+ * - found = mask of checks met even if not blocked, preset to zero
+ *   before the call and filled by the stack ;
+ * - fixed = mask of actions performed
+ */
+struct http_hdng_chk {
+       uint32_t rules; // rules to apply
+       uint32_t found; // what was found
+       uint32_t fixed; // mask of actions performed
 };
 
 #endif /* _HAPROXY_HTTP_T_H */

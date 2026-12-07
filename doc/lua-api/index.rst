@@ -75,6 +75,10 @@ functions. Lua has 8 execution contexts.
 8. The **event context**: Inside a function that handles events subscribed
    through `core.event_sub()` or `Server.event_sub()`.
 
+Coroutines (sub threads) created at the user will using coroutine.create() or
+coroutine.wrap() are only supported during init or body context. See
+`core.register_task()` for recommended way of doing parallel work from Lua
+under haproxy.
 
 HAProxy Lua Hello world
 -----------------------
@@ -706,6 +710,20 @@ Core class
     mode http
     filter lua.my-filter arg1 arg2 arg3
 
+With the filter instance mode, the same filter is declared like this::
+
+  filter-config lua id my-filter enabled arg1 arg2 arg3
+
+The instance id selects the registered filter to instantiate: the instance
+with id 'my-filter' instantiates the filter registered as "lua.my-filter".
+The optional "enabled" token activates the instance, which may also be
+enabled or disabled later with the "filter-enable" and "filter-disable"
+directives. The other arguments are the same as for the legacy declaration
+and are passed to the registration function. Contrary to the legacy "filter"
+directive, "filter-config lua" is also allowed in defaults sections, the
+instances being inherited by the proxies using them. See the
+"filter-config" entry in the configuration manual for the details.
+
 ..
 
   :see: :js:class:`Filter`
@@ -883,7 +901,7 @@ Core class
 
 .. js:function:: core.tcp()
 
-  **context**: init, task, action
+  **context**: task, action
 
   This function returns a new object of a *socket* class.
 
@@ -891,11 +909,9 @@ Core class
 
 .. js:function:: core.httpclient()
 
-  **context**: init, task, action
+  **context**: task, action
 
-  This function returns a new object of a *httpclient* class. An *httpclient*
-  object must be used to process one and only one request. It must never be
-  reused to process several requests.
+  This function returns a new object of a *httpclient* class.
 
   :returns: A :ref:`httpclient_class` object.
 
@@ -1031,12 +1047,25 @@ Core class
       Be careful when subscribing to this type since many events might be
       generated.
 
+   **ACME** Family:
+
+    * **ACME_DEPLOY**: when a dns-01 challenge TXT record must be deployed
+      externally before HAProxy can proceed with the ACME challenge
+    * **ACME_NEWCERT**: when a new certificate is successfully installed
+
    .. Note::
      Use **SERVER** in **event_types** to subscribe to all server events types
      at once. Note that this should only be used for testing purposes since a
      single event source could result in multiple events types being generated.
      (e.g.: SERVER_STATE will always be generated for each SERVER_DOWN or
      SERVER_UP)
+
+   **PROXY** Family:
+
+    * **PROXY_ADD**: when a proxy is added dynamically
+    * **PROXY_DEL**: when a server is removed dynamically
+    * **PROXY_PUB**: when a proxy is published (ready to serve connections)
+    * **PROXY_UNPUB**: when a server is unpublished (ineligible for trafic)
 
   The prototype of the Lua function used as argument is:
 
@@ -1048,7 +1077,9 @@ Core class
   * **event** (*string*): the event type (one of the **event_types** specified
     when subscribing)
   * **event_data**: specific to each event family (For **SERVER** family,
-    a :ref:`server_event_class` object)
+    a :ref:`server_event_class` object; for **ACME** family,
+    a :ref:`acme_event_class` object, for **PROXY** family,
+    a :ref:`proxy_event_class` object)
   * **sub**: class to manage the subscription from within the event
     (a :ref:`event_sub_class` object)
   * **when**: timestamp corresponding to the date when the event was generated.
@@ -1236,6 +1267,59 @@ Proxy class
   :param class_proxy px: A :ref:`proxy_class` which indicates the manipulated
    proxy.
   :returns: a :ref:`proxy_mailers_class` containing proxy mailers config
+
+.. js:function:: Proxy.event_sub(px, event_types, func)
+
+  Register a function that will be called on specific proxy events.
+  It works exactly like :js:func:`core.event_sub()` except that the subscription
+  will be performed within the proxy dedicated subscription list instead of the
+  global one.
+  (Your callback function will only be called for proxy events affecting px)
+
+  See :js:func:`core.event_sub()` for function usage.
+
+  A key advantage to using :js:func:`Proxy.event_sub()` over
+  :js:func:`core.event_sub()` for proxies is that :js:func:`Proxy.event_sub()`
+  allows you to be notified for proxies events of a single proxy only.
+  It removes the needs for extra filtering in your callback function if you only
+  care about a single proxy, and also prevents useless wakeups.
+
+  .. Note::
+     You may also combine :js:func:`core.event_sub()` with
+     :js:func:`Proxy.event_sub()`.
+
+     Also, don't forget that you can use :js:func:`core.register_task()` from
+     your callback function if needed. (ie: parallel work)
+
+  Here is a working example combining :js:func:`core.event_sub()` with
+  :js:func:`Proxy.event_sub()` and :js:func:`core.register_task()`
+  (This only serves as a demo, this is not necessarily useful to do so)
+
+.. code-block:: lua
+
+  core.event_sub({"PROXY_ADD"}, function(event, data, sub)
+    -- in the global event handler
+    if data["reference"] ~= nil then
+      print("Tracking new proxy: ", data["name"])
+      data["reference"]:event_sub({"PROXY_PUB", "PROXY_UNPUB"}, function(event, data, sub)
+        -- in the per-proxy event handler
+	if data["reference"] ~= nil then
+          core.register_task(function(proxy)
+            -- subtask to perform some async work (e.g.: HTTP API calls, sending emails...)
+            print("ASYNC: PROXY ", proxy:get_name(), " is ", event == "PROXY_PUB" and "PUBLISHED" or "UNPUBLISHED")
+          end, data["reference"])
+        end
+      end)
+    end
+  end)
+
+..
+
+  In this example, we will first track global proxy addition events.
+  For each newly added proxy ("add backend" on the cli), we will register a
+  PUB, UNPUB proxy subscription.
+  Then, the callback function will schedule the event handling in an async
+  subtask which will receive the server reference as an argument.
 
 .. _proxy_mailers_class:
 
@@ -2215,7 +2299,11 @@ Channel class
 
 .. js:function:: Channel.may_recv(channel)
 
-  This function returns true if the channel may still receive data.
+  This function returns true if the channel may still receive data. When
+  called by a filter, the result is relative to the data visible by this
+  filter: if an earlier filter holds back some data, the function always
+  returns true, even if the input is closed, because the held data may still
+  be received by the current filter.
 
   :param class_channel channel: The manipulated Channel.
   :returns: a boolean
@@ -2580,10 +2668,7 @@ HTTPClient class
 .. js:class:: HTTPClient
 
    The httpclient class allows issue of outbound HTTP requests through a simple
-   API without the knowledge of HAProxy internals. Any instance must be used to
-   process one and only one request. It must never be reused to process several
-   requests.
-
+   API without the knowledge of HAProxy internals.
 .. js:function:: HTTPClient.get(httpclient, request)
 .. js:function:: HTTPClient.head(httpclient, request)
 .. js:function:: HTTPClient.put(httpclient, request)
@@ -2612,7 +2697,8 @@ HTTPClient class
    haproxy address format.
   :param integer request.timeout: Optional timeout parameter, set a
    "timeout server" on the connections.
-  :returns: Lua table containing the response
+  :returns: Lua table containing the response. If an internal error occurs (e.g.
+   connection failure, timeout, etc.), the ``status`` field will be set to 0.
 
 
 .. code-block:: lua
@@ -3756,7 +3842,8 @@ AppletHTTP class
 .. js:function:: AppletHTTP.set_status(applet, code [, reason])
 
   This function sets the HTTP status code for the response. The allowed code are
-  from 100 to 599.
+  from 100 to 599. Interim responses (1xx except 101) are rejected by
+  *AppletHTTP:start_response()* since no final response could follow.
 
   :param class_AppletHTTP applet: An :ref:`applethttp_class`
   :param integer code: the status code returned to the client.
@@ -4404,13 +4491,34 @@ HTTPMessage class
    All incoming data by default. May be set to -1 to get a maximum of data.
   :returns: a string containing the data found or nil.
 
+.. js:function:: HTTPMessage.closed(http_msg)
+
+  This function returns true if the input of the HTTP message **http_msg** is
+  closed, meaning the underlying channel will not receive data anymore, either
+  because the end of the stream was reached or an error was detected. When
+  called by a filter, the result is relative to the data visible by this
+  filter: if an earlier filter holds back some data, the function always
+  returns false, even if the input is closed, because the held data may still
+  be exposed to the current filter.
+
+  Unlike :js:func:`HTTPMessage.eom()`, which relies on the message framing,
+  this function returns true even if the end of the message was never reached.
+  For instance, if a truncated request is received, the input is closed but no
+  end of message was reported.
+
+  :param class_httpmessage http_msg: The manipulated HTTP message.
+  :returns: a boolean
+
 .. js:function:: HTTPMessage.eom(http_msg)
 
   This function returns true if the end of message is reached for the HTTP
-  message **http_msg**.
+  message **http_msg**. When called by a filter, the result is relative to the
+  data visible by this filter: if an earlier filter holds back some data, the
+  function always returns false, even if the end of the message was received,
+  because the held data may still carry it.
 
   :param class_httpmessage http_msg: The manipulated HTTP message.
-  :returns: an integer containing the amount of available bytes.
+  :returns: a boolean
 
 .. js:function:: HTTPMessage.del_header(http_msg, name)
 
@@ -4512,7 +4620,10 @@ HTTPMessage class
 .. js:function:: HTTPMessage.may_recv(http_msg)
 
   This function returns true if the HTTP message **http_msg** may still receive
-  data.
+  data. When called by a filter, the result is relative to the data visible by
+  this filter: if an earlier filter holds back some data, the function always
+  returns true, because the held data may still be exposed to the current
+  filter, even if nothing will be received anymore.
 
   :param class_httpmessage http_msg: The manipulated HTTP message.
   :returns: a boolean
@@ -4635,7 +4746,11 @@ HTTPMessage class
 
 .. js:function:: HTTPMessage.set_eom(http_msg)
 
-  This function set the end of message for the HTTP message **http_msg**.
+  This function set the end of message for the HTTP message **http_msg**. It
+  can only be called when all data of the message are visible by the current
+  filter. Otherwise, an error is raised, because an earlier filter holding
+  data back may already have reached the end of the message, or may expose
+  data after it.
 
   :param class_httpmessage http_msg: The manipulated HTTP message.
 
@@ -4702,6 +4817,10 @@ HTTPMessage class
 .. js:function:: HTTPMessage.unset_eom(http_msg)
 
   This function remove the end of message for the HTTP message **http_msg**.
+  It can only be called when all data of the message are visible by the
+  current filter. Otherwise, an error is raised, because an earlier filter
+  holding data back may expose data carrying the end of message, which could
+  not be removed.
 
   :param class_httpmessage http_msg: The manipulated HTTP message.
 
@@ -4738,6 +4857,93 @@ CertCache class
 
     CertCache.set{filename="certs/localhost9994.pem.rsa", crt=crt}
 
+
+ACME class
+==========
+
+.. js:class:: ACME
+
+   This class provides access to the ACME (Automatic Certificate Management
+   Environment) subsystem. It allows Lua scripts to interact with ongoing ACME
+   certificate challenges.
+
+.. js:function:: ACME.challenge_ready(crt, dns)
+
+  Marks the ACME challenge for domain <dns> in certificate <crt> as ready.
+  Returns the number of remaining challenges, or 0 if all challenges are ready
+  and validation has been triggered. Raises a Lua error if the certificate or
+  domain is not found.
+
+  The domain is an exact authorization identifier. Use ``example.com`` for
+  the non-wildcard authorization and ``*.example.com`` for the wildcard
+  authorization. The ``*.`` prefix is literal, not a matching pattern; a bare
+  ``*`` does not select all challenges. When both authorizations are pending,
+  each must be acknowledged separately after publishing its TXT value.
+
+  :param string crt: The filename of the certificate.
+  :param string dns: The exact domain identifier, including ``*.`` for a wildcard.
+  :returns: The number of remaining challenges (integer), or 0 when all
+   challenges are done and validation has been triggered.
+
+.. _acme_event_class:
+
+AcmeEvent class
+===============
+
+.. js:class:: AcmeEvent
+
+This class is provided with every **ACME** event.
+
+See :js:func:`core.event_sub()` for more info.
+
+.. js:attribute:: AcmeEvent.crtname
+
+  Contains the certificate store name.
+
+.. js:attribute:: AcmeEvent.domain
+
+  Contains the base domain being challenged, without a wildcard prefix. Both
+  ``example.com`` and ``*.example.com`` authorizations have ``example.com``
+  here, and publish TXT values at ``_acme-challenge.example.com``.
+
+  Only available for **ACME_DEPLOY** events.
+
+.. js:attribute:: AcmeEvent.wildcard
+
+  Boolean indicating whether the authorization covers ``*.domain``. Construct
+  the identifier for :js:func:`ACME.challenge_ready` by prepending ``*.`` to
+  ``domain`` only when this field is true. Do not add this prefix to the DNS
+  TXT record owner. Preserve other TXT values when publishing a token: apex
+  and wildcard authorizations can require different values at the same owner.
+
+  Only available for **ACME_DEPLOY** events.
+
+.. js:attribute:: AcmeEvent.thumbprint
+
+  Contains the account key JWK thumbprint.
+
+  Only available for **ACME_DEPLOY** events.
+
+.. js:attribute:: AcmeEvent.dns_record
+
+  Contains the DNS TXT record value that must be set at
+  ``_acme-challenge.<domain>``.
+
+  Only available for **ACME_DEPLOY** events.
+
+.. js:attribute:: AcmeEvent.provider
+
+  Contains the DNS provider name configured in the ACME section.
+  Only set if a provider was configured.
+
+  Only available for **ACME_DEPLOY** events.
+
+.. js:attribute:: AcmeEvent.vars
+
+  Contains the ACME vars string configured in the ACME section.
+  Only set if vars were configured.
+
+  Only available for **ACME_DEPLOY** events.
 
 External Lua libraries
 ======================

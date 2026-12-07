@@ -35,6 +35,7 @@
 #include <haproxy/session-t.h>
 #include <haproxy/stconn.h>
 #include <haproxy/stream.h>
+#include <haproxy/sym.h>
 #include <haproxy/trace.h>
 #include <haproxy/version.h>
 
@@ -53,10 +54,12 @@ struct fcgi_conn {
 	uint32_t streams_limit;               /* maximum number of concurrent streams the peer supports */
 	uint32_t flags;                      /* Connection flags: FCGI_CF_* */
 
+	uint32_t drl;                        /* demux record length (if dsi >= 0) */
 	int16_t  dsi;                        /* dmux stream ID (<0 = idle ) */
-	uint16_t drl;                        /* demux record length (if dsi >= 0) */
 	uint8_t  drt;                        /* demux record type (if dsi >= 0) */
 	uint8_t  drp;                        /* demux record padding (if dsi >= 0) */
+
+	uint32_t term_evts_log;              /* Termination events log: first 4 events reported */
 
 	struct buffer dbuf;                  /* demux buffer */
 	struct buffer mbuf[FCGI_C_MBUF_CNT]; /* mux buffers (ring) */
@@ -67,8 +70,6 @@ struct fcgi_conn {
 	unsigned int nb_sc;                  /* number of attached stream connectors */
 	unsigned int nb_reserved;            /* number of reserved streams */
 	unsigned int stream_cnt;             /* total number of streams seen */
-
-	uint32_t term_evts_log;              /* Termination events log: first 4 events reported */
 
 	struct proxy *proxy;                 /* the proxy this connection was created for */
 	struct fcgi_app *app;                /* FCGI application used by this mux */
@@ -148,12 +149,6 @@ struct fcgi_strm_params {
 /* Maximum amount of data we're OK with re-aligning for buffer optimizations */
 #define MAX_DATA_REALIGN 1024
 
-/* trace source and events */
-static void fcgi_trace(enum trace_level level, uint64_t mask,
-		       const struct trace_source *src,
-		       const struct ist where, const struct ist func,
-		       const void *a1, const void *a2, const void *a3, const void *a4);
-
 /* The event representation is split like this :
  *   fconn - internal FCGI connection
  *   fstrm - internal FCGI stream
@@ -162,7 +157,7 @@ static void fcgi_trace(enum trace_level level, uint64_t mask,
  *   tx    - data transmission
  *   rsp   - response parsing
  */
-static const struct trace_event fcgi_trace_events[] = {
+static const struct trace_event fcgi_trace_events[] __maybe_unused = {
 #define           FCGI_EV_FCONN_NEW     (1ULL <<  0)
 	{ .mask = FCGI_EV_FCONN_NEW,    .name = "fconn_new",        .desc = "new FCGI connection" },
 #define           FCGI_EV_FCONN_RECV    (1ULL <<  1)
@@ -248,6 +243,14 @@ static const struct trace_event fcgi_trace_events[] = {
 	{ }
 };
 
+#if defined(USE_TRACE)
+
+/* trace source and events */
+static void fcgi_trace(enum trace_level level, uint64_t mask,
+		       const struct trace_source *src,
+		       const struct ist where, const struct ist func,
+		       const void *a1, const void *a2, const void *a3, const void *a4);
+
 static const struct name_desc fcgi_trace_lockon_args[4] = {
 	/* arg1 */ { /* already used by the connection */ },
 	/* arg2 */ { .name="fstrm", .desc="FCGI stream" },
@@ -283,6 +286,8 @@ static struct trace_source trace_fcgi __read_mostly = {
 
 #define TRACE_SOURCE &trace_fcgi
 INITCALL1(STG_REGISTER, trace_register_source, TRACE_SOURCE);
+
+#endif /* USE_TRACE */
 
 /* FCGI connection and stream pools */
 DECLARE_STATIC_TYPED_POOL(pool_head_fcgi_conn, "fcgi_conn", struct fcgi_conn);
@@ -332,6 +337,8 @@ static forceinline struct stconn *fcgi_strm_sc(const struct fcgi_strm *fstrm)
 	return fstrm->sd->sc;
 }
 
+
+#if defined(USE_TRACE)
 
 /* the FCGI traces always expect that arg1, if non-null, is of type connection
  * (from which we can derive fconn), that arg2, if non-null, is of type fstrm,
@@ -434,6 +441,8 @@ static void fcgi_trace(enum trace_level level, uint64_t mask, const struct trace
 	}
 }
 
+#endif /* USE_TRACE */
+
 /*****************************************************/
 /* functions below are for dynamic buffer management */
 /*****************************************************/
@@ -507,14 +516,15 @@ static int fcgi_buf_available(void *target)
 	struct fcgi_conn *fconn = target;
 	struct fcgi_strm *fstrm;
 
-	if ((fconn->flags & FCGI_CF_DEM_DALLOC) && b_alloc(&fconn->dbuf, DB_MUX_RX)) {
+	/* we're still in the queue here, hence DB_F_NOQUEUE */
+	if ((fconn->flags & FCGI_CF_DEM_DALLOC) && b_alloc(&fconn->dbuf, DB_MUX_RX | DB_F_NOQUEUE)) {
 		TRACE_STATE("unblocking fconn, dbuf allocated", FCGI_EV_FCONN_RECV|FCGI_EV_FCONN_BLK|FCGI_EV_FCONN_WAKE, fconn->conn);
 		fconn->flags &= ~FCGI_CF_DEM_DALLOC;
 		fcgi_conn_restart_reading(fconn, 1);
 		return 1;
 	}
 
-	if ((fconn->flags & FCGI_CF_MUX_MALLOC) && b_alloc(br_tail(fconn->mbuf), DB_MUX_TX)) {
+	if ((fconn->flags & FCGI_CF_MUX_MALLOC) && b_alloc(br_tail(fconn->mbuf), DB_MUX_TX | DB_F_NOQUEUE)) {
 		TRACE_STATE("unblocking fconn, mbuf allocated", FCGI_EV_FCONN_SEND|FCGI_EV_FCONN_BLK|FCGI_EV_FCONN_WAKE, fconn->conn);
 		fconn->flags &= ~FCGI_CF_MUX_MALLOC;
 		if (fconn->flags & FCGI_CF_DEM_MROOM) {
@@ -526,7 +536,7 @@ static int fcgi_buf_available(void *target)
 
 	if ((fconn->flags & FCGI_CF_DEM_SALLOC) &&
 	    (fstrm = fcgi_conn_st_by_id(fconn, fconn->dsi)) && fcgi_strm_sc(fstrm) &&
-	    b_alloc(&fstrm->rxbuf, DB_SE_RX)) {
+	    b_alloc(&fstrm->rxbuf, DB_SE_RX | DB_F_NOQUEUE)) {
 		TRACE_STATE("unblocking fstrm, rxbuf allocated", FCGI_EV_STRM_RECV|FCGI_EV_FSTRM_BLK|FCGI_EV_STRM_WAKE, fconn->conn, fstrm);
 		fconn->flags &= ~FCGI_CF_DEM_SALLOC;
 		fcgi_conn_restart_reading(fconn, 1);
@@ -825,14 +835,66 @@ static int fcgi_conn_read0_pending(struct fcgi_conn *fconn)
 }
 
 
+/* returns true if the connection may expire, i.e. if no stream connector is
+ * attached anymore. As long as one is attached, the timeouts are enforced by
+ * the stream layer, which knows if it waits for the server or for the client.
+ */
+static inline int fcgi_conn_may_expire(const struct fcgi_conn *fconn)
+{
+	return !fconn->nb_sc;
+}
+
+/* Arms the connection's timeout if it has data left to send, disarms it
+ * otherwise, and requeues the task. Does nothing if the connection has no
+ * task.
+ *
+ * While stream connectors are attached, the timeouts are enforced by the
+ * stream layer, which knows if it waits for the server or for the client, so
+ * the connection timeout must stay disabled. Once they are all gone, the
+ * connection timeout is only meaningful if some data remains to be sent:
+ * a connection with nothing left to send is an idle one, watching for a new
+ * request, and its lifetime is then governed by the idle connections pool
+ * (see "pool-purge-delay"), not by "timeout server". Arming it there would
+ * kill still-reusable idle connections after the server timeout.
+ */
+static void fcgi_conn_update_timeout(struct fcgi_conn *fconn)
+{
+	if (!fconn->task)
+		return;
+
+	if (!fcgi_conn_may_expire(fconn)) {
+		/* streams are attached: timeouts belong to the stream layer */
+		fconn->task->expire = TICK_ETERNITY;
+	}
+	else if (br_data(fconn->mbuf) || !LIST_ISEMPTY(&fconn->send_list)) {
+		/* pending output data, or streams still queued to send some
+		 * (blocked on a missing mux buffer, their data being still in
+		 * their own buffer): always the regular data timeout.
+		 */
+		fconn->task->expire = tick_add_ifset(now_ms, (fconn->state == FCGI_CS_CLOSED ? fconn->shut_timeout : fconn->timeout));
+	}
+	else if (fconn->state == FCGI_CS_CLOSED) {
+		/* closing in progress without any stream left: still honor the
+		 * shutdown timeout, otherwise nothing would close it.
+		 */
+		fconn->task->expire = tick_add_ifset(now_ms, fconn->shut_timeout);
+	}
+	else {
+		/* nothing to send and no stream attached: idle connection */
+		fconn->task->expire = TICK_ETERNITY;
+	}
+	task_queue(fconn->task);
+}
+
 /* Returns true if the FCGI connection must be release */
 static inline int fcgi_conn_is_dead(struct fcgi_conn *fconn)
 {
 	if (eb_is_empty(&fconn->streams_by_id) &&               /* don't close if streams exist */
 	    (!(fconn->flags & FCGI_CF_KEEP_CONN) ||             /* don't keep the connection alive */
 	     (fconn->flags & FCGI_CF_ERROR) ||                  /* errors close immediately */
+	     (fconn->flags & FCGI_CF_ERR_PENDING &&
+	      fconn->state < FCGI_CS_RECORD_H) || /* early error during connect */
 	     (fconn->state == FCGI_CS_CLOSED && !fconn->task) ||/* a timeout stroke earlier */
-	     (!(fconn->conn->owner)) ||                         /* Nobody's left to take care of the connection, drop it now */
 	     (!br_data(fconn->mbuf) &&                          /* mux buffer empty, also process clean events below */
 	      (fconn->flags & FCGI_CF_EOS))))
 	      return 1;
@@ -1100,7 +1162,8 @@ static struct fcgi_strm *fcgi_stconn_new(struct fcgi_conn *fconn, struct stconn 
 
   out:
 	TRACE_DEVEL("leaving on error", FCGI_EV_FSTRM_NEW|FCGI_EV_FSTRM_END|FCGI_EV_FSTRM_ERR, fconn->conn);
-	fcgi_strm_destroy(fstrm);
+	if (fstrm)
+		fcgi_strm_destroy(fstrm);
 	return NULL;
 }
 
@@ -1188,8 +1251,9 @@ static int fcgi_set_default_param(struct fcgi_conn *fconn, struct fcgi_strm *fst
 				  struct fcgi_strm_params *params)
 {
 	struct connection *cli_conn = objt_conn(fstrm->sess->origin);
-	const struct sockaddr_storage *src = (sc_check(fcgi_strm_sc(fstrm)) ? conn_src(fconn->conn) : sc_src(sc_opposite(fcgi_strm_sc(fstrm))));
-	const struct sockaddr_storage *dst = (sc_check(fcgi_strm_sc(fstrm)) ? conn_dst(fconn->conn) : sc_dst(sc_opposite(fcgi_strm_sc(fstrm))));
+	int no_strm = sc_check(fcgi_strm_sc(fstrm)) || sc_hldstream(fcgi_strm_sc(fstrm));
+	const struct sockaddr_storage *src = (no_strm ? conn_src(fconn->conn) : sc_src(sc_opposite(fcgi_strm_sc(fstrm))));
+	const struct sockaddr_storage *dst = (no_strm ? conn_dst(fconn->conn) : sc_dst(sc_opposite(fcgi_strm_sc(fstrm))));
 	struct ist p;
 
 	if (!sl)
@@ -1318,9 +1382,10 @@ static int fcgi_set_default_param(struct fcgi_conn *fconn, struct fcgi_strm *fst
 		}
 
 		/* Decode the path. it must first be copied to keep the URI
-		 * untouched.
+		 * untouched. Keep room for the terminating zero added by ist0().
 		 */
-		chunk_istcat(params->p, path);
+		if (path.len >= b_room(params->p) || !chunk_istcat(params->p, path))
+			goto error;
 		path.ptr = b_tail(params->p) - path.len;
 		len = url_decode(ist0(path), 0);
 		if (len < 0)
@@ -1372,10 +1437,15 @@ static int fcgi_set_default_param(struct fcgi_conn *fconn, struct fcgi_strm *fst
 		 */
 		if (istlen(fconn->app->index) && params->scriptname.ptr[len-1] == '/') {
 			struct ist sn = params->scriptname;
+			char *ptr = b_tail(params->p);
 
-			params->scriptname = ist2(b_tail(params->p), len+fconn->app->index.len);
-			chunk_istcat(params->p, sn);
-			chunk_istcat(params->p, fconn->app->index);
+			/* both appends must succeed, otherwise scriptname would
+			 * advertise more bytes than what was really stored.
+			 */
+			if (!chunk_istcat(params->p, sn) ||
+			    !chunk_istcat(params->p, fconn->app->index))
+				goto error;
+			params->scriptname = ist2(ptr, len + fconn->app->index.len);
 		}
 	}
 
@@ -2129,6 +2199,7 @@ static size_t fcgi_strm_send_stdin(struct fcgi_conn *fconn, struct fcgi_strm *fs
 	enum htx_blk_type type;
 	uint32_t size, extra_bytes;
 	size_t total = 0;
+	int send_empty_stdin_now = 0;
 
 	extra_bytes = 0;
 
@@ -2176,11 +2247,12 @@ static size_t fcgi_strm_send_stdin(struct fcgi_conn *fconn, struct fcgi_strm *fs
 	if (unlikely(size <= 0xFFFF && size == count && b_size(mbuf) == b_size(buf) &&
 		     htx_nbblks(htx) == 1 && type == HTX_BLK_DATA)) {
 		void *old_area = mbuf->area;
-		int eom = (htx->flags & HTX_FL_EOM);
 
 		 /* Last block of the message: Reserve the size for the empty stdin record */
-		if (eom)
+		if (blk->flags & HTX_BLK_FL_EOM) {
+			send_empty_stdin_now = 1;
 			extra_bytes = FCGI_RECORD_HEADER_SZ;
+		}
 
 		if (b_data(mbuf)) {
 			/* Too bad there are data left there. We're willing to memcpy/memmove
@@ -2215,9 +2287,7 @@ static size_t fcgi_strm_send_stdin(struct fcgi_conn *fconn, struct fcgi_strm *fs
 
 		htx = (struct htx *)buf->area;
 		htx_reset(htx);
-		if (eom)
-			goto empty_stdin;
-		goto end;
+		goto out;
 	}
 
   copy:
@@ -2254,8 +2324,10 @@ static size_t fcgi_strm_send_stdin(struct fcgi_conn *fconn, struct fcgi_strm *fs
 				TRACE_PROTO("sending stding data", FCGI_EV_TX_RECORD|FCGI_EV_TX_STDIN, fconn->conn, fstrm, htx, (size_t[]){size});
 				v = htx_get_blk_value(htx, blk);
 
-				if (htx_is_unique_blk(htx, blk) && (htx->flags & HTX_FL_EOM))
+				if (blk->flags & HTX_BLK_FL_EOM) {
+					send_empty_stdin_now = 1;
 					extra_bytes = FCGI_RECORD_HEADER_SZ; /* Last block of the message */
+				}
 
 				if (v.len > count) {
 					v.len = count;
@@ -2278,17 +2350,26 @@ static size_t fcgi_strm_send_stdin(struct fcgi_conn *fconn, struct fcgi_strm *fs
 				if (!v.len || !chunk_memcat(&outbuf, v.ptr, v.len)) {
 					if (outbuf.data == FCGI_RECORD_HEADER_SZ)
 						goto full;
+					send_empty_stdin_now = 0;
 					goto done;
 				}
 				if (v.len != size) {
 					total += v.len;
 					count -= v.len;
 					htx_cut_data_blk(htx, blk, v.len);
+					send_empty_stdin_now = 0;
 					goto done;
 				}
 				break;
 
 			default:
+				/* A block carrying the EOM flag (EOT or NOOP)
+				 * ends the message. Stop here and let the
+				 * caller handle it, to send the empty STDIN
+				 * record. Other blocks (trailers) are dropped.
+				 */
+				if (blk->flags & HTX_BLK_FL_EOM)
+					goto done;
 				break;
 		}
 		total += size;
@@ -2302,9 +2383,9 @@ static size_t fcgi_strm_send_stdin(struct fcgi_conn *fconn, struct fcgi_strm *fs
 	fcgi_set_record_size(outbuf.area, outbuf.data - FCGI_RECORD_HEADER_SZ);
 	b_add(mbuf, outbuf.data);
 
+  out:
 	/* Send the empty stding here to finish the message */
-	if (htx_is_empty(htx) && (htx->flags & HTX_FL_EOM)) {
-	  empty_stdin:
+	if (send_empty_stdin_now) {
 		TRACE_PROTO("sending FCGI STDIN record", FCGI_EV_TX_RECORD|FCGI_EV_TX_STDIN, fconn->conn, fstrm, htx);
 		if (!fcgi_strm_send_empty_stdin(fconn, fstrm)) {
 			/* bytes already reserved for this record. It should not fail */
@@ -2441,7 +2522,7 @@ static int fcgi_strm_handle_stderr(struct fcgi_conn *fconn, struct fcgi_strm *fs
 {
 	struct buffer *dbuf;
 	struct buffer tag;
-	size_t ret;
+	size_t ret, i;
 
 	TRACE_ENTER(FCGI_EV_RX_RECORD|FCGI_EV_RX_STDERR, fconn->conn, fstrm);
 	dbuf = &fconn->dbuf;
@@ -2461,6 +2542,11 @@ static int fcgi_strm_handle_stderr(struct fcgi_conn *fconn, struct fcgi_strm *fs
 		goto fail;
 	fconn->drl -= ret;
 	TRACE_PROTO("FCGI STDERR record rcvd", FCGI_EV_RX_RECORD|FCGI_EV_RX_STDERR, fconn->conn, fstrm, 0, (size_t[]){ret});
+
+	for (i = 0; i < ret; i++) {
+		if (iscntrl((unsigned char)trash.area[i]))
+			trash.area[i] = '.';
+	}
 
 	trash.area[ret]   = '\n';
 	trash.area[ret+1] = '\0';
@@ -3220,10 +3306,7 @@ static int fcgi_process(struct fcgi_conn *fconn)
 	    (!br_data(fconn->mbuf) && ((fconn->flags & FCGI_CF_MUX_BLOCK_ANY) || LIST_ISEMPTY(&fconn->send_list))))
 		fcgi_release_mbuf(fconn);
 
-	if (fconn->task) {
-		fconn->task->expire = tick_add(now_ms, (fconn->state == FCGI_CS_CLOSED ? fconn->shut_timeout : fconn->timeout));
-		task_queue(fconn->task);
-	}
+	fcgi_conn_update_timeout(fconn);
 
 	fcgi_send(fconn);
 	TRACE_LEAVE(FCGI_EV_FCONN_WAKE, conn);
@@ -3329,6 +3412,16 @@ struct task *fcgi_timeout_task(struct task *t, void *context, unsigned int state
 		if (!expired) {
 			HA_SPIN_UNLOCK(IDLE_CONNS_LOCK, &idle_conns[tid].idle_conns_lock);
 			TRACE_DEVEL("leaving (not expired)", FCGI_EV_FCONN_WAKE, fconn->conn);
+			return t;
+		}
+
+		if (!fcgi_conn_may_expire(fconn)) {
+			/* streams are still attached, they may be waiting for
+			 * the client, so the timeout is not ours to enforce.
+			 */
+			HA_SPIN_UNLOCK(IDLE_CONNS_LOCK, &idle_conns[tid].idle_conns_lock);
+			t->expire = TICK_ETERNITY;
+			TRACE_DEVEL("leaving (streams attached)", FCGI_EV_FCONN_WAKE, fconn->conn);
 			return t;
 		}
 
@@ -3587,9 +3680,8 @@ static size_t fcgi_strm_parse_response(struct fcgi_strm *fstrm, struct buffer *b
 			if (!(h1m->flags & H1_MF_XFER_LEN) && fstrm->state != FCGI_SS_ERROR &&
 			    (fstrm->flags & FCGI_SF_ES_RCVD) && b_data(&fstrm->rxbuf) == total) {
 				TRACE_DEVEL("end of data", FCGI_EV_RSP_DATA, fconn->conn, fstrm);
-				if (htx_is_empty(htx) && !htx_add_endof(htx, HTX_BLK_EOT))
+				if (!htx_set_eom(htx))
 					break;
-				htx->flags |= HTX_FL_EOM;
 				h1m->state = H1_MSG_DONE;
 				TRACE_USER("H1 response fully rcvd", FCGI_EV_RSP_DATA|FCGI_EV_RSP_EOM, fconn->conn, fstrm, htx);
 			}
@@ -3704,6 +3796,106 @@ static void fcgi_destroy(void *ctx)
 	}
 }
 
+/* Performs the idle/avail list management of a backend connection after one
+ * of its streams was destroyed. It is called from fcgi_detach(), and from
+ * fcgi_deferred_shut() for orphaned streams that were blocked at detach time.
+ * The connection must not be dead and its timeout must already have been
+ * refreshed. <sess> is the session owning the connection if it is private. It
+ * may be NULL if the session is already gone, in which case an idle private
+ * connection cannot be reused anymore and is destroyed.
+ *
+ * Returns 1 if the connection was moved to an idle list or destroyed, in which
+ * case the caller must not use <fconn> anymore. Otherwise 0 is returned.
+ */
+static int fcgi_may_idle_conn(struct fcgi_conn *fconn, struct session *sess)
+{
+	if ((fconn->flags & (FCGI_CF_EOS|FCGI_CF_ERR_PENDING|FCGI_CF_ERROR)) ||
+	    (fconn->state == FCGI_CS_CLOSED) ||
+	    !(fconn->flags & FCGI_CF_KEEP_CONN))
+		return 0;
+
+	if (fconn->conn->flags & CO_FL_PRIVATE) {
+		if (!sess) {
+			if (!eb_is_empty(&fconn->streams_by_id))
+				return 0;
+
+			/* The session is gone and the connection is idle, nobody can reuse it */
+			CALL_MUX_NO_RET(fconn->conn->mux, destroy(fconn));
+			TRACE_DEVEL("outgoing connection killed after its session", FCGI_EV_STRM_END);
+			return 1;
+		}
+
+		/* Add the connection in the session serverlist, if not already done */
+		session_add_conn(sess, fconn->conn);
+
+		if (eb_is_empty(&fconn->streams_by_id)) {
+			if (!LIST_INLIST(&fconn->conn->sess_el)) {
+				/* Session insertion above has failed and connection is idle, remove it. */
+				CALL_MUX_NO_RET(fconn->conn->mux, destroy(fconn));
+				TRACE_DEVEL("outgoing connection killed", FCGI_EV_STRM_END|FCGI_EV_FCONN_ERR);
+				return 1;
+			}
+
+			/* mark that the tasklet may lose its context to another thread and
+			 * that the handler needs to check it under the idle conns lock.
+			 */
+			HA_ATOMIC_OR(&fconn->wait_event.tasklet->state, TASK_F_USR1);
+			xprt_set_idle(fconn->conn, fconn->conn->xprt, fconn->conn->xprt_ctx);
+
+			/* Ensure session can keep a new idle connection. */
+			if (session_check_idle_conn(sess, fconn->conn) != 0) {
+				CALL_MUX_NO_RET(fconn->conn->mux, destroy(fconn));
+				TRACE_DEVEL("outgoing connection killed", FCGI_EV_STRM_END|FCGI_EV_FCONN_ERR);
+				return 1;
+			}
+
+			/* At this point, the connection is inserted into
+			 * session list and marked as idle, so it may already
+			 * have been purged from another thread.
+			 */
+			TRACE_DEVEL("private connection marked as idle", FCGI_EV_STRM_END, fconn->conn);
+			return 1;
+		}
+	}
+	else {
+		if (eb_is_empty(&fconn->streams_by_id)) {
+			/* If the connection is owned by the session, first remove it
+			 * from its list
+			 */
+			if (fconn->conn->owner) {
+				session_unown_conn(fconn->conn->owner, fconn->conn);
+				fconn->conn->owner = NULL;
+			}
+
+			/* mark that the tasklet may lose its context to another thread and
+			 * that the handler needs to check it under the idle conns lock.
+			 */
+			HA_ATOMIC_OR(&fconn->wait_event.tasklet->state, TASK_F_USR1);
+			xprt_set_idle(fconn->conn, fconn->conn->xprt, fconn->conn->xprt_ctx);
+
+			if (!srv_add_to_idle_list(objt_server(fconn->conn->target), fconn->conn, 1)) {
+				/* The server doesn't want it, let's kill the connection right away */
+				CALL_MUX_NO_RET(fconn->conn->mux, destroy(fconn));
+				TRACE_DEVEL("outgoing connection killed", FCGI_EV_STRM_END|FCGI_EV_FCONN_ERR);
+				return 1;
+			}
+			/* At this point, the connection has been added to the
+			 * server idle list, so another thread may already have
+			 * hijacked it, so we can't do anything with it.
+			 */
+			TRACE_DEVEL("reusable idle connection", FCGI_EV_STRM_END, fconn->conn);
+			return 1;
+		}
+		else if (!ceb_intree(&fconn->conn->hash_node.node) &&
+			 fcgi_avail_streams(fconn->conn) > 0 && objt_server(fconn->conn->target) &&
+			 !LIST_INLIST(&fconn->conn->sess_el)) {
+			srv_add_to_avail_list(__objt_server(fconn->conn->target), fconn->conn);
+		}
+	}
+
+	return 0;
+}
+
 /*
  * Detach the stream from the connection and possibly release the connection.
  */
@@ -3745,6 +3937,11 @@ static void fcgi_detach(struct sedesc *sd)
 	    (fstrm->flags & (FCGI_SF_BLK_MBUSY|FCGI_SF_BLK_MROOM)) &&
 	    (fstrm->subs || (fstrm->flags & (FCGI_SF_WANT_SHUTR|FCGI_SF_WANT_SHUTW)))) {
 		TRACE_DEVEL("leaving on stream blocked", FCGI_EV_STRM_END|FCGI_EV_FSTRM_BLK, fconn->conn, fstrm);
+		/* refresh the timeout if none was active, so that the last
+		 * leaving stream may arm it.
+		 */
+		if (fconn->task && !tick_isset(fconn->task->expire))
+			fcgi_conn_update_timeout(fconn);
 		return;
 	}
 
@@ -3756,93 +3953,23 @@ static void fcgi_detach(struct sedesc *sd)
 
 	fcgi_strm_destroy(fstrm);
 
-	if (!(fconn->flags & (FCGI_CF_EOS|FCGI_CF_ERR_PENDING|FCGI_CF_ERROR)) &&
-	    (fconn->flags & FCGI_CF_KEEP_CONN)) {
-		if (fconn->conn->flags & CO_FL_PRIVATE) {
-			/* Add the connection in the session serverlist, if not already done */
-			session_add_conn(sess, fconn->conn);
-
-			if (eb_is_empty(&fconn->streams_by_id)) {
-				if (!LIST_INLIST(&fconn->conn->sess_el)) {
-					/* Session insertion above has failed and connection is idle, remove it. */
-					CALL_MUX_NO_RET(fconn->conn->mux, destroy(fconn));
-					TRACE_DEVEL("outgoing connection killed", FCGI_EV_STRM_END|FCGI_EV_FCONN_ERR);
-					return;
-				}
-
-				/* mark that the tasklet may lose its context to another thread and
-				 * that the handler needs to check it under the idle conns lock.
-				 */
-				HA_ATOMIC_OR(&fconn->wait_event.tasklet->state, TASK_F_USR1);
-				xprt_set_idle(fconn->conn, fconn->conn->xprt, fconn->conn->xprt_ctx);
-
-				/* Ensure session can keep a new idle connection. */
-				if (session_check_idle_conn(sess, fconn->conn) != 0) {
-					CALL_MUX_NO_RET(fconn->conn->mux, destroy(fconn));
-					TRACE_DEVEL("outgoing connection killed", FCGI_EV_STRM_END|FCGI_EV_FCONN_ERR);
-					return;
-				}
-
-				/* At this point, the connection is inserted into
-				 * session list and marked as idle, so it may already
-				 * have been purged from another thread.
-				 */
-				TRACE_DEVEL("private connection marked as idle", FCGI_EV_STRM_END, fconn->conn);
-				return;
-			}
-		}
-		else {
-			if (eb_is_empty(&fconn->streams_by_id)) {
-				/* If the connection is owned by the session, first remove it
-				 * from its list
-				 */
-				if (fconn->conn->owner) {
-					session_unown_conn(fconn->conn->owner, fconn->conn);
-					fconn->conn->owner = NULL;
-				}
-
-				/* mark that the tasklet may lose its context to another thread and
-				 * that the handler needs to check it under the idle conns lock.
-				 */
-				HA_ATOMIC_OR(&fconn->wait_event.tasklet->state, TASK_F_USR1);
-				xprt_set_idle(fconn->conn, fconn->conn->xprt, fconn->conn->xprt_ctx);
-
-				if (!srv_add_to_idle_list(objt_server(fconn->conn->target), fconn->conn, 1)) {
-					/* The server doesn't want it, let's kill the connection right away */
-					CALL_MUX_NO_RET(fconn->conn->mux, destroy(fconn));
-					TRACE_DEVEL("outgoing connection killed", FCGI_EV_STRM_END|FCGI_EV_FCONN_ERR);
-					return;
-				}
-				/* At this point, the connection has been added to the
-				 * server idle list, so another thread may already have
-				 * hijacked it, so we can't do anything with it.
-				 */
-				TRACE_DEVEL("reusable idle connection", FCGI_EV_STRM_END, fconn->conn);
-				return;
-			}
-			else if (!ceb_intree(&fconn->conn->hash_node.node) &&
-				 fcgi_avail_streams(fconn->conn) > 0 && objt_server(fconn->conn->target) &&
-				 !LIST_INLIST(&fconn->conn->sess_el)) {
-				srv_add_to_avail_list(__objt_server(fconn->conn->target), fconn->conn);
-			}
-		}
-	}
-
-	/* We don't want to close right now unless we're removing the last
-	 * stream and the connection is in error.
+	/* Don't close unless the last stream is gone and either the
+	 * connection is in error, or it may not be kept alive
+	 * (fcgi_conn_is_dead() documents this).
 	 */
 	if (fcgi_conn_is_dead(fconn)) {
-		/* no more stream will come, kill it now */
 		TRACE_DEVEL("leaving, killing dead connection", FCGI_EV_STRM_END, fconn->conn);
 		fcgi_release(fconn);
+		return;
 	}
-	else if (fconn->task) {
-		fconn->task->expire = tick_add(now_ms, (fconn->state == FCGI_CS_CLOSED ? fconn->shut_timeout : fconn->timeout));
-		task_queue(fconn->task);
-		TRACE_DEVEL("leaving, refreshing connection's timeout", FCGI_EV_STRM_END, fconn->conn);
-	}
-	else
-		TRACE_DEVEL("leaving", FCGI_EV_STRM_END, fconn->conn);
+
+	/* A stream left, refresh the timeout if necessary. */
+	fcgi_conn_update_timeout(fconn);
+
+	if (fcgi_may_idle_conn(fconn, sess))
+		return;
+
+	TRACE_DEVEL("leaving", FCGI_EV_STRM_END, fconn->conn);
 }
 
 
@@ -3980,9 +4107,27 @@ struct task *fcgi_deferred_shut(struct task *t, void *ctx, unsigned int state)
 		LIST_DEL_INIT(&fstrm->send_list);
 
 		if (!fcgi_strm_sc(fstrm)) {
+			/* note: this frees the tasklet as well */
 			fcgi_strm_destroy(fstrm);
-			if (fcgi_conn_is_dead(fconn))
+			t = NULL;
+			if (fcgi_conn_is_dead(fconn)) {
 				fcgi_release(fconn);
+				goto end;
+			}
+
+			/* A stream left, refresh the timeout if necessary. */
+			fcgi_conn_update_timeout(fconn);
+
+			/* The stream was blocked in fcgi_detach() which left
+			 * before the connection could be made idle or available
+			 * again, let's do it now. The stream's session cannot be
+			 * used here because it may have been released in the
+			 * mean time. The connection owner is only reliable if the
+			 * connection is still attached to its session, because
+			 * session_free() only resets it in this case.
+			 */
+			if (fcgi_may_idle_conn(fconn, (LIST_INLIST(&fconn->conn->sess_el) ? fconn->conn->owner : NULL)))
+				goto end;
 		}
 	}
  end:
@@ -4162,7 +4307,8 @@ static size_t fcgi_snd_buf(struct stconn *sc, struct buffer *buf, size_t count, 
 		 * full. Otherwise, the request is invalid.
 		 */
 		sl = http_get_stline(htx);
-		if (!sl || (!(sl->flags & HTX_SL_F_CLEN) && !(htx->flags & HTX_FL_EOM))) {
+		blk = htx_get_tail_blk(htx);
+		if (!sl || (!(sl->flags & HTX_SL_F_CLEN) && !(blk->flags & HTX_BLK_FL_EOM))) {
 			htx->flags |= HTX_FL_PARSING_ERROR;
 			fcgi_strm_error(fstrm);
 			goto done;
@@ -4202,7 +4348,7 @@ static size_t fcgi_snd_buf(struct stconn *sc, struct buffer *buf, size_t count, 
 					if (!ret)
 						goto done;
 				}
-				if (htx_is_unique_blk(htx, blk) && (htx->flags & HTX_FL_EOM)) {
+				if (blk->flags & HTX_BLK_FL_EOM) {
 					TRACE_PROTO("sending FCGI STDIN record", FCGI_EV_TX_RECORD|FCGI_EV_TX_STDIN, fconn->conn, fstrm, htx);
 					ret = fcgi_strm_send_empty_stdin(fconn, fstrm);
 					if (!ret)
@@ -4223,7 +4369,13 @@ static size_t fcgi_snd_buf(struct stconn *sc, struct buffer *buf, size_t count, 
 				break;
 
 			case HTX_BLK_EOT:
-				if (htx_is_unique_blk(htx, blk) && (htx->flags & HTX_FL_EOM)) {
+			case HTX_BLK_NOOP:
+				/* Nothing is emitted for EOT and NOOP blocks
+				 * (trailers are not supported). But if it
+				 * carries the EOM flag, an empty STDIN record
+				 * is sent to signal the end of the request.
+				 */
+				if (blk->flags & HTX_BLK_FL_EOM) {
 					TRACE_PROTO("sending FCGI STDIN record", FCGI_EV_TX_RECORD|FCGI_EV_TX_STDIN, fconn->conn, fstrm, htx);
 					ret = fcgi_strm_send_empty_stdin(fconn, fstrm);
 					if (!ret)
@@ -4242,11 +4394,14 @@ static size_t fcgi_snd_buf(struct stconn *sc, struct buffer *buf, size_t count, 
 
   done:
 	if (fstrm->state >= FCGI_SS_HLOC) {
+		struct htx_ret htxret;
+
 		/* trim any possibly pending data after we close (extra CR-LF,
 		 * unprocessed trailers, abnormal extra data, ...)
 		 */
-		total += count;
-		count = 0;
+		htxret = htx_drain(htx, count);
+		total += htxret.ret;
+		count -= htxret.ret;
 	}
 
 	if (fstrm->state == FCGI_SS_ERROR) {

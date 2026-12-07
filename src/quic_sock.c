@@ -45,7 +45,6 @@
 #include <haproxy/session.h>
 #include <haproxy/task.h>
 #include <haproxy/trace.h>
-#include <haproxy/tools.h>
 #include <haproxy/trace.h>
 
 /* Log only first EACCES bind() error runtime occurrence. */
@@ -673,6 +672,18 @@ static void cmsg_set_gso(struct msghdr *msg, struct cmsghdr **cmsg,
 #endif
 }
 
+/* Returns true if <addr> may be explicitly set as source address for a
+ * datagram emitted through <l> listener socket. This is only useful if the
+ * socket is bound on a wildcard address, as the kernel is then free to select
+ * any local address, possibly not the one targeted by the peer. It is even
+ * prohibited on FreeBSD if the socket is bound on a specific address.
+ */
+static inline int quic_lstnr_may_set_src(const struct listener *l,
+                                         const struct sockaddr_storage *addr)
+{
+	return !is_addr(&l->rx.addr) && is_addr(addr);
+}
+
 /* Return 1 if the source address may be used, 0 if not. */
 static int qc_may_use_saddr(struct quic_conn *qc)
 {
@@ -681,13 +692,8 @@ static int qc_may_use_saddr(struct quic_conn *qc)
 	if (qc_test_fd(qc))
 		return 0;
 
-	/* Connection to a listener from here.
-	 * The source address may be used when using listener socket (fd=-1) if
-	 * possible. This is not useful if the listening socket is bound to
-	 * a specific address. It is even prohibited on FreeBSD.
-	 */
-	return (!is_addr(&qc->li->rx.addr) &&
-	        is_addr(&qc->local_addr));
+	/* Connection to a listener from here, using the listener socket (fd=-1). */
+	return quic_lstnr_may_set_src(qc->li, &qc->local_addr);
 }
 
 /* Send a datagram stored into <buf> buffer with <sz> as size. The caller must
@@ -809,6 +815,65 @@ int qc_snd_buf(struct quic_conn *qc, const struct buffer *buf, size_t sz,
 
 	if (ret != sz)
 		return 0;
+
+	return ret;
+}
+
+/* Send <len> bytes from <buf> as a single datagram through <l> listener socket
+ * to <dst> address. This is reserved to datagrams emitted without connection.
+ * <src> is the local address targeted by the peer, as retrieved on reception.
+ * It is used as datagram source address if possible (see
+ * quic_lstnr_may_set_src()), else the kernel selects it.
+ *
+ * Note that the listener socket is non-blocking. Contrary to qc_snd_buf(),
+ * there is no connection to retry the emission later if the socket buffer is
+ * full: the datagram is then lost, and a new one will only be emitted in
+ * response to a further packet from the peer.
+ *
+ * Returns the sendmsg() result.
+ */
+ssize_t quic_lstnr_sock_send(struct listener *l, const void *buf, size_t len,
+                             struct sockaddr_storage *src,
+                             struct sockaddr_storage *dst)
+{
+	ssize_t ret;
+	struct msghdr msg;
+	struct iovec vec;
+	struct cmsghdr *cmsg = NULL;
+
+	union {
+#ifdef IP_PKTINFO
+		char buf[CMSG_SPACE(sizeof(struct in_pktinfo))];
+#endif /* IP_PKTINFO */
+#ifdef IPV6_RECVPKTINFO
+		char buf6[CMSG_SPACE(sizeof(struct in6_pktinfo))];
+#endif /* IPV6_RECVPKTINFO */
+		char bufaddr[CMSG_SPACE(sizeof(struct in_addr))];
+		struct cmsghdr align;
+	} ancillary_data;
+
+	/* Must be zero-initialized for CMSG_NXTHDR(), see qc_snd_buf(). */
+	memset(&ancillary_data, 0, sizeof(ancillary_data));
+
+	vec.iov_base = (void *)buf;
+	vec.iov_len = len;
+
+	msg.msg_name = dst;
+	msg.msg_namelen = get_addr_len(dst);
+	msg.msg_iov = &vec;
+	msg.msg_iovlen = 1;
+	msg.msg_control = NULL;
+	msg.msg_controllen = 0;
+	msg.msg_flags = 0;
+
+	if (quic_lstnr_may_set_src(l, src)) {
+		msg.msg_control = ancillary_data.bufaddr;
+		cmsg_set_saddr(&msg, &cmsg, src);
+	}
+
+	do {
+		ret = sendmsg(l->rx.fd, &msg, 0);
+	} while (ret < 0 && errno == EINTR);
 
 	return ret;
 }
@@ -987,6 +1052,10 @@ void qc_alloc_fd(struct quic_conn *qc, const struct sockaddr_storage *src,
 void qc_release_fd(struct quic_conn *qc, int reinit)
 {
 	if (qc_test_fd(qc)) {
+		if (unlikely(fdtab[qc->fd].state & FD_HAS_PORT)) {
+			fdtab[qc->fd].owner = qc->sport_range;
+			_HA_ATOMIC_OR(&fdtab[qc->fd].state, FD_OWNER_PR);
+		}
 		fd_delete(qc->fd);
 		qc->fd = DEAD_FD_MAGIC;
 
@@ -1008,6 +1077,28 @@ void qc_want_recv(struct quic_conn *qc)
 /* per-thread accept queues */
 struct quic_accept_queue *quic_accept_queues;
 
+/* Closes <qc> whose handshake is complete but which cannot be accepted
+ * anymore.
+ */
+static void quic_accept_refuse_qc(struct quic_conn *qc)
+{
+	TRACE_STATE("refusing connection on unbound listener", QUIC_EV_CONN_CLOSE, qc);
+	quic_set_connection_close(qc, quic_err_transport(QC_ERR_CONNECTION_REFUSED));
+	tasklet_wakeup(qc->wait_event.tasklet);
+}
+
+/* Wakes up the accept tasklets of the threads with connections queued on <l>. */
+void quic_accept_wakeup(struct listener *l)
+{
+	const struct tgroup_info *tg = &ha_tgroup_info[rx_owner_tgid(&l->rx) - 1];
+	int i;
+
+	for (i = 0; i < tg->count; i++) {
+		if (!MT_LIST_ISEMPTY(&l->per_thr[i].quic_accept.conns))
+			tasklet_wakeup(quic_accept_queues[tg->base + i].tasklet);
+	}
+}
+
 /* Install <qc> on the queue ready to be accepted. The queue task is then woken
  * up.
  */
@@ -1021,9 +1112,15 @@ void quic_accept_push_qc(struct quic_conn *qc)
 	BUG_ON(qc->flags & QUIC_FL_CONN_ACCEPT_REGISTERED);
 
 	BUG_ON(MT_LIST_INLIST(&qc->accept_list));
-	HA_ATOMIC_INC(&l->rx.quic_curr_accept);
-
 	qc->flags |= QUIC_FL_CONN_ACCEPT_REGISTERED;
+
+	/* the listener was unbound meanwhile, e.g. by a soft-stop */
+	if (!(l->rx.flags & RX_F_BOUND)) {
+		quic_accept_refuse_qc(qc);
+		return;
+	}
+
+	HA_ATOMIC_INC(&l->rx.quic_curr_accept);
 	/* 1. insert the listener in the accept queue
 	 *
 	 * Use TRY_APPEND as there is a possible race even with INLIST if
@@ -1050,10 +1147,25 @@ struct task *quic_accept_run(struct task *t, void *ctx, unsigned int i)
 	struct quic_accept_queue *queue = &quic_accept_queues[tid];
 
 	MT_LIST_FOR_EACH_ENTRY_LOCKED(lthr, &queue->listeners, quic_accept.list, back) {
-		listener_accept(lthr->li);
+		if (!(lthr->li->rx.flags & RX_F_BOUND)) {
+			struct quic_conn *qc;
+
+			/* the listener was unbound, nothing can be accepted anymore */
+			while ((qc = MT_LIST_POP(&lthr->quic_accept.conns, struct quic_conn *, accept_list))) {
+				BUG_ON(lthr->li->rx.quic_curr_accept <= 0);
+				HA_ATOMIC_DEC(&lthr->li->rx.quic_curr_accept);
+				quic_accept_refuse_qc(qc);
+			}
+		}
+		else
+			listener_accept(lthr->li);
+
 		if (!MT_LIST_ISEMPTY(&lthr->quic_accept.conns)) {
-			/* entry is left in queue */
-			tasklet_wakeup((struct tasklet*)t);
+			/* entry is left in queue, retry only if the listener
+			 * can still accept, it is woken up on resume otherwise.
+			 */
+			if (lthr->li->state == LI_READY)
+				tasklet_wakeup((struct tasklet*)t);
 		}
 		else {
 			mt_list_unlock_self(&lthr->quic_accept.list);

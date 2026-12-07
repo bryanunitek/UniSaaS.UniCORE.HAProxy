@@ -27,6 +27,7 @@
 #include <haproxy/api.h>
 #include <haproxy/applet-t.h>
 #include <haproxy/counters.h>
+#include <haproxy/errors.h>
 #include <haproxy/freq_ctr.h>
 #include <haproxy/list.h>
 #include <haproxy/listener-t.h>
@@ -35,8 +36,8 @@
 #include <haproxy/ticks.h>
 #include <haproxy/thread.h>
 
-extern struct proxy *proxies_list;
-extern struct list proxies;
+extern struct list main_proxies;
+extern struct list all_proxies;
 extern struct ceb_root *used_proxy_id;  /* list of proxy IDs in use */
 extern unsigned int error_snapshot_id;  /* global ID assigned to each error then incremented */
 extern struct ceb_root *proxy_by_name;    /* tree of proxies sorted by name */
@@ -103,7 +104,9 @@ void free_server_rules(struct list *srules);
 int proxy_init_per_thr(struct proxy *px);
 int proxy_finalize(struct proxy *px, int *err_code);
 
-int be_check_for_deletion(const char *bename, struct proxy **pb, const char **pm);
+int be_check_for_deletion(const char *bename, enum pr_del_mode del_mode,
+                          struct proxy **pb, const char **pm);
+void be_unregister(struct proxy *px);
 
 /*
  * This function returns a string containing the type of the proxy in a format
@@ -136,6 +139,14 @@ static inline struct proxy *proxy_be_by_name(const char *name)
 static inline void proxy_index_id(struct proxy *px)
 {
 	ceb32_item_insert(&used_proxy_id, conf.uuid_node, uuid, px);
+}
+
+static inline void proxy_cancel_purge(struct proxy *px)
+{
+	if (px->flags & PR_FL_TO_PURGE) {
+		ha_notice("Backend '%s' purge cancelled.\n", px->id);
+		px->flags &= ~PR_FL_TO_PURGE;
+	}
 }
 
 /* this function initializes all timeouts for proxy p */
@@ -197,6 +208,45 @@ static inline void proxy_inc_fe_sess_ctr(struct listener *l, struct proxy *fe)
 		_HA_ATOMIC_INC(&l->counters->shared.tg[tgid - 1]->cum_sess);
 	COUNTERS_UPDATE_MAX(&fe->fe_counters.sps_max,
 			     update_freq_ctr(&fe->fe_counters._sess_per_sec, 1));
+}
+
+/* Returns the total number of sessions accepted by frontend <fe> over the
+ * current and last one-second periods, summed over all thread groups. Dividing
+ * it by the period gives the frontend-wide session rate.
+ */
+static inline ullong proxy_fe_sess_total(const struct proxy *fe)
+{
+	return COUNTERS_SHARED_TOTAL_ARG2(fe->fe_counters.shared.tg, sess_per_sec,
+	                                  freq_ctr_total, MS_TO_TICKS(1000), 0);
+}
+
+/* Returns the number of new sessions frontend <fe> may still accept while
+ * respecting its "rate-limit sessions" setting across all thread groups, or 0
+ * if the limit was reached. <fe>->fe_sps_lim must not be zero.
+ */
+static inline uint proxy_fe_sess_remain(const struct proxy *fe)
+{
+	uint avg = div64_32(proxy_fe_sess_total(fe), MS_TO_TICKS(1000));
+
+	return (avg < fe->fe_sps_lim) ? fe->fe_sps_lim - avg : 0;
+}
+
+/* Returns the wait time in ms before frontend <fe> may accept a new session
+ * while respecting its "rate-limit sessions" setting across all thread groups.
+ * It returns zero if it can accept immediately, otherwise at least one ms.
+ * <fe>->fe_sps_lim must not be zero.
+ */
+static inline uint proxy_fe_sess_delay(const struct proxy *fe)
+{
+	ullong total = proxy_fe_sess_total(fe);
+	ullong limit = (ullong)fe->fe_sps_lim * MS_TO_TICKS(1000);
+	uint wait;
+
+	if (total < limit)
+		return 0;
+
+	wait = div64_32(total - limit, fe->fe_sps_lim);
+	return MAX(wait, 1);
 }
 
 /* increase the number of cumulated HTTP sessions on the designated frontend.
@@ -312,6 +362,57 @@ static inline void increment_send_rate(uint64_t bytes, int splice)
 		_HA_ATOMIC_ADD(&th_ctx->spliced_out_bytes, bytes);
 	_HA_ATOMIC_ADD(&th_ctx->out_bytes, bytes);
 	update_freq_ctr(&th_ctx->out_32bps, (bytes + 16) / 32);
+}
+
+/* Append <px> at the end of the global list of visible proxies. */
+static inline void main_proxies_register(struct proxy *px)
+{
+	LIST_APPEND(&main_proxies, &px->el);
+}
+
+/* Returns first entry in main proxies list or NULL if empty. */
+static inline struct proxy *main_proxies_first(void)
+{
+	if (LIST_ISEMPTY(&main_proxies))
+		return NULL;
+	return LIST_ELEM(main_proxies.n, struct proxy *, el);
+}
+
+/* Returns first entry in main proxies list unless <px> is already set. This is
+ * useful when iterating over proxies with possible task yielding interruption.
+ */
+static inline struct proxy *main_proxies_cond_first(struct proxy *px)
+{
+	if (!px && !LIST_ISEMPTY(&main_proxies))
+		px = LIST_ELEM(main_proxies.n, struct proxy *, el);
+	return px;
+}
+
+/* Return next entry after <px> in main proxies list or NULL if reaching end of list. */
+static inline struct proxy *main_proxies_next(const struct proxy *px)
+{
+	if (px->el.n == &main_proxies)
+		return NULL;
+	return LIST_ELEM(px->el.n, struct proxy *, el);
+}
+
+static inline struct server *proxy_first_server(const struct proxy *px)
+{
+	return !LIST_ISEMPTY(&px->servers) ?
+	  LIST_NEXT(&px->servers, struct server *, el_px) : NULL;
+}
+
+static inline struct server *proxy_last_server(const struct proxy *px)
+{
+	return !LIST_ISEMPTY(&px->servers) ?
+	  LIST_PREV(&px->servers, struct server *, el_px) : NULL;
+}
+
+static inline struct server *proxy_next_server(const struct server *srv)
+{
+	if (srv->el_px.n == &srv->proxy->servers)
+		return NULL;
+	return LIST_ELEM(srv->el_px.n, struct server *, el_px);
 }
 
 #endif /* _HAPROXY_PROXY_H */

@@ -38,7 +38,6 @@
 #include <haproxy/sc_strm.h>
 #include <haproxy/stream.h>
 #include <haproxy/log.h>
-#include <haproxy/tools.h>
 #include <haproxy/version.h>
 
 
@@ -207,6 +206,12 @@ struct htx *smp_prefetch_htx(struct sample *smp, struct channel *chn, struct che
 	BUG_ON(check && (s || chn));
 	if (!s || !chn) {
 		if (check) {
+			/* The check input buffer only contains an HTX message for
+			 * an HTTP check.
+			 */
+			if (!IS_HTX_SC(check->sc))
+				return NULL;
+
 			htx = htxbuf(&check->bi);
 
 			/* Analyse not yet started */
@@ -267,6 +272,8 @@ struct htx *smp_prefetch_htx(struct sample *smp, struct channel *chn, struct che
 			b_slow_realign(buf, trash.area, 0);
 
 		h1m_init_req(&h1m);
+		/* pseudo-headers must not be turned into regular headers */
+		h1m.flags |= H1_MF_NO_PHDR;
 		ret = h1_headers_to_hdr_list(b_head(buf), b_stop(buf),
 					     hdrs, sizeof(hdrs)/sizeof(hdrs[0]), &h1m, &h1sl);
 		if (ret <= 0) {
@@ -553,7 +560,7 @@ static int smp_fetch_hdrs(const struct arg *args, struct sample *smp, const char
 			struct ist n = htx_get_blk_name(htx, blk);
 			struct ist v = htx_get_blk_value(htx, blk);
 
-			if (!h1_format_htx_hdr(n, v, temp))
+			if (!h1_format_htx_hdr(n, v, temp, NULL))
 				return 0;
 		}
 		else if (type == HTX_BLK_EOH) {
@@ -663,7 +670,9 @@ static int smp_fetch_body(const struct arg *args, struct sample *smp, const char
 	if (!htx)
 		return 0;
 
-	if ((htx->flags & (HTX_FL_FRAGMENTED|HTX_FL_UNORDERED)) || htx_space_wraps(htx))
+	/* Only defrag if there is a payload */
+	if (htx_get_tail_type(htx) >= HTX_BLK_DATA &&
+	    ((htx->flags & (HTX_FL_FRAGMENTED|HTX_FL_UNORDERED)) || htx_space_wraps(htx)))
 		htx_defrag(htx, NULL, 0);
 
 	for (pos = htx_get_first(htx); pos != -1; pos = htx_get_next(htx, pos)) {
@@ -679,8 +688,11 @@ static int smp_fetch_body(const struct arg *args, struct sample *smp, const char
 				/* More than one DATA block we must use a trash */
 				if (!chk) {
 					smp->flags &= ~SMP_F_CONST;
-					chk = get_trash_chunk_sz(htx->data);
-					if (!chunk_istcat(chk, body))
+					/* <chn> is NULL in the health-check context,
+					 * where the message comes from <check->bi>
+					 */
+					chk = get_best_trash_chunk((chn ? &chn->buf : &check->bi), htx->data);
+					if (!chk || !chunk_istcat(chk, body))
 						return 0;
 				}
 				if (!chunk_istcat(chk, htx_get_blk_value(htx, blk)))
@@ -1464,10 +1476,11 @@ static int smp_fetch_http_auth_bearer(const struct arg *args, struct sample *smp
 
 		ctx.blk = NULL;
 		if (http_find_header(htx, hdr_name, &ctx, 0)) {
+			struct ist value = ctx.value;
 			struct ist type = istsplit(&ctx.value, ' ');
 
 			/* no space was found or the space is the first character or no "Bearer" method */
-			if (!istlen(type) || istlen(type) == istlen(ctx.value) || !isteqi(type, ist("Bearer")))
+			if (!istlen(type) || istlen(type) == istlen(value) || !isteqi(type, ist("Bearer")))
 				return 0;
 
 			/* There must be "at least" one space character between
@@ -1477,6 +1490,8 @@ static int smp_fetch_http_auth_bearer(const struct arg *args, struct sample *smp
 			ctx.value = istskip(ctx.value, ' ');
 			chunk_initlen(&bearer_val, istptr(ctx.value), 0, istlen(ctx.value));
 		}
+		else
+			return 0;
 	}
 	else {
 		txn = smp->strm->txn.http;
@@ -1832,6 +1847,7 @@ static int smp_fetch_cookie_cnt(const struct arg *args, struct sample *smp, cons
 	char *val_beg, *val_end;
 	char *cook = NULL;
 	size_t cook_l = 0;
+	int is_req = !(check || (chn && chn->flags & CF_ISRESP));
 	int cnt;
 
 	if (args->type == ARGT_STR){
@@ -1842,7 +1858,7 @@ static int smp_fetch_cookie_cnt(const struct arg *args, struct sample *smp, cons
 	if (!htx)
 		return 0;
 
-	hdr = (!(check || (chn && chn->flags & CF_ISRESP)) ? ist("Cookie") : ist("Set-Cookie"));
+	hdr = (is_req ? ist("Cookie") : ist("Set-Cookie"));
 
 	val_end = val_beg = NULL;
 	ctx.blk = NULL;
@@ -1868,6 +1884,11 @@ static int smp_fetch_cookie_cnt(const struct arg *args, struct sample *smp, cons
 							    &smp->data.u.str.area,
 							    &smp->data.u.str.data))) {
 			cnt++;
+			if (!is_req) {
+				/* there's a single cookie per set-cookie header */
+				val_beg = NULL;
+				break;
+			}
 		}
 	}
 
@@ -1974,6 +1995,7 @@ static int smp_fetch_param(char delim, const char *name, int name_len, const str
 	struct buffer *temp;
 	const char **chunks = (const char **)smp->ctx.a;
 
+  next_param:
 	if (!http_find_next_url_param(chunks, name, name_len,
 	                         &vstart, &vend, delim, insensitive))
 		return 0;
@@ -2009,6 +2031,10 @@ static int smp_fetch_param(char delim, const char *name, int name_len, const str
 		chunks[1] = chunks[3];
 		chunks[2] = NULL;
 	}
+
+	/* a string sample cannot contain a \0 */
+	if (memchr(smp->data.u.str.area, 0, smp->data.u.str.data))
+		goto next_param;
 
 	if (chunks[0] < chunks[1])
 		smp->flags |= SMP_F_NOT_LAST;
@@ -2109,7 +2135,9 @@ static int smp_fetch_body_param(const struct arg *args, struct sample *smp, cons
 		if (!htx)
 			return 0;
 
-		if ((htx->flags & (HTX_FL_FRAGMENTED|HTX_FL_UNORDERED)) || htx_space_wraps(htx))
+		/* Only defrag if there is a payload */
+		if (htx_get_tail_type(htx) >= HTX_BLK_DATA &&
+		    ((htx->flags & (HTX_FL_FRAGMENTED|HTX_FL_UNORDERED)) || htx_space_wraps(htx)))
 			htx_defrag(htx, NULL, 0);
 
 		for (pos = htx_get_first(htx); pos != -1; pos = htx_get_next(htx, pos)) {
@@ -2122,8 +2150,8 @@ static int smp_fetch_body_param(const struct arg *args, struct sample *smp, cons
 				if (isttest(body)) {
 					/* More than one DATA block we must use a trash */
 					if (!chk) {
-						chk = get_trash_chunk_sz(htx->data);
-						if (!chunk_istcat(chk, body))
+						chk = get_best_trash_chunk(&chn->buf, htx->data);
+						if (!chk || !chunk_istcat(chk, body))
 							break;
 					}
 					if (!chunk_istcat(chk, htx_get_blk_value(htx, blk)))
@@ -2277,6 +2305,23 @@ int val_hdr(struct arg *arg, char **err_msg)
 	return 1;
 }
 
+/* This function is used to validate the argument passed to the
+ * "capture.req.hdr" and "capture.res.hdr" fetch keywords. The capture
+ * identifier is used as an index in the stream's captures array, so it must not
+ * be negative. It is assumed that the type is already the correct one. Returns
+ * 0 on error, non-zero if OK. If <err_msg> is not NULL, it will be filled with a
+ * pointer to an error message in case of error, that the caller is responsible
+ * for freeing. The initial location must either be freeable or NULL.
+ */
+static int val_cap_id(struct arg *arg, char **err_msg)
+{
+	if (arg && arg[0].type == ARGT_SINT && arg[0].data.sint < 0) {
+		memprintf(err_msg, "capture identifier must be >= 0");
+		return 0;
+	}
+	return 1;
+}
+
 int val_query(struct arg *args, char **err_msg)
 {
 	int val = 0;
@@ -2303,26 +2348,67 @@ int val_query(struct arg *args, char **err_msg)
 	return 1;
 
 }
+/* Returns the HTTP hardening conditions met ("found") or rules enforced
+ * ("fixed") on the frontend ("fs.") or backend ("bs.") mux stream, as a mask
+ * of HTTP_HRD_* flags. The sample fetch fails if the mux doesn't support HTTP
+ * hardening.
+ */
+static int smp_fetch_hdng(const struct arg *args, struct sample *smp, const char *kw, void *private)
+{
+	enum mux_sctl_type sctl;
+	struct connection *conn;
+	struct stconn *sc;
+	uint32_t mask = 0;
+
+	if (!smp->strm)
+		return 0;
+
+	/* kw is either "{f,b}s.hdng.found" or "{f,b}s.hdng.fixed" */
+	sctl = (kw[9] == 'o') ? MUX_SCTL_GET_HDNG_FOUND : MUX_SCTL_GET_HDNG_FIXED;
+	sc = (kw[0] == 'f' ? smp->strm->scf : smp->strm->scb);
+	conn = sc_conn(sc);
+
+	if (!conn)
+		return 0;
+
+	/* a missing mux is necessarily on the backend, and may arrive later */
+	if (!conn->mux) {
+		smp->flags |= SMP_F_MAY_CHANGE;
+		return 0;
+	}
+
+	if (!conn->mux->sctl || conn->mux->sctl(sc, sctl, &mask) == -1)
+		return 0;
+
+	smp->flags = SMP_F_VOL_TEST;
+	smp->data.type = SMP_T_SINT;
+	smp->data.u.sint = mask;
+	return 1;
+}
+
 /************************************************************************/
 /*      All supported sample fetch keywords must be declared here.      */
 /************************************************************************/
 
 /* Note: must not be declared <const> as its list will be overwritten */
 static struct sample_fetch_kw_list sample_fetch_keywords = {ILH, {
-	{ "base",               smp_fetch_base,               0,                NULL,   SMP_T_STR,  SMP_USE_HRQHV },
-	{ "base32",             smp_fetch_base32,             0,                NULL,   SMP_T_SINT, SMP_USE_HRQHV },
-	{ "base32+src",         smp_fetch_base32_src,         0,                NULL,   SMP_T_BIN,  SMP_USE_HRQHV },
-	{ "baseq",              smp_fetch_base,               0,                NULL,   SMP_T_STR,  SMP_USE_HRQHV },
+	{ "base",               smp_fetch_base,               0,                NULL,   SMP_T_STR,  SMP_USE_HRQHV | SMP_USE__MAY_ALIAS },
+	{ "base32",             smp_fetch_base32,             0,                NULL,   SMP_T_SINT, SMP_USE_HRQHV | SMP_USE__MAY_ALIAS },
+	{ "base32+src",         smp_fetch_base32_src,         0,                NULL,   SMP_T_BIN,  SMP_USE_HRQHV | SMP_USE__MAY_ALIAS },
+	{ "baseq",              smp_fetch_base,               0,                NULL,   SMP_T_STR,  SMP_USE_HRQHV | SMP_USE__MAY_ALIAS },
+
+	{ "bs.hdng.fixed",      smp_fetch_hdng,               0,                NULL,   SMP_T_SINT, SMP_USE_L5SRV },
+	{ "bs.hdng.found",      smp_fetch_hdng,               0,                NULL,   SMP_T_SINT, SMP_USE_L5SRV },
 
 	/* capture are allocated and are permanent in the stream */
-	{ "capture.req.hdr",    smp_fetch_capture_req_hdr,    ARG1(1,SINT),     NULL,   SMP_T_STR,  SMP_USE_HRQHP },
+	{ "capture.req.hdr",    smp_fetch_capture_req_hdr,    ARG1(1,SINT),     val_cap_id, SMP_T_STR,  SMP_USE_HRQHP },
 
 	/* retrieve these captures from the HTTP logs */
 	{ "capture.req.method", smp_fetch_capture_req_method, 0,                NULL,   SMP_T_STR,  SMP_USE_HRQHP },
-	{ "capture.req.uri",    smp_fetch_capture_req_uri,    0,                NULL,   SMP_T_STR,  SMP_USE_HRQHP },
+	{ "capture.req.uri",    smp_fetch_capture_req_uri,    0,                NULL,   SMP_T_STR,  SMP_USE_HRQHP | SMP_USE__MAY_ALIAS },
 	{ "capture.req.ver",    smp_fetch_capture_req_ver,    0,                NULL,   SMP_T_STR,  SMP_USE_HRQHP },
 
-	{ "capture.res.hdr",    smp_fetch_capture_res_hdr,    ARG1(1,SINT),     NULL,   SMP_T_STR,  SMP_USE_HRSHP },
+	{ "capture.res.hdr",    smp_fetch_capture_res_hdr,    ARG1(1,SINT),     val_cap_id, SMP_T_STR,  SMP_USE_HRSHP },
 	{ "capture.res.ver",    smp_fetch_capture_res_ver,    0,                NULL,   SMP_T_STR,  SMP_USE_HRQHP },
 
 	/* cookie is valid in both directions (eg: for "stick ...") but cook*
@@ -2333,6 +2419,9 @@ static struct sample_fetch_kw_list sample_fetch_keywords = {ILH, {
 	{ "cookie",             smp_fetch_chn_cookie,         ARG1(0,STR),      NULL,    SMP_T_STR,  SMP_USE_HRQHV|SMP_USE_HRSHV },
 	{ "cook_cnt",           smp_fetch_cookie_cnt,         ARG1(0,STR),      NULL,    SMP_T_SINT, SMP_USE_HRQHV },
 	{ "cook_val",           smp_fetch_cookie_val,         ARG1(0,STR),      NULL,    SMP_T_SINT, SMP_USE_HRQHV },
+
+	{ "fs.hdng.fixed",      smp_fetch_hdng,               0,                NULL,    SMP_T_SINT, SMP_USE_L5CLI },
+	{ "fs.hdng.found",      smp_fetch_hdng,               0,                NULL,    SMP_T_SINT, SMP_USE_L5CLI },
 
 	/* hdr is valid in both directions (eg: for "stick ...") but hdr_* are
 	 * only here to match the ACL's name, are request-only and are used for
@@ -2351,9 +2440,9 @@ static struct sample_fetch_kw_list sample_fetch_keywords = {ILH, {
 	{ "http_auth_group",    smp_fetch_http_auth_grp,      ARG1(1,USR),      NULL,    SMP_T_STR,  SMP_USE_HRQHV },
 	{ "http_first_req",     smp_fetch_http_first_req,     0,                NULL,    SMP_T_BOOL, SMP_USE_HRQHP },
 	{ "method",             smp_fetch_meth,               0,                NULL,    SMP_T_METH, SMP_USE_HRQHP },
-	{ "path",               smp_fetch_path,               0,                NULL,    SMP_T_STR,  SMP_USE_HRQHV },
-	{ "pathq",              smp_fetch_path,               0,                NULL,    SMP_T_STR,  SMP_USE_HRQHV },
-	{ "query",              smp_fetch_query,              ARG1(0,STR), val_query,    SMP_T_STR,  SMP_USE_HRQHV },
+	{ "path",               smp_fetch_path,               0,                NULL,    SMP_T_STR,  SMP_USE_HRQHV | SMP_USE__MAY_ALIAS },
+	{ "pathq",              smp_fetch_path,               0,                NULL,    SMP_T_STR,  SMP_USE_HRQHV | SMP_USE__MAY_ALIAS },
+	{ "query",              smp_fetch_query,              ARG1(0,STR), val_query,    SMP_T_STR,  SMP_USE_HRQHV | SMP_USE__MAY_ALIAS },
 
 	/* HTTP protocol on the request path */
 	{ "req.proto_http",     smp_fetch_proto_http,         0,                NULL,    SMP_T_BOOL, SMP_USE_HRQHP },
@@ -2366,7 +2455,7 @@ static struct sample_fetch_kw_list sample_fetch_keywords = {ILH, {
 	{ "req.body",           smp_fetch_body,               0,                NULL,    SMP_T_BIN,  SMP_USE_HRQHV },
 	{ "req.body_len",       smp_fetch_body_len,           0,                NULL,    SMP_T_SINT, SMP_USE_HRQHV },
 	{ "req.body_size",      smp_fetch_body_size,          0,                NULL,    SMP_T_SINT, SMP_USE_HRQHV },
-	{ "req.body_param",     smp_fetch_body_param,         ARG2(0,STR,STR),  NULL,    SMP_T_BIN,  SMP_USE_HRQHV },
+	{ "req.body_param",     smp_fetch_body_param,         ARG2(0,STR,STR),  NULL,    SMP_T_BIN,  SMP_USE_HRQHV | SMP_USE__MAY_ALIAS },
 
 	{ "req.hdrs",           smp_fetch_hdrs,               0,                NULL,    SMP_T_BIN,  SMP_USE_HRQHV },
 	{ "req.hdrs_bin",       smp_fetch_hdrs_bin,           0,                NULL,    SMP_T_BIN,  SMP_USE_HRQHV },
@@ -2426,14 +2515,14 @@ static struct sample_fetch_kw_list sample_fetch_keywords = {ILH, {
 	{ "status",             smp_fetch_stcode,             0,                NULL,    SMP_T_SINT, SMP_USE_HRSHP },
 	{ "txn.status",         smp_fetch_srv_status,         0,                NULL,    SMP_T_SINT, SMP_USE_HRSHP },
 	{ "unique-id",          smp_fetch_uniqueid,           0,                NULL,    SMP_T_STR,  SMP_SRC_L4SRV },
-	{ "url",                smp_fetch_url,                0,                NULL,    SMP_T_STR,  SMP_USE_HRQHV },
-	{ "url32",              smp_fetch_url32,              0,                NULL,    SMP_T_SINT, SMP_USE_HRQHV },
-	{ "url32+src",          smp_fetch_url32_src,          0,                NULL,    SMP_T_BIN,  SMP_USE_HRQHV },
+	{ "url",                smp_fetch_url,                0,                NULL,    SMP_T_STR,  SMP_USE_HRQHV | SMP_USE__MAY_ALIAS },
+	{ "url32",              smp_fetch_url32,              0,                NULL,    SMP_T_SINT, SMP_USE_HRQHV | SMP_USE__MAY_ALIAS },
+	{ "url32+src",          smp_fetch_url32_src,          0,                NULL,    SMP_T_BIN,  SMP_USE_HRQHV | SMP_USE__MAY_ALIAS },
 	{ "url_ip",             smp_fetch_url_ip,             0,                NULL,    SMP_T_IPV4, SMP_USE_HRQHV },
 	{ "url_port",           smp_fetch_url_port,           0,                NULL,    SMP_T_SINT, SMP_USE_HRQHV },
-	{ "url_param",          smp_fetch_url_param,          ARG3(0,STR,STR,STR),  NULL,    SMP_T_STR,  SMP_USE_HRQHV },
-	{ "urlp",               smp_fetch_url_param,          ARG3(0,STR,STR,STR),  NULL,    SMP_T_STR,  SMP_USE_HRQHV },
-	{ "urlp_val",           smp_fetch_url_param_val,      ARG3(0,STR,STR,STR),  NULL,    SMP_T_SINT, SMP_USE_HRQHV },
+	{ "url_param",          smp_fetch_url_param,          ARG3(0,STR,STR,STR),  NULL,    SMP_T_STR,  SMP_USE_HRQHV | SMP_USE__MAY_ALIAS },
+	{ "urlp",               smp_fetch_url_param,          ARG3(0,STR,STR,STR),  NULL,    SMP_T_STR,  SMP_USE_HRQHV | SMP_USE__MAY_ALIAS },
+	{ "urlp_val",           smp_fetch_url_param_val,      ARG3(0,STR,STR,STR),  NULL,    SMP_T_SINT, SMP_USE_HRQHV | SMP_USE__MAY_ALIAS },
 
 	{ /* END */ },
 }};

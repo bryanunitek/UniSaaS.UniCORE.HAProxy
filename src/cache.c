@@ -34,16 +34,28 @@
 #include <haproxy/shctx.h>
 #include <haproxy/stconn.h>
 #include <haproxy/stream.h>
-#include <haproxy/tools.h>
 #include <haproxy/xxhash.h>
 
 #define CACHE_FLT_F_IMPLICIT_DECL  0x00000001 /* The cache filtre was implicitly declared (ie without
 					       * the filter keyword) */
 #define CACHE_FLT_INIT             0x00000002 /* Whether the cache name was freed. */
 
+/* Flags for cached entries. */
+#define CACHE_EF_COMPLETE          0x00000001 /* fully written and valid */
+#define CACHE_EF_STRIPPED          0x00000002 /* entry stripped, only early hints data remains */
+
+/* Flags for configuration. */
+#define CACHE_CF_VARY_PROCESSING   0x00000001 /* manage Vary header (disabled by default) */
+#define CACHE_CF_EARLY_HINTS       0x00000002 /* enable HTTP 103 Early Hints (disabled by default) */
+#define CACHE_CF_EARLY_HINTS_ONLY  0x00000004 /* skip body storage; implies CACHE_CF_EARLY_HINTS */
+
+/* Soft cap on the number of cache blocks that may be held by hints entries. */
+#define CACHE_HINTS_CAP(cache)     ((cache)->maxblocks * (cache)->early_hints_ratio / 100)
+
 static uint64_t cache_hash_seed = 0;
 
 const char *cache_store_flt_id = "cache store filter";
+const char *cache_store_filter_cls_name = "cache-store";
 
 extern struct applet http_cache_applet;
 
@@ -60,11 +72,15 @@ struct cache_tree {
 struct cache {
 	struct cache_tree trees[CACHE_TREE_NUM];
 	struct list list;        /* cache linked list */
+	struct list full_lru;    /* LRU list of full entries */
+	struct list hints_lru;   /* LRU list of hints entries */
+	unsigned int hints_blocks;  /* sum of block counts of hints entries */
 	unsigned int maxage;     /* max-age */
 	unsigned int maxblocks;
 	unsigned int maxobjsz;   /* max-object-size (in bytes) */
 	unsigned int max_secondary_entries;  /* maximum number of secondary entries with the same primary hash */
-	uint8_t vary_processing_enabled;     /* boolean : manage Vary header (disabled by default) */
+	uint8_t flags;           /* configuration flags, see CACHE_CF_* */
+	uint8_t early_hints_ratio;           /* percentage of cache reserved for hints entries (1..99) */
 	char id[33];             /* cache name */
 };
 
@@ -191,7 +207,7 @@ struct cache_st {
 #define DEFAULT_MAX_SECONDARY_ENTRY 10
 
 struct cache_entry {
-	unsigned int complete;    /* An entry won't be valid until complete is not null. */
+	unsigned int flags;       /* Cache entry flags. See CACHE_EF_* */
 	unsigned int latest_validation;     /* latest validation date */
 	unsigned int expire;      /* expiration date (wall clock time) */
 	unsigned int age;         /* Origin server "Age" header value */
@@ -202,6 +218,7 @@ struct cache_entry {
 	char hash[20];
 
 	struct list cleanup_list;/* List used between the cache_free_blocks and cache_reserve_finish calls */
+	struct list lru;         /* Link in the cache's full_lru or hints_lru */
 
 	char secondary_key[HTTP_CACHE_SEC_KEY_LEN];  /* Optional secondary key. */
 	unsigned int secondary_key_signature;  /* Bitfield of the HTTP headers that should be used
@@ -225,6 +242,9 @@ struct cache_entry {
 #define CACHE_BLOCKSIZE 1024
 #define CACHE_ENTRY_MAX_AGE 2147483648U
 
+/* Maximum size of a single Link header value for hint extraction. */
+#define CACHE_MAX_HINT_LINK_VAL 1024
+
 static struct list caches = LIST_HEAD_INIT(caches);
 static struct list caches_config = LIST_HEAD_INIT(caches_config); /* cache config to init */
 static struct cache *tmp_cache_config = NULL;
@@ -237,11 +257,11 @@ static inline void release_entry_locked(struct cache_tree *cache, struct cache_e
 static inline void release_entry_unlocked(struct cache_tree *cache, struct cache_entry *entry);
 
 /*
- * Find a cache_entry in the <cache>'s tree that has the hash <hash>.
- * If <delete_expired> is 0 then the entry is left untouched if it is found but
- * is already expired, and NULL is returned. Otherwise, the expired entry is
- * removed from the tree and NULL is returned.
- * Returns a valid (not expired) cache_tree pointer.
+ * Find a cache_entry in <cache_tree> that has the hash <hash>. If
+ * <delete_expired> is non-zero and the entry is expired, it is removed from
+ * the tree and NULL is returned. Otherwise the entry is returned as-is,
+ * including expired entries when <delete_expired> is 0 - the caller is then
+ * responsible for inspecting entry->expire.
  * The returned entry is not retained, it should be explicitly retained only
  * when necessary.
  *
@@ -263,12 +283,11 @@ struct cache_entry *get_entry(struct cache_tree *cache_tree, char *hash, int del
 	if (memcmp(entry->hash, hash, sizeof(entry->hash)))
 		return NULL;
 
-	if (entry->expire > date.tv_sec) {
-		return entry;
-	} else if (delete_expired) {
+	if (delete_expired && entry->expire <= date.tv_sec) {
 		release_entry_locked(cache_tree, entry);
+		return NULL;
 	}
-	return NULL;
+	return entry;
 }
 
 /*
@@ -361,6 +380,23 @@ static int secondary_key_cmp(const char *ref_key, const char *new_key)
 }
 
 /*
+ * Compare the secondary key <key> of a request to the one of <entry>. The
+ * request's key must be complete, i.e. built for all the supported headers.
+ * The variants of a resource may vary on different headers, so the request's
+ * key is first reduced to the headers of the entry's signature, exactly as it
+ * was done for the request which created the entry.
+ * Returns 0 if the keys are alike.
+ */
+static int secondary_key_entry_cmp(const struct cache_entry *entry, const char *key)
+{
+	char reduced_key[HTTP_CACHE_SEC_KEY_LEN];
+
+	memcpy(reduced_key, key, HTTP_CACHE_SEC_KEY_LEN);
+	http_request_reduce_secondary_key(entry->secondary_key_signature, reduced_key);
+	return secondary_key_cmp(entry->secondary_key, reduced_key);
+}
+
+/*
  * There can be multiple entries with the same primary key in the ebtree so in
  * order to get the proper one out of the list, we use a secondary_key.
  * This function simply iterates over all the entries with the same primary_key
@@ -381,7 +417,7 @@ struct cache_entry *get_secondary_entry(struct cache_tree *cache, struct cache_e
 	if (!entry->secondary_key_signature)
 		return NULL;
 
-	while (entry && secondary_key_cmp(entry->secondary_key, secondary_key) != 0) {
+	while (entry && secondary_key_entry_cmp(entry, secondary_key) != 0) {
 		node = eb32_next_dup(node);
 
 		/* Make the best use of this iteration and clear expired entries
@@ -459,8 +495,11 @@ static unsigned int clear_expired_duplicates(struct cache_tree *cache, struct eb
  * duplicate entries (vary), it then checks that the number of entries did not
  * reach the max number of secondary entries. If this entry should not have been
  * created, remove it.
- * In the regular case (unique entries), this function does not do more than a
- * simple insert. In case of secondary entries, it will at most cost an
+ * In the regular case (unique entries), this function inserts the entry in the
+ * tree and checks if a previous entry already existed (which might happen
+ * because the key is only 32bits long and collisions are possible). In such a
+ * case the new entry is removed.
+ * In case of secondary entries, it will at most cost an
  * insertion+max_sec_entries time checks and entry deletion.
  * Returns the newly inserted node in case of success, NULL otherwise.
  *
@@ -479,14 +518,32 @@ static struct eb32_node *insert_entry(struct cache *cache, struct cache_tree *tr
 
 	/* We should not have multiple entries with the same primary key unless
 	 * the entry has a non null vary signature. */
-	if (!new_entry->secondary_key_signature)
-		return node;
-
 	prev = eb32_prev_dup(node);
 	if (prev != NULL) {
+
+		/* We are either in a standard "Vary" case where secondary
+		 * entries are expected, or we had a collision in the 32 first
+		 * bits of the hash, in which case we want the newly inserted
+		 * entry to be deleted.
+		 */
+		entry = container_of(prev, struct cache_entry, eb);
+		if (memcmp(entry->hash, new_entry->hash, sizeof(entry->hash)) != 0 ||
+		    !new_entry->secondary_key_signature) {
+			/* Collision on the first 4 bytes of the hash or
+			 * unexpected secondary entry, destroy new entry.
+			 * The 'secondary_key_signature' must be reset otherwise
+			 * while trying to delete en entry in 'delete_entry' we
+			 * will try to decrement the secondary_entries_count of
+			 * the same tree line while it was never actually
+			 * incremented for this entry.
+			 */
+			new_entry->secondary_key_signature = 0;
+			release_entry_locked(tree, new_entry);
+			return NULL;
+		}
+
 		/* The last entry of a duplicate list should contain the current
 		 * number of entries in the list. */
-		entry = container_of(prev, struct cache_entry, eb);
 		entry_count = entry->secondary_entries_count;
 		last_clear_ts = entry->last_clear_ts;
 
@@ -574,7 +631,44 @@ static inline struct shared_block *block_ptr(struct cache_entry *entry)
 	return (struct shared_block *)((unsigned char *)entry - offsetof(struct shared_block, data));
 }
 
+/*
+ * Reattach a row that the cache had detached for reading or writing, and
+ * ensure the corresponding entry is at the tail of its appropriate LRU. If
+ * the entry is not yet in any LRU and is complete, it is inserted; otherwise
+ * it is moved to the tail. LRU bookkeeping is skipped when the cache has
+ * early-hints disabled. Must be called under shctx wrlock.
+ */
+static inline void cache_row_reattach(struct cache *cache, struct shared_block *first)
+{
+	struct cache_entry *entry = (struct cache_entry *)first->data;
 
+	if ((cache->flags & CACHE_CF_EARLY_HINTS) &&
+	    (LIST_INLIST(&entry->lru) || (entry->flags & CACHE_EF_COMPLETE))) {
+		struct list *lru;
+
+		if (entry->flags & CACHE_EF_STRIPPED)
+			lru = &cache->hints_lru;
+		else
+			lru = &cache->full_lru;
+
+		if (LIST_INLIST(&entry->lru))
+			LIST_DELETE(&entry->lru);
+		LIST_APPEND(lru, &entry->lru);
+	}
+	shctx_row_reattach(shctx_ptr(cache), first);
+}
+
+/* Reattach the row of an aborted store and free its blocks, as it is in no
+ * LRU. Must be called under shctx wrlock.
+ */
+static inline void cache_row_abort(struct cache *cache, struct shared_block *first)
+{
+	struct cache_entry *entry = (struct cache_entry *)first->data;
+
+	cache_row_reattach(cache, first);
+	if (!first->refcount && !entry->eb.key)
+		shctx_row_truncate(shctx_ptr(cache), first, 0);
+}
 
 static int
 cache_store_init(struct proxy *px, struct flt_conf *fconf)
@@ -593,13 +687,74 @@ cache_store_deinit(struct proxy *px, struct flt_conf *fconf)
 	free(cconf);
 }
 
+/* Context for cache_store_check_order() */
+struct cache_store_check_ctx {
+	struct proxy *px;
+	struct flt_conf *fconf;
+	struct cache_flt_conf *cconf;
+	struct cache *cache;
+	int comp_seen;
+	int cache_seen;
+};
+
+/* Checks the filter <f> against the cache filter being checked: the
+ * compression must be evaluated after the cache. Implicit filters are
+ * automatically ordered, so no error is reported for them.
+ * Returns non-zero to stop the iteration on error, 0 otherwise.
+ */
+static int cache_store_check_order(struct flt_conf *f, void *data)
+{
+	struct cache_store_check_ctx *ctx = data;
+
+	if (f == ctx->fconf) {
+		/* The compression filter must be evaluated after the cache. */
+		if (ctx->comp_seen) {
+			ha_alert("config: %s '%s': unable to enable the compression filter before "
+				 "the cache '%s'.\n", proxy_type_str(ctx->px), ctx->px->id, ctx->cache->id);
+			return 1;
+		}
+		ctx->cache_seen = 1;
+		return 0;
+	}
+	if (f->id == http_comp_req_flt_id)
+		return 0;
+	if (f->id == http_comp_res_flt_id) {
+		/* Only report an explicitly declared compression filter
+		 * placed before the cache: the implicit ones are
+		 * automatically ordered after it.
+		 */
+		if (f->flags & FLT_CFG_FL_EXPLICIT)
+			ctx->comp_seen = 1;
+		return 0;
+	}
+	if (f->id == decomp_req_flt_id)
+		return 0;
+	else if (f->id == decomp_res_flt_id) {
+		/* Only report an explicitly declared decomp-res filter placed
+		 * after an explicitly declared cache: the implicit filters
+		 * are automatically ordered.
+		 */
+		if ((f->flags & FLT_CFG_FL_EXPLICIT) && (ctx->fconf->flags & FLT_CFG_FL_EXPLICIT) && ctx->cache_seen) {
+			ha_alert("config: %s '%s': unable to enable the decomp-res filter after "
+				 "the cache '%s'.\n", proxy_type_str(ctx->px), ctx->px->id, ctx->cache->id);
+			return 1;
+		}
+		return 0;
+	}
+#if defined(USE_FCGI)
+	else if (f->id == fcgi_flt_id)
+		return 0;
+#endif
+	return 0;
+}
+
 static int
 cache_store_check(struct proxy *px, struct flt_conf *fconf)
 {
 	struct cache_flt_conf *cconf = fconf->conf;
-	struct flt_conf *f;
 	struct cache *cache;
-	int comp = 0;
+	struct cache_store_check_ctx ctx = { .px = px, .fconf = fconf, .cconf = cconf, .cache = NULL,
+					     .comp_seen = 0, .cache_seen = 0};
 
 	/* Find the cache corresponding to the name in the filter config.  The
 	*  cache will not be referenced now in the filter config because it is
@@ -616,37 +771,19 @@ cache_store_check(struct proxy *px, struct flt_conf *fconf)
 	return 1;
 
   found:
+	/* Legacy filters not used for this proxy, we can return */
+	if (!flt_use_legacy_filter(px))
+		return 0;
+
 	/* Here <cache> points on the cache the filter must use and <cconf>
 	 * points on the cache filter configuration. */
+	ctx.cache = cache;
 
 	/* Check all filters for proxy <px> to know if the compression is
 	 * enabled and if it is after the cache. When the compression is before
 	 * the cache, an error is returned. Also check if the cache filter must
 	 * be explicitly declaired or not. */
-	list_for_each_entry(f, &px->filter_configs, list) {
-		if (f == fconf) {
-			/* The compression filter must be evaluated after the cache. */
-			if (comp) {
-				ha_alert("config: %s '%s': unable to enable the compression filter before "
-					 "the cache '%s'.\n", proxy_type_str(px), px->id, cache->id);
-				return 1;
-			}
-		}
-		else if (f->id == http_comp_req_flt_id || f->id == http_comp_res_flt_id)
-			comp = 1;
-		else if (f->id == fcgi_flt_id)
-			continue;
-		else if ((f->id != fconf->id) && (cconf->flags & CACHE_FLT_F_IMPLICIT_DECL)) {
-			/* Implicit declaration is only allowed with the
-			 * compression and fcgi. For other filters, an implicit
-			 * declaration is required. */
-			ha_alert("config: %s '%s': require an explicit filter declaration "
-				 "to use the cache '%s'.\n", proxy_type_str(px), px->id, cache->id);
-			return 1;
-		}
-
-	}
-	return 0;
+	return flt_foreach_conf(px, FLT_SIDE_RES, cache_store_check_order, &ctx);
 }
 
 static int
@@ -678,7 +815,9 @@ cache_store_strm_deinit(struct stream *s, struct filter *filter)
 	 * there too, in case of errors */
 	if (st && st->first_block) {
 		struct cache_entry *object = (struct cache_entry *)st->first_block->data;
-		if (!object->complete) {
+		int aborted = !(object->flags & CACHE_EF_COMPLETE);
+
+		if (aborted) {
 			/* The stream was closed but the 'complete' flag was not
 			 * set which means that cache_store_http_end was not
 			 * called. The stream must have been closed before we
@@ -687,7 +826,10 @@ cache_store_strm_deinit(struct stream *s, struct filter *filter)
 			release_entry_unlocked(&cache->trees[object->eb.key % CACHE_TREE_NUM], object);
 		}
 		shctx_wrlock(shctx);
-		shctx_row_reattach(shctx, st->first_block);
+		if (aborted)
+			cache_row_abort(cache, st->first_block);
+		else
+			cache_row_reattach(cache, st->first_block);
 		shctx_wrunlock(shctx);
 	}
 	if (st) {
@@ -745,7 +887,7 @@ static inline void disable_cache_entry(struct cache_st *st,
 	filter->ctx = NULL; /* disable cache  */
 	release_entry_unlocked(&cache->trees[object->eb.key % CACHE_TREE_NUM], object);
 	shctx_wrlock(shctx);
-	shctx_row_reattach(shctx, st->first_block);
+	cache_row_abort(cache, st->first_block);
 	shctx_wrunlock(shctx);
 	pool_free(pool_head_cache_st, st);
 }
@@ -784,9 +926,6 @@ cache_store_http_payload(struct stream *s, struct filter *filter, struct http_ms
 		struct ist v;
 
 		switch (type) {
-			case HTX_BLK_UNUSED:
-				break;
-
 			case HTX_BLK_DATA:
 				v = htx_get_blk_value(htx, blk);
 				v = istadv(v, offset);
@@ -860,9 +999,9 @@ cache_store_http_end(struct stream *s, struct filter *filter,
 
 		shctx_wrlock(shctx);
 		/* The whole payload was cached, the entry can now be used. */
-		object->complete = 1;
+		object->flags |= CACHE_EF_COMPLETE;
 		/* remove from the hotlist */
-		shctx_row_reattach(shctx, st->first_block);
+		cache_row_reattach(cache, st->first_block);
 		shctx_wrunlock(shctx);
 
 	}
@@ -917,7 +1056,10 @@ char *directive_value(const char *sample, int slen, const char *word, int wlen)
  * The returned value will always take the cache's configuration into account
  * (cache->maxage) but the actual max age of the response will be set in the
  * true_maxage parameter. It will be used to determine if a response is already
- * stale or not.
+ * stale or not. If <age_relative> is not NULL, it is set to 1 when the true max
+ * age comes from a s-maxage or max-age directive or from the cache's
+ * configuration, which are relative to the generation of the response and must
+ * thus be reduced by its Age, or 0 when it comes from an absolute date.
  * Compute the maxage using either:
  *  - the assigned max-age of the cache
  *  - the s-maxage directive
@@ -926,7 +1068,7 @@ char *directive_value(const char *sample, int slen, const char *word, int wlen)
  *  - the default-max-age of the cache
  *
  */
-int http_calc_maxage(struct stream *s, struct cache *cache, int *true_maxage)
+int http_calc_maxage(struct stream *s, struct cache *cache, int *true_maxage, int *age_relative)
 {
 	struct htx *htx = htxbuf(&s->res.buf);
 	struct http_hdr_ctx ctx = { .blk = NULL };
@@ -994,13 +1136,17 @@ int http_calc_maxage(struct stream *s, struct cache *cache, int *true_maxage)
 	}
 
 
-	if (smaxage > 0) {
+	if (age_relative)
+		*age_relative = (smaxage >= 0 || maxage >= 0 || expires < 0);
+
+	/* note: a null value is a valid lifetime, it must not be ignored */
+	if (smaxage >= 0) {
 		if (true_maxage)
 			*true_maxage = smaxage;
 		return MIN(smaxage, cache->maxage);
 	}
 
-	if (maxage > 0) {
+	if (maxage >= 0) {
 		if (true_maxage)
 			*true_maxage = maxage;
 		return MIN(maxage, cache->maxage);
@@ -1012,10 +1158,95 @@ int http_calc_maxage(struct stream *s, struct cache *cache, int *true_maxage)
 		return MIN(expires, cache->maxage);
 	}
 
+	/* No explicit lifetime, the cache's one is used as a heuristic
+	 * lifetime (RFC 9111#4.2.2) counting from the response's generation.
+	 */
+	if (true_maxage)
+		*true_maxage = cache->maxage;
 	return cache->maxage;
 
 }
 
+/* The rel values in Link headers for which sending a 103 response makes sense. */
+static const struct ist hint_rels[] = {
+	IST("preload"),
+	IST("preconnect"),
+	IST("dns-prefetch"),
+	IST("modulepreload"),
+	IST("prefetch"),
+};
+
+static int rel_is_hint(const struct ist rel)
+{
+	int i;
+
+	for (i = 0; i < sizeof(hint_rels) / sizeof(*hint_rels); i++) {
+		if (isteqi(rel, hint_rels[i]))
+			return 1;
+	}
+	return 0;
+}
+
+/*
+ * Returns true if the value of the Link header contains at least one rel attribute
+ * worth sending in a 103 Early Hint response.
+ */
+static int link_is_hint(struct ist val)
+{
+	const char *p = istptr(val), *end = istend(val);
+	struct ist params, pname, pval;
+
+	/* A link-value must start with a "<URI>" part (RFC 8288#3). */
+	if (p >= end || *p != '<')
+		return 0;
+
+	/* Skip past the <URI> portion to reach the parameter list. */
+	while (p < end && *p != '>')
+		p++;
+	if (p < end)
+		p++;
+	params = ist2(p, end - p);
+
+	while (http_get_hdr_param(&params, &pname, &pval,
+	                          HTTP_PARAM_BADWS | HTTP_PARAM_NOVAL) > 0) {
+		if (!isteqi(pname, ist("rel")))
+			continue;
+
+		/* Only the first rel parameter counts: per RFC 8288#3.3,
+		 * parsers must ignore subsequent occurrences. Whatever the
+		 * outcome below, we are done with this link-value.
+		 *
+		 * Per RFC 8288#3.3 the rel value carries only tokens, optionally
+		 * separated by SP. Leading or trailing whitespace inside a quoted
+		 * value is malformed; reject the whole rel parameter rather than
+		 * silently tolerating it (cf. RFC 9110#5.6.3).
+		 */
+		if (!pval.len || HTTP_IS_LWS(*istptr(pval)) ||
+		    HTTP_IS_LWS(istptr(pval)[pval.len - 1]))
+			return 0;
+
+		while (pval.len) {
+			const char *tp = istptr(pval), *tend = istend(pval);
+			const char *tok;
+			struct ist token;
+
+			tok = tp;
+			while (tp < tend && !HTTP_IS_LWS(*tp))
+				tp++;
+			token = ist2(tok, tp - tok);
+
+			if (rel_is_hint(token))
+				return 1;
+
+			while (tp < tend && HTTP_IS_LWS(*tp))
+				tp++;
+			pval = ist2(tp, tend - tp);
+		}
+		return 0;
+	}
+
+	return 0;
+}
 
 static void cache_free_blocks(struct shared_block *first, void *data)
 {
@@ -1023,14 +1254,257 @@ static void cache_free_blocks(struct shared_block *first, void *data)
 	struct cache *cache = (struct cache *)data;
 	struct cache_tree *cache_tree;
 
+	if (LIST_INLIST(&object->lru)) {
+		LIST_DEL_INIT(&object->lru);
+		if (object->flags & CACHE_EF_STRIPPED)
+			cache->hints_blocks -= first->block_count;
+	}
+
 	if (object->eb.key) {
-		object->complete = 0;
+		object->flags &= ~(CACHE_EF_COMPLETE | CACHE_EF_STRIPPED);
 		cache_tree = &cache->trees[object->eb.key % CACHE_TREE_NUM];
 		retain_entry(object);
 		HA_SPIN_LOCK(CACHE_LOCK, &cache_tree->cleanup_lock);
 		LIST_INSERT(&cache_tree->cleanup_list, &object->cleanup_list);
 		HA_SPIN_UNLOCK(CACHE_LOCK, &cache_tree->cleanup_lock);
 	}
+}
+
+static void cache_extract_link_hints(struct ist link, struct buffer *hint_buf)
+{
+	struct ist lv;
+	size_t hdr_start = b_data(hint_buf);
+	uint16_t hdr_len = 0;
+
+	if (b_data(hint_buf) + sizeof(hdr_len) > b_size(hint_buf))
+		return;
+
+	hint_buf->data += sizeof(hdr_len);
+
+	while (http_next_hdr_value(&link, &lv)) {
+		size_t needed = lv.len;
+
+		if (!link_is_hint(lv))
+			continue;
+		if (hdr_len > 0)
+			needed += 2;
+		if (hdr_len + needed > UINT16_MAX)
+			continue;
+		if (b_data(hint_buf) + needed > b_size(hint_buf))
+			continue;
+
+		if (hdr_len > 0) {
+			chunk_memcat(hint_buf, ", ", 2);
+			hdr_len += 2;
+		}
+		chunk_memcat(hint_buf, lv.ptr, lv.len);
+		hdr_len += lv.len;
+	}
+
+	/* If we wrote anything in the hint buffer, encode the length of the
+	 * data at the beginning, and if we didn't, reset the buffer pointer to
+	 * its previous state (before the 2 bytes we initially reserved).
+	 */
+	if (hdr_len == 0)
+		hint_buf->data -= sizeof(hdr_len);
+	else
+		memcpy(b_orig(hint_buf) + hdr_start, &hdr_len, sizeof(hdr_len));
+}
+
+/*
+ * Walk the HTX header blocks and accumulate Link values relevant for early
+ * hints into <hint_buf>. Returns the number of bytes written to <hint_buf>.
+ */
+static int cache_extract_hints(struct shared_context *shctx,
+                               struct shared_block *first,
+                               struct buffer *hint_buf)
+{
+	unsigned int offset = sizeof(struct cache_entry);
+	char value_buf[CACHE_MAX_HINT_LINK_VAL];
+
+	while (offset + sizeof(uint32_t) <= first->len) {
+		uint32_t info;
+		enum htx_blk_type type;
+		size_t name_len, value_len;
+
+		if (shctx_row_data_get(shctx, first, (unsigned char *)&info,
+		                       offset, sizeof(info)) != 0)
+			break;
+		type = __htx_blkinfo_type(info);
+		if (type == HTX_BLK_EOH)
+			break;
+		if (type != HTX_BLK_HDR) {
+			offset += sizeof(info) + (info & 0xfffffff);
+			continue;
+		}
+
+		name_len  = info & 0xff;
+		value_len = (info >> 8) & 0xfffff;
+		if (offset + sizeof(info) + name_len + value_len > first->len)
+			break;
+		/* value_buf linearizes the value out of the row; the HTX
+		 * extractor reads it in place and needs no such cap.
+		 */
+		if (value_len <= sizeof(value_buf) && name_len == 4) {
+			char name[4];
+
+			shctx_row_data_get(shctx, first, (unsigned char *)name,
+			                   offset + sizeof(info), 4);
+			if (memcmp(name, "link", 4) == 0) {
+				struct ist value;
+
+				shctx_row_data_get(shctx, first,
+				                   (unsigned char *)value_buf,
+				                   offset + sizeof(info) + name_len,
+				                   value_len);
+
+				value = ist2(value_buf, value_len);
+				cache_extract_link_hints(value, hint_buf);
+			}
+		}
+		offset += sizeof(info) + name_len + value_len;
+	}
+
+	return b_data(hint_buf);
+}
+
+/*
+ * Walk a live HTX response's headers and accumulate Link values relevant
+ * for early hints into <hint_buf>. Returns the number of bytes written
+ * to <hint_buf>. Used by the hints-only storage path, where hints have
+ * to be extracted before the response is committed to the cache.
+ */
+static int cache_extract_hints_from_htx(struct htx *htx, struct buffer *hint_buf)
+{
+	int32_t pos;
+
+	for (pos = htx_get_first(htx); pos != -1; pos = htx_get_next(htx, pos)) {
+		struct htx_blk *blk = htx_get_blk(htx, pos);
+		enum htx_blk_type type = htx_get_blk_type(blk);
+
+		if (type == HTX_BLK_EOH)
+			break;
+		if (type == HTX_BLK_HDR) {
+			struct ist name = htx_get_blk_name(htx, blk);
+			if (isteq(name, ist("link"))) {
+				struct ist value = htx_get_blk_value(htx, blk);
+				cache_extract_link_hints(value, hint_buf);
+			}
+		}
+	}
+
+	return b_data(hint_buf);
+}
+
+/*
+ * Strip a full cache entry in place: persist <hint_buf>'s content past
+ * sizeof(cache_entry), truncate the row to match, mark the entry as
+ * CACHE_EF_STRIPPED, and move it to the hints LRU. Must be called under
+ * the shctx wrlock and with the row's refcount at 0.
+ *
+ * The extracted hint records may end up larger than the original entry
+ * (each value is re-joined with ", " and carries a length prefix), so the
+ * stripped layout is not guaranteed to be smaller. Only strip when it frees
+ * at least one block: this makes room, keeps the copy below within the row,
+ * and guarantees forward progress for the make_room() caller. Returns 1 if
+ * the entry was stripped, 0 if it was left untouched.
+ */
+static int cache_strip_entry(struct shared_context *shctx,
+                             struct cache_entry *entry,
+                             const struct buffer *hint_buf)
+{
+	struct cache *cache = (struct cache *)shctx->data;
+	struct shared_block *first = block_ptr(entry);
+	struct shared_block *block = first;
+	const char *src = b_head(hint_buf);
+	unsigned int new_len = sizeof(struct cache_entry) + b_data(hint_buf);
+	unsigned int off = sizeof(struct cache_entry);
+	unsigned int left = b_data(hint_buf);
+
+	if ((new_len + shctx->block_size - 1) / shctx->block_size >= first->block_count)
+		return 0;
+
+	while (off >= shctx->block_size) {
+		block = LIST_NEXT(&block->list, struct shared_block *, list);
+		off -= shctx->block_size;
+	}
+
+	while (left > 0) {
+		unsigned int chunk = shctx->block_size - off;
+
+		if (chunk > left)
+			chunk = left;
+		memcpy(block->data + off, src, chunk);
+		src += chunk;
+		left -= chunk;
+		off = 0;
+		block = LIST_NEXT(&block->list, struct shared_block *, list);
+	}
+
+	shctx_row_truncate(shctx, first, new_len);
+	entry->flags |= CACHE_EF_STRIPPED;
+	LIST_DELETE(&entry->lru);
+	LIST_APPEND(&cache->hints_lru, &entry->lru);
+	cache->hints_blocks += first->block_count;
+	return 1;
+}
+
+/*
+ * Free one entry's blocks. If the hints pool is at or above the limit
+ * (as defined by early_hints_ratio), first try to evict the oldest hints
+ * entry. Otherwise, pop the oldest full entry and try to strip it. If the
+ * entry doesn't contain the relevant Link headers, or if we are past the
+ * limit for hints blocks, evict it entirely.
+ * Returns 1 on success, 0 if nothing could be freed.
+ */
+static int cache_make_room(struct shared_context *shctx)
+{
+	struct cache *cache = (struct cache *)shctx->data;
+	struct cache_entry *entry, *back;
+	int can_strip = (cache->hints_blocks < CACHE_HINTS_CAP(cache));
+
+	if (!can_strip) {
+		list_for_each_entry_safe(entry, back, &cache->hints_lru, lru) {
+			struct shared_block *first = block_ptr(entry);
+
+			if (first->refcount == 0) {
+				shctx_row_truncate(shctx, first, 0);
+				return 1;
+			}
+		}
+	}
+
+	list_for_each_entry_safe(entry, back, &cache->full_lru, lru) {
+		struct shared_block *first = block_ptr(entry);
+		struct buffer *hint_buf = NULL;
+		int hint_len = 0;
+
+		if (first->refcount > 0)
+			continue;
+
+		/* A key of 0 means the entry is no longer in the tree; its
+		 * blocks are dead and can be reclaimed right away.
+		 */
+		if (!entry->eb.key) {
+			shctx_row_truncate(shctx, first, 0);
+			return 1;
+		}
+
+		if (can_strip) {
+			hint_buf = get_trash_chunk();
+			hint_len = cache_extract_hints(shctx, first, hint_buf);
+		}
+
+		/* Strip the entry to keep its hints; fall back to evicting it
+		 * whole if it has no hints or stripping would free no block.
+		 */
+		if (hint_len <= 0 || !cache_strip_entry(shctx, entry, hint_buf))
+			shctx_row_truncate(shctx, first, 0);
+
+		return 1;
+	}
+
+	return 0;
 }
 
 static void cache_reserve_finish(struct shared_context *shctx)
@@ -1195,6 +1669,7 @@ enum act_return http_action_store_cache(struct act_rule *rule, struct proxy *px,
 {
 	int effective_maxage = 0;
 	int true_maxage = 0;
+	int age_relative = 0;
 	struct http_txn *txn = s->txn.http;
 	struct http_msg *msg = &txn->rsp;
 	struct filter *filter;
@@ -1275,8 +1750,9 @@ enum act_return http_action_store_cache(struct act_rule *rule, struct proxy *px,
 	htx = htxbuf(&s->res.buf);
 
 	/* Do not cache too big objects. */
-	if ((msg->flags & HTTP_MSGF_CNT_LEN) && shctx->max_obj_size > 0 &&
-	    s->scb->sedesc->kip > shctx->max_obj_size)
+	if ((msg->flags & HTTP_MSGF_CNT_LEN) &&
+	    !(cache->flags & CACHE_CF_EARLY_HINTS_ONLY) &&
+	    shctx->max_obj_size > 0 && s->scb->sedesc->kip > shctx->max_obj_size)
 		goto out;
 
 	/* Only a subset of headers are supported in our Vary implementation. If
@@ -1284,7 +1760,7 @@ enum act_return http_action_store_cache(struct act_rule *rule, struct proxy *px,
 	 * able to use the cache. Likewise, if Vary header support is disabled,
 	 * avoid caching responses that contain such a header. */
 	ctx.blk = NULL;
-	if (cache->vary_processing_enabled) {
+	if (cache->flags & CACHE_CF_VARY_PROCESSING) {
 		if (!http_check_vary_header(htx, &vary_signature))
 			goto out;
 		if (vary_signature) {
@@ -1311,7 +1787,7 @@ enum act_return http_action_store_cache(struct act_rule *rule, struct proxy *px,
 			old = get_secondary_entry(cache_tree, old,
 			                          txn->cache_hash, txn->cache_secondary_hash, 1);
 		if (old) {
-			if (!old->complete) {
+			if (!(old->flags & CACHE_EF_COMPLETE)) {
 				/* An entry with the same primary key is already being
 				 * created, we should not try to store the current
 				 * response because it will waste space in the cache. */
@@ -1333,6 +1809,7 @@ enum act_return http_action_store_cache(struct act_rule *rule, struct proxy *px,
 	 */
 	object = (struct cache_entry *)first->data;
 	memset(object, 0, sizeof(*object));
+	LIST_INIT(&object->lru);
 	object->eb.key = key;
 	object->secondary_key_signature = vary_signature;
 	/* We need to temporarily set a valid expiring time until the actual one
@@ -1361,12 +1838,12 @@ enum act_return http_action_store_cache(struct act_rule *rule, struct proxy *px,
 	/* Determine the entry's maximum age (taking into account the cache's
 	 * configuration) as well as the response's explicit max age (extracted
 	 * from cache-control directives or the expires header). */
-	effective_maxage = http_calc_maxage(s, cache, &true_maxage);
+	effective_maxage = http_calc_maxage(s, cache, &true_maxage, &age_relative);
 
 	ctx.blk = NULL;
 	if (http_find_header(htx, ist("Age"), &ctx, 0)) {
 		long long hdr_age;
-		if (!strl2llrc(ctx.value.ptr, ctx.value.len, &hdr_age) && hdr_age > 0) {
+		if (!strl2llrc(ctx.value.ptr, ctx.value.len, &hdr_age) && hdr_age >= 0) {
 			if (unlikely(hdr_age > CACHE_ENTRY_MAX_AGE))
 				hdr_age = CACHE_ENTRY_MAX_AGE;
 			/* A response with an Age value greater than its
@@ -1374,44 +1851,72 @@ enum act_return http_action_store_cache(struct act_rule *rule, struct proxy *px,
 			object->age = hdr_age;
 			if (unlikely(object->age > true_maxage))
 				goto out;
+
+			/* The response already spent <age> seconds of a
+			 * lifetime given by max-age or s-maxage in caches
+			 * before reaching us.
+			 */
+			if (age_relative && effective_maxage > true_maxage - (int)object->age)
+				effective_maxage = true_maxage - object->age;
 		}
 		else
 			goto out;
-		http_remove_header(htx, &ctx);
 	}
+
+	/* Do not store a response which would already be expired */
+	if (effective_maxage <= 0)
+		goto out;
 
 	/* Build a last-modified time that will be stored in the cache_entry and
 	 * compared to a future If-Modified-Since client header. */
 	object->last_modified = get_last_modified_time(htx);
 
 	chunk_reset(&trash);
-	for (pos = htx_get_first(htx); pos != -1; pos = htx_get_next(htx, pos)) {
-		struct htx_blk *blk = htx_get_blk(htx, pos);
-		enum htx_blk_type type = htx_get_blk_type(blk);
-		uint32_t sz = htx_get_blksz(blk);
+	if (cache->flags & CACHE_CF_EARLY_HINTS_ONLY) {
+		cache_extract_hints_from_htx(htx, &trash);
+		if (b_data(&trash) == 0)
+			goto out;
+	} else {
+		for (pos = htx_get_first(htx); pos != -1; pos = htx_get_next(htx, pos)) {
+			struct htx_blk *blk = htx_get_blk(htx, pos);
+			enum htx_blk_type type = htx_get_blk_type(blk);
+			uint32_t sz = htx_get_blksz(blk);
+			struct ist header_name = IST_NULL;
 
-		hdrs_len += sizeof(*blk) + sz;
-		chunk_memcat(&trash, (char *)&blk->info, sizeof(blk->info));
-		chunk_memcat(&trash, htx_get_blk_ptr(htx, blk), sz);
-
-		/* Look for optional ETag header.
-		 * We need to store the offset of the ETag value in order for
-		 * future conditional requests to be able to perform ETag
-		 * comparisons. */
-		if (type == HTX_BLK_HDR) {
-			struct ist header_name = htx_get_blk_name(htx, blk);
-			if (isteq(header_name, ist("etag"))) {
-				object->etag_length = sz - istlen(header_name);
-				object->etag_offset = sizeof(struct cache_entry) + b_data(&trash) - sz + istlen(header_name);
+			/* The cache serves its copies with a freshly computed
+			 * Age, so the Age headers are not stored. They are left
+			 * in the response which is forwarded as-is.
+			 */
+			if (type == HTX_BLK_HDR) {
+				header_name = htx_get_blk_name(htx, blk);
+				if (isteq(header_name, ist("age")))
+					continue;
 			}
-		}
-		if (type == HTX_BLK_EOH)
-			break;
-	}
 
-	/* Do not cache objects if the headers are too big. */
-	if (hdrs_len > htx->size - global.tune.maxrewrite)
-		goto out;
+			hdrs_len += sizeof(*blk) + sz;
+			chunk_memcat(&trash, (char *)&blk->info, sizeof(blk->info));
+			chunk_memcat(&trash, htx_get_blk_ptr(htx, blk), sz);
+
+			/* Look for optional ETag header.
+			 * We need to store the offset of the ETag value in order for
+			 * future conditional requests to be able to perform ETag
+			 * comparisons. */
+			if (type == HTX_BLK_HDR) {
+				if (isteq(header_name, ist("etag"))) {
+					object->etag_length = sz - istlen(header_name);
+					object->etag_offset = sizeof(struct cache_entry) +
+					                      b_data(&trash) - sz +
+					                      istlen(header_name);
+				}
+			}
+			if (type == HTX_BLK_EOH)
+				break;
+		}
+
+		/* Do not cache objects if the headers are too big. */
+		if (hdrs_len > htx->size - global.tune.maxrewrite)
+			goto out;
+	}
 
 	/* If the response has a secondary_key, fill its key part related to
 	 * encodings with the actual encoding of the response. This way any
@@ -1419,7 +1924,7 @@ enum act_return http_action_store_cache(struct act_rule *rule, struct proxy *px,
 	 * encodings tested upon the cached response's one.
 	 * We will not cache a response that has an unknown encoding (not
 	 * explicitly supported in parse_encoding_value function). */
-	if (cache->vary_processing_enabled && vary_signature)
+	if ((cache->flags & CACHE_CF_VARY_PROCESSING) && vary_signature)
 		if (set_secondary_key_encoding(htx, vary_signature, object->secondary_key))
 		    goto out;
 
@@ -1437,13 +1942,24 @@ enum act_return http_action_store_cache(struct act_rule *rule, struct proxy *px,
 	if (shctx_row_data_append(shctx, first, (unsigned char *)trash.area, trash.data) < 0)
 		goto out;
 
+	/* store latest value and expiration time */
+	object->latest_validation = date.tv_sec;
+	object->expire = date.tv_sec + effective_maxage;
+
+	if (cache->flags & CACHE_CF_EARLY_HINTS_ONLY) {
+		/* Finalize hints-only entry. */
+		shctx_wrlock(shctx);
+		object->flags |= CACHE_EF_COMPLETE | CACHE_EF_STRIPPED;
+		cache->hints_blocks += first->block_count;
+		cache_row_reattach(cache, first);
+		shctx_wrunlock(shctx);
+		return ACT_RET_CONT;
+	}
+
 	/* register the buffer in the filter ctx for filling it with data*/
 	if (cache_ctx) {
 		cache_ctx->first_block = first;
 		LIST_INIT(&cache_ctx->detached_head);
-		/* store latest value and expiration time */
-		object->latest_validation = date.tv_sec;
-		object->expire = date.tv_sec + effective_maxage;
 		return ACT_RET_CONT;
 	}
 
@@ -1455,7 +1971,7 @@ out:
 			release_entry_unlocked(cache_tree, object);
 		}
 		shctx_wrlock(shctx);
-		shctx_row_reattach(shctx, first);
+		cache_row_reattach(cache, first);
 		shctx_wrunlock(shctx);
 	}
 
@@ -1478,7 +1994,7 @@ static void http_cache_applet_release(struct appctx *appctx)
 	release_entry(ctx->cache_tree, cache_ptr, 1);
 
 	shctx_wrlock(shctx);
-	shctx_row_reattach(shctx, first);
+	cache_row_reattach(ctx->cache, first);
 	shctx_wrunlock(shctx);
 }
 
@@ -1783,7 +2299,7 @@ static void http_cache_io_handler(struct appctx *appctx)
 	size_t ret;
 
 	if (applet_fl_test(appctx, APPCTX_FL_INBLK_ALLOC|APPCTX_FL_OUTBLK_ALLOC|APPCTX_FL_OUTBLK_FULL))
-		goto exit;
+		goto wait;
 
 	if (applet_fl_test(appctx, APPCTX_FL_FASTFWD) && se_fl_test(appctx->sedesc, SE_FL_MAY_FASTFWD_PROD))
 		goto exit;
@@ -1800,7 +2316,7 @@ static void http_cache_io_handler(struct appctx *appctx)
 	}
 
 	if (!appctx_get_buf(appctx, &appctx->outbuf)) {
-		goto exit;
+		goto wait;
 	}
 
 	if (unlikely(applet_fl_test(appctx, APPCTX_FL_EOS|APPCTX_FL_ERROR))) {
@@ -1814,7 +2330,7 @@ static void http_cache_io_handler(struct appctx *appctx)
 		struct ist meth;
 
 		if (unlikely(applet_fl_test(appctx, APPCTX_FL_INBLK_ALLOC))) {
-			goto exit;
+			goto wait;
 		}
 
 		/* Headers must be dump at once. Otherwise it is an error */
@@ -1861,7 +2377,7 @@ static void http_cache_io_handler(struct appctx *appctx)
 
 	if (appctx->st0 == HTX_CACHE_EOM) {
 		 /* no more data are expected. */
-		res_htx->flags |= HTX_FL_EOM;
+		htx_set_eom(res_htx);
 		applet_set_eoi(appctx);
 		se_fl_clr(appctx->sedesc, SE_FL_MAY_FASTFWD_PROD);
 		applet_fl_clr(appctx, APPCTX_FL_FASTFWD);
@@ -1884,6 +2400,13 @@ static void http_cache_io_handler(struct appctx *appctx)
 	appctx->sedesc->iobuf.flags &= ~IOBUF_FL_FF_BLOCKED;
 	return;
 
+  wait:
+	/* The output buffer is not available yet. Leave the request in place:
+	 * its start line is read to know whether it is a HEAD request. */
+	if (res_htx)
+		htx_to_buf(res_htx, &appctx->outbuf);
+	return;
+
   wait_request:
 	/* Wait for the request before starting to deliver the response */
 	applet_need_more_data(appctx);
@@ -1904,26 +2427,36 @@ static void http_cache_io_handler(struct appctx *appctx)
 }
 
 
-static int parse_cache_rule(struct proxy *proxy, const char *name, struct act_rule *rule, char **err)
+/* Match callback for flt_find_conf() in parse_cache_rule(): matches the
+ * cache-store filter configurations with the name <data>.
+ */
+static int cache_store_find_flt(struct flt_conf *fconf, void *data)
+{
+	struct cache_flt_conf *conf = fconf->conf;
+	const char *name = data;
+
+	return (conf && strcmp(name, (char *)conf->c.name) == 0);
+}
+
+static int check_cache_rule(struct act_rule *rule, struct proxy *proxy, char **err)
 {
 	struct flt_conf *fconf;
 	struct cache_flt_conf *cconf = NULL;
+	char *name = rule->arg.act.p[0];
 
-	if (!*name || strcmp(name, "if") == 0 || strcmp(name, "unless") == 0) {
-		memprintf(err, "expects a cache name");
-		goto err;
+	if (proxy->cap & PR_CAP_DEF) {
+		memprintf(err, "'%s' rules are not supported in a defaults section",
+			  rule->kw ? rule->kw->kw : "cache");
+		return 0;
 	}
 
 	/* check if a cache filter was already registered with this cache
 	 * name, if that's the case, must use it. */
-	list_for_each_entry(fconf, &proxy->filter_configs, list) {
-		if (fconf->id == cache_store_flt_id) {
-			cconf = fconf->conf;
-			if (cconf && strcmp((char *)cconf->c.name, name) == 0) {
-				rule->arg.act.p[0] = cconf;
-				return 1;
-			}
-		}
+	fconf = flt_find_conf(proxy, cache_store_flt_id, FLT_SIDE_RES, cache_store_find_flt, (char *)name);
+	if (fconf) {
+		free(name);
+		rule->arg.act.p[0] = fconf->conf;
+		return 1;
 	}
 
 	/* Create the filter cache config  */
@@ -1933,11 +2466,7 @@ static int parse_cache_rule(struct proxy *proxy, const char *name, struct act_ru
 		goto err;
 	}
 	cconf->flags = CACHE_FLT_F_IMPLICIT_DECL;
-	cconf->c.name = strdup(name);
-	if (!cconf->c.name) {
-		memprintf(err, "out of memory\n");
-		goto err;
-	}
+	cconf->c.name = name;
 
 	/* register a filter to fill the cache buffer */
 	fconf = calloc(1, sizeof(*fconf));
@@ -1948,7 +2477,7 @@ static int parse_cache_rule(struct proxy *proxy, const char *name, struct act_ru
 	fconf->id = cache_store_flt_id;
 	fconf->conf = cconf;
 	fconf->ops  = &cache_ops;
-	LIST_APPEND(&proxy->filter_configs, &fconf->list);
+	flt_conf_add(proxy, fconf);
 
 	rule->arg.act.p[0] = cconf;
 	return 1;
@@ -1961,11 +2490,43 @@ static int parse_cache_rule(struct proxy *proxy, const char *name, struct act_ru
 	return 0;
 }
 
+static int parse_cache_rule(struct proxy *proxy, const char *name, struct act_rule *rule, char **err)
+{
+
+	if (!*name || strcmp(name, "if") == 0 || strcmp(name, "unless") == 0) {
+		memprintf(err, "expects a cache name");
+		goto err;
+	}
+
+	rule->arg.act.p[0] = strdup(name);
+	if (!rule->arg.act.p[0]) {
+		memprintf(err, "out of memory\n");
+		goto err;
+	}
+
+	/* create the implicit filter instance now to get the corresponding
+	 * fconf during check stage.
+	 * The cache name is used as the instance id, there is no argument.
+	 */
+	if (flt_add_implicit_instance(proxy, &flt_cache_store_cls, name, NULL,
+				      rule->conf.file ? rule->conf.file : proxy->conf.file,
+				      rule->conf.file ? rule->conf.line : proxy->conf.line) < 0) {
+		memprintf(err, "out of memory\n");
+		goto err;
+	}
+
+	return 1;
+
+  err:
+	return 0;
+}
+
 enum act_parse_ret parse_cache_store(const char **args, int *orig_arg, struct proxy *proxy,
                                           struct act_rule *rule, char **err)
 {
 	rule->action       = ACT_CUSTOM;
 	rule->action_ptr   = http_action_store_cache;
+	rule->check_ptr    = check_cache_rule;
 
 	if (!parse_cache_rule(proxy, args[*orig_arg], rule, err))
 		return ACT_RET_PRS_ERR;
@@ -2018,6 +2579,7 @@ int sha1_hosturi(struct stream *s)
 
 	/* hash everything */
 	blk_SHA1_Init(&sha1_ctx);
+	blk_SHA1_Update(&sha1_ctx, &cache_hash_seed, sizeof(cache_hash_seed));
 	blk_SHA1_Update(&sha1_ctx, trash->area, trash->data);
 	blk_SHA1_Final((unsigned char *)txn->cache_hash, &sha1_ctx);
 
@@ -2108,6 +2670,48 @@ static int should_send_notmodified_response(struct cache *cache, struct htx *htx
 	return retval;
 }
 
+/*
+ * Emit an HTTP 103 Early Hints response built from the cached <hint_data> of
+ * length <hint_data_len>. The format matches what http_action_store_cache
+ * writes: concatenated records of {uint16_t length, char value[length]}, each
+ * value being a Link header value. Skipped for HTTP/1.0 clients.
+ * Returns 1 if a 103 response was emitted, 0 otherwise.
+ */
+static int cache_emit_early_hints(struct stream *s, const char *hint_data,
+                                  unsigned int hint_data_len)
+{
+	struct htx *htx;
+	const char *p = hint_data;
+	const char *end = hint_data + hint_data_len;
+
+	if (!(s->txn.http->req.flags & HTTP_MSGF_VER_11))
+		return 0;
+
+	htx = http_early_hint_start(s);
+	if (!htx)
+		goto error;
+
+	while (p + sizeof(uint16_t) <= end) {
+		uint16_t vlen = read_u16(p);
+
+		p += sizeof(vlen);
+		if (p + vlen > end)
+			break;
+		if (!htx_add_header(htx, ist("link"), ist2(p, vlen)))
+			goto error;
+		p += vlen;
+	}
+
+	if (!http_early_hint_end(s))
+		goto error;
+	return 1;
+
+  error:
+	channel_htx_truncate(&s->res, htxbuf(&s->res.buf));
+	s->txn.http->status = -1;
+	return 0;
+}
+
 enum act_return http_action_req_cache_use(struct act_rule *rule, struct proxy *px,
                                          struct session *sess, struct stream *s, int flags)
 {
@@ -2118,8 +2722,16 @@ enum act_return http_action_req_cache_use(struct act_rule *rule, struct proxy *p
 	struct cache *cache = cconf->c.cache;
 	struct shared_context *shctx = shctx_ptr(cache);
 	struct shared_block *entry_block;
+	struct buffer *hint_buf = NULL;
 
 	struct cache_tree *cache_tree = NULL;
+
+	/* The response is already produced by an applet, e.g. after a hit on
+	 * a previous cache-use rule. Creating another one would replace it on
+	 * the back stream connector, leaking it with its retained cache row.
+	 */
+	if (s->target)
+		return ACT_RET_CONT;
 
 	/* Ignore cache for HTTP/1.0 requests and for requests other than GET
 	 * and HEAD */
@@ -2161,62 +2773,158 @@ enum act_return http_action_req_cache_use(struct act_rule *rule, struct proxy *p
 	 * Vary). */
 	if (res) {
 		struct appctx *appctx;
-		int detached = 0;
-
-		retain_entry(res);
 
 		entry_block = block_ptr(res);
 		shctx_wrlock(shctx);
-		if (res->complete) {
+		if (res->expire > date.tv_sec &&
+		    (res->flags & CACHE_EF_COMPLETE) && !(res->flags & CACHE_EF_STRIPPED)) {
+			/* Retaining the entry and detaching its row must happen
+			 * under the same shctx lock: until the row is detached it
+			 * is still in the avail list, and reserving a row does not
+			 * take the cache lock. A row recycled between the lookup
+			 * and this lock no longer has CACHE_EF_COMPLETE, cleared
+			 * by cache_free_blocks() under this same lock.
+			 */
+			retain_entry(res);
 			shctx_row_detach(shctx, entry_block);
-			detached = 1;
 		} else {
-			release_entry(cache_tree, res, 0);
+			/* p[1] holds the "no-early-hints" opt-out set by parse_cache_use(). */
+			if ((cache->flags & CACHE_CF_EARLY_HINTS) && !rule->arg.act.p[1] &&
+			    (res->flags & (CACHE_EF_STRIPPED | CACHE_EF_COMPLETE))) {
+				/* The emitted hints are best-effort and may not exactly
+				 * match the response finally served: with Vary they may
+				 * come from a different variant (resolved below), and a
+				 * stripped entry keeps emitting after expiry until it is
+				 * re-cached or evicted. This only affects which resources
+				 * are preloaded, never the response itself, so it is
+				 * accepted here.
+				 *
+				 * The trash chunk in hint_buf is consumed only after the
+				 * unlocks below. As get_trash_chunk() rotates between two
+				 * buffers, reusing it more than once before then would
+				 * cycle back onto hint_buf and clobber it.
+				 */
+				hint_buf = get_trash_chunk();
+				if (res->flags & CACHE_EF_STRIPPED) {
+					unsigned int len =
+						entry_block->len - sizeof(struct cache_entry);
+
+					if (len > 0 && len <= b_size(hint_buf) &&
+					    shctx_row_data_get(shctx, entry_block,
+					                       (unsigned char *)b_orig(hint_buf),
+					                       sizeof(struct cache_entry),
+					                       len) == 0)
+						hint_buf->data = len;
+
+					/* Refresh this entry's position in the hints LRU. */
+					LIST_DELETE(&res->lru);
+					LIST_APPEND(&cache->hints_lru, &res->lru);
+				} else {
+					/* CACHE_EF_COMPLETE */
+					cache_extract_hints(shctx, entry_block, hint_buf);
+					if (b_data(hint_buf) > 0 && entry_block->refcount == 0 &&
+					    cache->hints_blocks < CACHE_HINTS_CAP(cache))
+						cache_strip_entry(shctx, res, hint_buf);
+				}
+			}
+			/* Nothing was retained on this path. */
 			res = NULL;
 		}
 		shctx_wrunlock(shctx);
 		cache_rdunlock(cache_tree);
 
+		if (hint_buf && b_data(hint_buf) > 0 &&
+		    cache_emit_early_hints(s, b_orig(hint_buf), b_data(hint_buf))) {
+			if (px == strm_fe(s)) {
+				if (px->fe_counters.shared.tg)
+					_HA_ATOMIC_INC(&px->fe_counters.shared.tg[tgid - 1]->p.http.cache_hint_hits);
+			}
+			else {
+				if (px->be_counters.shared.tg)
+					_HA_ATOMIC_INC(&px->be_counters.shared.tg[tgid - 1]->p.http.cache_hint_hits);
+			}
+		}
+
 		/* In case of Vary, we could have multiple entries with the same
 		 * primary hash. We need to calculate the secondary hash in order
 		 * to find the actual entry we want (if it exists). */
 		if (res && res->secondary_key_signature) {
-			if (!http_request_build_secondary_key(s, res->secondary_key_signature)) {
+			/* The variants may vary on different headers, so the
+			 * key is built for all of them. It is reduced to each
+			 * variant's headers when comparing, and left complete
+			 * for the store in case of miss.
+			 */
+			if (!http_request_prebuild_full_secondary_key(s)) {
+				struct cache_entry *to_release = NULL;
+				struct shared_block *to_reattach = NULL;
+
 				cache_rdlock(cache_tree);
 				sec_entry = get_secondary_entry(cache_tree, res,
 				                                s->txn.http->cache_hash,
 				                                s->txn.http->cache_secondary_hash,
 				                                0);
 				if (!sec_entry) {
-					/* Secondary key miss: release the retained primary entry
-					 * and reattach the detached row before returning.
+					/* Secondary key miss: the retained primary entry
+					 * has to be released and its row handed back, but
+					 * not from here, see below.
 					 */
-					release_entry(cache_tree, res, 0);
-					shctx_wrlock(shctx);
-					if (detached)
-						shctx_row_reattach(shctx, entry_block);
-					shctx_wrunlock(shctx);
+					to_release = res;
+					to_reattach = block_ptr(res);
 				}
 				else if (sec_entry != res) {
 					/* The wrong row was added to the hot list. */
-					release_entry(cache_tree, res, 0);
-					retain_entry(sec_entry);
+					to_release = res;
+					to_reattach = block_ptr(res);
 					shctx_wrlock(shctx);
-					if (detached)
-						shctx_row_reattach(shctx, entry_block);
-					entry_block = block_ptr(sec_entry);
-					shctx_row_detach(shctx, entry_block);
+					/* Same as for the primary entry above: retain
+					 * this one under the lock that detaches its
+					 * row, and only if that row was not recycled
+					 * while we were looking the entry up. An
+					 * incomplete or stripped entry is a miss
+					 * anyway, it was just detected further down.
+					 */
+					if ((sec_entry->flags & CACHE_EF_COMPLETE) &&
+					    !(sec_entry->flags & CACHE_EF_STRIPPED)) {
+						entry_block = block_ptr(sec_entry);
+						retain_entry(sec_entry);
+						shctx_row_detach(shctx, entry_block);
+					}
+					else
+						sec_entry = NULL;
 					shctx_wrunlock(shctx);
 				}
 				res = sec_entry;
 				cache_rdunlock(cache_tree);
+
+				/* release_entry() with needs_locking = 0 means the
+				 * caller already holds the cache write lock, because
+				 * dropping the last reference removes the entry from
+				 * the tree. Called under the read lock as it used to
+				 * be, it let a removal run while other threads walked
+				 * the same tree. Do it here instead, out of the
+				 * read-locked section.
+				 *
+				 * The row is handed back only after the reference has
+				 * been dropped: a row that returns to the avail list
+				 * while a reference is still held on its entry can be
+				 * recycled by another thread, and the release would
+				 * then touch blocks that hold a response body.
+				 */
+				if (to_release) {
+					release_entry(cache_tree, to_release, 1);
+					if (to_reattach) {
+						shctx_wrlock(shctx);
+						cache_row_reattach(cache, to_reattach);
+						shctx_wrunlock(shctx);
+					}
+				}
 			}
 			else {
 				release_entry(cache_tree, res, 1);
 
 				res = NULL;
 				shctx_wrlock(shctx);
-				shctx_row_reattach(shctx, entry_block);
+				cache_row_reattach(cache, entry_block);
 				shctx_wrunlock(shctx);
 			}
 		}
@@ -2226,12 +2934,22 @@ enum act_return http_action_req_cache_use(struct act_rule *rule, struct proxy *p
 		 * can't use the cache's entry and must forward the request to
 		 * the server. */
 		if (!res) {
+			/* the secondary key is needed to store the response */
+			if ((cache->flags & CACHE_CF_VARY_PROCESSING) &&
+			    !(txn->flags & TX_CACHE_HAS_SEC_KEY))
+				http_request_prebuild_full_secondary_key(s);
 			return ACT_RET_CONT;
-		} else if (!res->complete) {
+		} else if (!(res->flags & CACHE_EF_COMPLETE) || (res->flags & CACHE_EF_STRIPPED)) {
 			release_entry(cache_tree, res, 1);
+			shctx_wrlock(shctx);
+			cache_row_reattach(cache, entry_block);
+			shctx_wrunlock(shctx);
 			return ACT_RET_CONT;
 		}
 
+		/* This runs before any server assignment, so s->target holds no
+		 * server here and there is no nb_strm reference to drop.
+		 */
 		s->target = &http_cache_applet.obj_type;
 		if ((appctx = sc_applet_create(s->scb, objt_applet(s->target)))) {
 			struct cache_appctx *ctx = applet_reserve_svcctx(appctx, sizeof(*ctx));
@@ -2258,7 +2976,7 @@ enum act_return http_action_req_cache_use(struct act_rule *rule, struct proxy *p
 			s->target = NULL;
 			release_entry(cache_tree, res, 1);
 			shctx_wrlock(shctx);
-			shctx_row_reattach(shctx, entry_block);
+			cache_row_reattach(cache, entry_block);
 			shctx_wrunlock(shctx);
 			return ACT_RET_CONT;
 		}
@@ -2267,7 +2985,7 @@ enum act_return http_action_req_cache_use(struct act_rule *rule, struct proxy *p
 
 	/* Shared context does not need to be locked while we calculate the
 	 * secondary hash. */
-	if (!res && cache->vary_processing_enabled) {
+	if (!res && (cache->flags & CACHE_CF_VARY_PROCESSING)) {
 		/* Build a complete secondary hash until the server response
 		 * tells us which fields should be kept (if any). */
 		http_request_prebuild_full_secondary_key(s);
@@ -2281,11 +2999,20 @@ enum act_parse_ret parse_cache_use(const char **args, int *orig_arg, struct prox
 {
 	rule->action       = ACT_CUSTOM;
 	rule->action_ptr   = http_action_req_cache_use;
+	rule->check_ptr    = check_cache_rule;
 
 	if (!parse_cache_rule(proxy, args[*orig_arg], rule, err))
 		return ACT_RET_PRS_ERR;
 
 	(*orig_arg)++;
+
+	/* Stash the "no-early-hints" opt-out in p[1], read back by
+	 * http_action_req_cache_use() to skip 103 emission. */
+	if (*args[*orig_arg] && strcmp(args[*orig_arg], "no-early-hints") == 0) {
+		rule->arg.act.p[1] = (void *)(uintptr_t)1;
+		(*orig_arg)++;
+	}
+
 	return ACT_RET_PRS_OK;
 }
 
@@ -2336,6 +3063,7 @@ int cfg_parse_cache(const char *file, int linenum, char **args, int kwm)
 			tmp_cache_config->maxage = 60;
 			tmp_cache_config->maxblocks = 0;
 			tmp_cache_config->maxobjsz = 0;
+			tmp_cache_config->early_hints_ratio = 25;
 			tmp_cache_config->max_secondary_entries = DEFAULT_MAX_SECONDARY_ENTRY;
 		}
 	} else if (strcmp(args[0], "total-max-size") == 0) {
@@ -2413,13 +3141,57 @@ int cfg_parse_cache(const char *file, int linenum, char **args, int kwm)
 			err_code |= ERR_WARN;
 		}
 		if (strcmp(args[1], "on") == 0)
-			tmp_cache_config->vary_processing_enabled = 1;
+			tmp_cache_config->flags |= CACHE_CF_VARY_PROCESSING;
 		else if (strcmp(args[1], "off") == 0)
-			tmp_cache_config->vary_processing_enabled = 0;
+			tmp_cache_config->flags &= ~CACHE_CF_VARY_PROCESSING;
 		else {
 			ha_warning("parsing [%s:%d]: '%s' expects \"on\" or \"off\" (enable or disable vary processing).\n",
 				   file, linenum, args[0]);
 			err_code |= ERR_WARN;
+		}
+	} else if (strcmp(args[0], "early-hints") == 0) {
+		if (alertif_too_many_args(3, file, linenum, args, &err_code)) {
+			err_code |= ERR_ABORT;
+			goto out;
+		}
+
+		if (strcmp(args[1], "on") == 0) {
+			tmp_cache_config->flags |= CACHE_CF_EARLY_HINTS;
+			tmp_cache_config->flags &= ~CACHE_CF_EARLY_HINTS_ONLY;
+		} else if (strcmp(args[1], "off") == 0) {
+			tmp_cache_config->flags &= ~(CACHE_CF_EARLY_HINTS | CACHE_CF_EARLY_HINTS_ONLY);
+		} else if (strcmp(args[1], "only") == 0) {
+			tmp_cache_config->flags |= CACHE_CF_EARLY_HINTS | CACHE_CF_EARLY_HINTS_ONLY;
+		} else {
+			ha_warning("parsing [%s:%d]: '%s' expects \"on\", \"off\" or \"only\" (enable or disable HTTP 103 Early Hints support, or store only hints).\n",
+				   file, linenum, args[0]);
+			err_code |= ERR_WARN;
+		}
+
+		if (*args[2]) {
+			char *err;
+			unsigned int ratio;
+
+			if (strcmp(args[2], "ratio") != 0) {
+				ha_alert("parsing [%s:%d]: '%s' unexpected argument '%s', expected 'ratio'.\n",
+					 file, linenum, args[0], args[2]);
+				err_code |= ERR_ALERT | ERR_FATAL;
+				goto out;
+			}
+			if (!*args[3]) {
+				ha_alert("parsing [%s:%d]: '%s ratio' expects an integer argument between 1 and 99.\n",
+					 file, linenum, args[0]);
+				err_code |= ERR_ALERT | ERR_FATAL;
+				goto out;
+			}
+			ratio = strtoul(args[3], &err, 10);
+			if (err == args[3] || *err != '\0' || ratio < 1 || ratio > 99) {
+				ha_alert("parsing [%s:%d]: '%s ratio' expects an integer argument between 1 and 99, got '%s'.\n",
+					 file, linenum, args[0], args[3]);
+				err_code |= ERR_ALERT | ERR_FATAL;
+				goto out;
+			}
+			tmp_cache_config->early_hints_ratio = ratio;
 		}
 	} else if (strcmp(args[0], "max-secondary-entries") == 0) {
 		unsigned int max_sec_entries;
@@ -2492,6 +3264,29 @@ out:
 
 }
 
+/* References the cache <ctx->cache> in the matching cache filter
+ * configuration.
+ * Returns non-zero to stop the iteration on a match, 0 otherwise.
+ */
+static int cache_postcheck_flt(struct flt_conf *fconf, void *data)
+{
+	struct cache *cache = data;
+	struct cache_flt_conf *cconf;
+
+	if (fconf->id != cache_store_flt_id)
+		return 0;
+	cconf = fconf->conf;
+	/* already resolved: c.name now holds a struct cache pointer */
+	if (cconf->flags & CACHE_FLT_INIT)
+		return 0;
+	if (strcmp(cache->id, cconf->c.name) != 0)
+		return 0;
+	free(cconf->c.name);
+	cconf->flags |= CACHE_FLT_INIT;
+	cconf->c.cache = cache;
+	return 1;
+}
+
 int post_check_cache()
 {
 	struct proxy *px;
@@ -2517,6 +3312,7 @@ int post_check_cache()
 		}
 		shctx->free_block = cache_free_blocks;
 		shctx->reserve_finish = cache_reserve_finish;
+		shctx->make_room = cache_make_room;
 		shctx->cb_data = (void*)shctx->data;
 		/* the cache structure is stored in the shctx and added to the
 		 * caches list, we can remove the entry from the caches_config
@@ -2526,6 +3322,9 @@ int post_check_cache()
 		LIST_APPEND(&caches, &cache->list);
 		LIST_DELETE(&cache_config->list);
 		free(cache_config);
+		LIST_INIT(&cache->full_lru);
+		LIST_INIT(&cache->hints_lru);
+		cache->hints_blocks = 0;
 		for (i = 0; i < CACHE_TREE_NUM; ++i) {
 			cache->trees[i].entries = EB_ROOT;
 			HA_RWLOCK_INIT(&cache->trees[i].lock);
@@ -2537,23 +3336,8 @@ int post_check_cache()
 		/* Find all references for this cache in the existing filters
 		 * (over all proxies) and reference it in matching filters.
 		 */
-		for (px = proxies_list; px; px = px->next) {
-			struct flt_conf *fconf;
-			struct cache_flt_conf *cconf;
-
-			list_for_each_entry(fconf, &px->filter_configs, list) {
-				if (fconf->id != cache_store_flt_id)
-					continue;
-
-				cconf = fconf->conf;
-				if (strcmp(cache->id, cconf->c.name) == 0) {
-					free(cconf->c.name);
-					cconf->flags |= CACHE_FLT_INIT;
-					cconf->c.cache = cache;
-					break;
-				}
-			}
-		}
+		list_for_each_entry(px, &main_proxies, el)
+			flt_foreach_conf(px, FLT_SIDE_RES, cache_postcheck_flt, cache);
 	}
 
 out:
@@ -2680,7 +3464,18 @@ static int parse_encoding_value(struct ist encoding, unsigned int *encoding_valu
 
 				encoding = http_trim_leading_spht(encoding);
 
-				*has_null_weight = isteq(encoding, ist("q=0"));
+				/* qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] )
+				 * (RFC 9110#12.4.2), it is null when it only contains zeroes.
+				 */
+				if (istmatch(encoding, ist("q=0"))) {
+					encoding = istadv(encoding, 3);
+					if (istlen(encoding) && *istptr(encoding) == '.') {
+						encoding = istnext(encoding);
+						while (istlen(encoding) && *istptr(encoding) == '0')
+							encoding = istnext(encoding);
+					}
+					*has_null_weight = !istlen(encoding);
+				}
 			}
 		}
 	}
@@ -2776,12 +3571,13 @@ static int accept_encoding_normalizer(struct htx *htx, struct ist hdr_name,
 #undef ACCEPT_ENCODING_MAX_ENTRIES
 
 /*
- * Normalizer used by default for the Referer and Origin header. It only
- * calculates a hash of the whole value using xxhash algorithm.
- * Only the first occurrence of the header will be taken into account in the
- * hash.
+ * Normalizer used by default for the Referer and Origin header. It calculates
+ * a hash of the whole value using xxhash algorithm. Both headers are single-
+ * valued, but we can't predict how servers would handle extra occurrences,
+ * so better just ignore the secondary keys in case of extra entry, by
+ * returning -1. That way we continue to hash only the full header line.
  * Returns 0 in case of success, 1 if the hash buffer should be filled with 0s
- * and -1 in case of error.
+ * and -1 in case of error (header present more than once).
  */
 static int default_normalizer(struct htx *htx, struct ist hdr_name,
 			      char *buf, unsigned int *buf_len)
@@ -2793,6 +3589,10 @@ static int default_normalizer(struct htx *htx, struct ist hdr_name,
 		retval = 0;
 		write_u64(buf, XXH3(istptr(ctx.value), istlen(ctx.value), cache_hash_seed));
 		*buf_len = sizeof(uint64_t);
+
+		/* Make sure the header is unique and disable caching on duplicate */
+		if (http_find_header(htx, hdr_name, &ctx, 1))
+			retval = -1;
 	}
 
 	return retval;
@@ -2831,8 +3631,6 @@ static int accept_encoding_bitmap_cmp(const void *ref, const void *new, unsigned
  * implementation) of a given request. We have to calculate all the hashes
  * in advance because the actual Vary signature won't be known until the first
  * response.
- * Only the first occurrence of every header will be taken into account in the
- * hash.
  * If the header is not present, the hash portion of the given header will be
  * filled with zeros.
  * Returns 0 in case of success.
@@ -2849,8 +3647,6 @@ static int http_request_prebuild_full_secondary_key(struct stream *s)
  * Calculate the secondary key for a request for which we already have a known
  * vary signature. The key is made by aggregating hashes calculated for every
  * header mentioned in the vary signature.
- * Only the first occurrence of every header will be taken into account in the
- * hash.
  * If the header is not present, the hash portion of the given header will be
  * filled with zeros.
  * Returns 0 in case of success.
@@ -2919,12 +3715,19 @@ static int http_request_reduce_secondary_key(unsigned int vary_signature,
 }
 
 
+static int cache_find_flt_by_name(struct flt_conf *fconf, void *data)
+{
+	struct cache_flt_conf *cconf = fconf->conf;
+	const char *name = data;
+
+	return (strcmp(name, cconf->c.name) == 0);
+}
 
 static int
 parse_cache_flt(char **args, int *cur_arg, struct proxy *px,
 		struct flt_conf *fconf, char **err, void *private)
 {
-	struct flt_conf *f, *back;
+	struct flt_conf *f;
 	struct cache_flt_conf *cconf = NULL;
 	char *name = NULL;
 	int pos = *cur_arg;
@@ -2943,16 +3746,9 @@ parse_cache_flt(char **args, int *cur_arg, struct proxy *px,
 
 	/* Check if an implicit filter with the same name already exists. If so,
 	 * we remove the implicit filter to use the explicit one. */
-	list_for_each_entry_safe(f, back, &px->filter_configs, list) {
-		if (f->id != cache_store_flt_id)
-			continue;
-
+	f = flt_find_conf(px, cache_store_flt_id, FLT_SIDE_GLOBAL, cache_find_flt_by_name, name);
+	if (f) {
 		cconf = f->conf;
-		if (strcmp(name, cconf->c.name) != 0) {
-			cconf = NULL;
-			continue;
-		}
-
 		if (!(cconf->flags & CACHE_FLT_F_IMPLICIT_DECL)) {
 			cconf = NULL;
 			memprintf(err, "%s: multiple explicit declarations of the cache filter '%s'",
@@ -2961,10 +3757,9 @@ parse_cache_flt(char **args, int *cur_arg, struct proxy *px,
 		}
 
 		/* Remove the implicit filter. <cconf> is kept for the explicit one */
-		LIST_DELETE(&f->list);
+		flt_conf_delete(f);
 		free(f);
 		free(name);
-		break;
 	}
 
 	/* No implicit cache filter found, create configuration for the explicit one */
@@ -2989,6 +3784,44 @@ parse_cache_flt(char **args, int *cur_arg, struct proxy *px,
 	free(name);
 	free(cconf);
 	return -1;
+}
+
+/* Parse the arguments of a "cache-store" filter instance. The cache name is the
+ * instance id (the id is mandatory for this class, several instances are
+ * allowed), no argument is expected.
+ * Returns 0 on success, < 0 on error.
+ */
+int cache_store_flt_parse_instance(char **args, struct proxy *px, struct filter_instance *inst, char **err)
+{
+	struct cache_flt_conf *cconf;
+
+	if (!inst->id) {
+		memprintf(err, "'filter-config %s' : missing filter instance id",
+		          cache_store_filter_cls_name);
+		return -1;
+	}
+	if (*args) {
+		memprintf(err, "'filter-config %s' : unexpected argument '%s'",
+		          cache_store_filter_cls_name, args[0]);
+		return -1;
+	}
+
+	cconf = calloc(1, sizeof(*cconf));
+	if (!cconf) {
+		memprintf(err, "out of memory");
+		return -1;
+	}
+	cconf->c.name = strdup(inst->id);
+	if (!cconf->c.name) {
+		free(cconf);
+		memprintf(err, "out of memory");
+		return -1;
+	}
+
+	inst->fconf->id   = cache_store_flt_id;
+	inst->fconf->conf = cconf;
+	inst->fconf->ops  = &cache_ops;
+	return 0;
 }
 
 /* It reserves a struct show_cache_ctx for the local variables */
@@ -3058,7 +3891,8 @@ static int cli_io_handler_show_cache(struct appctx *appctx)
 					chunk_printf(buf, "%p hash:%u vary:0x", entry, read_u32(entry->hash));
 					for (i = 0; i < HTTP_CACHE_SEC_KEY_LEN; ++i)
 						chunk_appendf(buf, "%02x", (unsigned char)entry->secondary_key[i]);
-					chunk_appendf(buf, " size:%u (%u blocks), refcount:%u, expire:%d\n",
+					chunk_appendf(buf, " type:%s size:%u (%u blocks), refcount:%u, expire:%d\n",
+						      (entry->flags & CACHE_EF_STRIPPED) ? "hints" : "full",
 						      block_ptr(entry)->len, block_ptr(entry)->block_count,
 						      block_ptr(entry)->refcount, entry->expire - (int)date.tv_sec);
 				}
@@ -3072,6 +3906,9 @@ static int cli_io_handler_show_cache(struct appctx *appctx)
 			}
 			cache_rdunlock(cache_tree);
 		}
+
+		/* Reset the cache tree for the next cache */
+		ctx->cache_tree = NULL;
 	}
 
 	free_trash_chunk(buf);

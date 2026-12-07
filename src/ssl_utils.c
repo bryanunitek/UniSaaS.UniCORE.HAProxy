@@ -13,9 +13,11 @@
 
 
 #include <haproxy/api.h>
+#include <haproxy/arg.h>
 #include <haproxy/buf-t.h>
 #include <haproxy/chunk.h>
 #include <haproxy/openssl-compat.h>
+#include <haproxy/sample.h>
 #include <haproxy/ssl_sock.h>
 #include <haproxy/ssl_utils.h>
 
@@ -194,6 +196,7 @@ int ssl_sock_get_dn_entry(__X509_NAME_CONST__ X509_NAME *a, const struct buffer 
 	__X509_NAME_CONST__ ASN1_OBJECT *obj;
 	__X509_NAME_CONST__ ASN1_STRING *data;
 	const unsigned char *data_ptr;
+	const unsigned char *nul;
 	int data_len;
 	int i, j, n;
 	int cur = 0;
@@ -234,6 +237,21 @@ int ssl_sock_get_dn_entry(__X509_NAME_CONST__ X509_NAME *a, const struct buffer 
 
 		if (data_len > out->size)
 			return -1;
+
+		/* reject embedded NUL (truncation/injection risk for NUL-terminated
+		 * consumers); trailing NUL(s) carry nothing after them so they're
+		 * harmless padding, just keep one and skip the extra ones
+		 */
+		nul = memchr(data_ptr, 0, data_len);
+		if (nul) {
+			const unsigned char *p;
+
+			for (p = nul; p < data_ptr + data_len; p++) {
+				if (*p)
+					return 0;
+			}
+			data_len = nul - data_ptr + 1;
+		}
 
 		memcpy(out->area, data_ptr, data_len);
 		out->data = data_len;
@@ -285,6 +303,7 @@ int ssl_sock_get_dn_oneline(__X509_NAME_CONST__ X509_NAME *a, struct buffer *out
 	__X509_NAME_CONST__ ASN1_OBJECT *obj;
 	__X509_NAME_CONST__ ASN1_STRING *data;
 	const unsigned char *data_ptr;
+	const unsigned char *nul;
 	int data_len;
 	int i, n, ln;
 	int l = 0;
@@ -304,6 +323,23 @@ int ssl_sock_get_dn_oneline(__X509_NAME_CONST__ X509_NAME *a, struct buffer *out
 		data = X509_NAME_ENTRY_get_data(ne);
 		data_ptr = ASN1_STRING_get0_data(data);
 		data_len = ASN1_STRING_length(data);
+
+		/* reject the whole DN if this entry carries an embedded NUL
+		 * (truncation/injection risk for NUL-terminated consumers);
+		 * trailing NUL(s) carry nothing after them so they're harmless
+		 * padding, just keep one and skip the extra ones
+		 */
+		nul = memchr(data_ptr, 0, data_len);
+		if (nul) {
+			const unsigned char *q;
+
+			for (q = nul; q < data_ptr + data_len; q++) {
+				if (*q)
+					return 0;
+			}
+			data_len = nul - data_ptr + 1;
+		}
+
 		n = OBJ_obj2nid(obj);
 		if ((n == NID_undef) || ((s = OBJ_nid2sn(n)) == NULL)) {
 			i2t_ASN1_OBJECT(tmp, sizeof(tmp), obj);
@@ -805,6 +841,44 @@ end:
 	return NULL;
 }
 
+/* Removes all occurrences of protocol <token> from the ALPN string <alpn>
+ * whose length is <*len>, in the binary format produced by
+ * ssl_sock_parse_alpn() (each name preceded by its length byte).
+ *
+ * If <prefix> is true, all tokens which begin with the searched value are
+ * considered as matching.
+ *
+ * The string is modified in place, remains zero-terminated and <*len> is
+ * updated. It may end up empty, which is then equivalent to "no-alpn".
+ *
+ * Returns the number of entries removed.
+ */
+int alpn_remove_token(char *alpn, int *len, const struct ist token, int prefix)
+{
+	int pos = 0, removed = 0;
+	int next;
+
+	while (pos < *len) {
+		next = pos + 1 + (uchar)alpn[pos];
+
+		/* truncated entry, should never happen */
+		if (next > *len)
+			break;
+
+		if (((uchar)alpn[pos] == istlen(token) ||
+		     (prefix && (uchar)alpn[pos] > istlen(token))) &&
+		    memcmp(alpn + pos + 1, istptr(token), istlen(token)) == 0) {
+			memmove(alpn + pos, alpn + next, *len - next);
+			*len -= next - pos;
+			alpn[*len] = '\0';
+			removed++;
+		}
+		else
+			pos = next;
+	}
+	return removed;
+}
+
 #ifdef HAVE_ASN1_TIME_TO_TM
 /* Takes a ASN1_TIME and converts it into a time_t */
 time_t ASN1_to_time_t(ASN1_TIME *asn1_time)
@@ -971,78 +1045,104 @@ const char *sigalg2str(int sigalg)
 #undef _Q
 #define _Q(x) (#x)
 #undef V
-#define V(w, x, y, z) { .curve_id = w, .nid = -1, .nid_val_str = _Q(x), .name = y, .nist = z }
+#define V(w, x, a, i, n) { .curve_id = w, .nid = -1, .nid_val_str = _Q(x), .ansi = a, .iana = i, .nist = n }
 
 /*
  * Curve identifier to curve name mapping table. We use the actual identifiers
  * as defined in https://www.iana.org/assignments/tls-parameters/tls-parameters.xhtml#tls-parameters-8
  * as well as NIDs, special identifiers used in SSL libraries such as OpenSSL.
- * The names used are the standard SECG ones as well as the NIST ones.
+ * Names are stored separately in ANSI X9.62, IANA, and NIST notation.
+ * The IANA column also retains compatibility aliases.
  */
 static struct curve {
 	int curve_id;
 	int nid;
 	char *nid_val_str;
-	const char *name;
+	const char *ansi;
+	const char *iana;
 	const char *nist;
 } curves_list[] = {
-	V( 1,      NID_sect163k1,                            "sect163k1",             "K-163"    ),
-	V( 2,      NID_sect163r1,                            "sect163r1",             NULL       ),
-	V( 3,      NID_sect163r2,                            "sect163r2",             "B-163"    ),
-	V( 4,      NID_sect193r1,                            "sect193r1",             NULL       ),
-	V( 5,      NID_sect193r2,                            "sect193r2",             NULL       ),
-	V( 6,      NID_sect233k1,                            "sect233k1",             "K-233"    ),
-	V( 7,      NID_sect233r1,                            "sect233r1",             "B-233"    ),
-	V( 8,      NID_sect239k1,                            "sect239k1",             NULL       ),
-	V( 9,      NID_sect283k1,                            "sect283k1",             "K-283"    ),
-	V( 10,     NID_sect283r1,                            "sect283r1",             "B-283"    ),
-	V( 11,     NID_sect409k1,                            "sect409k1",             "K-409"    ),
-	V( 12,     NID_sect409r1,                            "sect409r1",             "B-409"    ),
-	V( 13,     NID_sect571k1,                            "sect571k1",             "K-571"    ),
-	V( 14,     NID_sect571r1,                            "sect571r1",             "B-571"    ),
-	V( 15,     NID_secp160k1,                            "secp160k1",             NULL       ),
-	V( 16,     NID_secp160r1,                            "secp160r1",             NULL       ),
-	V( 17,     NID_secp160r2,                            "secp160r2",             NULL       ),
-	V( 18,     NID_secp192k1,                            "secp192k1",             NULL       ),
-	V( 19,     NID_X9_62_prime192v1,                     "secp192r1",             "P-192"    ),
-	V( 19,     NID_X9_62_prime192v1,                     "prime192v1",            "P-192"    ),
-	V( 20,     NID_secp224k1,                            "secp224k1",             NULL       ),
-	V( 21,     NID_secp224r1,                            "secp224r1",             "P-224"    ),
-	V( 22,     NID_secp256k1,                            "secp256k1",             NULL       ),
-	V( 23,     NID_X9_62_prime256v1,                     "secp256r1",             "P-256"    ),
-	V( 23,     NID_X9_62_prime256v1,                     "prime256v1",            "P-256"    ),
-	V( 24,     NID_secp384r1,                            "secp384r1",             "P-384"    ),
-	V( 25,     NID_secp521r1,                            "secp521r1",             "P-521"    ),
-	V( 26,     NID_brainpoolP256r1,                      "brainpoolP256r1",       NULL       ),
-	V( 27,     NID_brainpoolP384r1,                      "brainpoolP384r1",       NULL       ),
-	V( 28,     NID_brainpoolP512r1,                      "brainpoolP512r1",       NULL       ),
-	V( 29,     NID_X25519,                               "ecdh_x25519",           NULL       ),
-	V( 30,     NID_X448,                                 "ecdh_x448",             NULL       ),
-	V( 31,     NID_brainpoolP256r1tls13,                 "brainpoolP256r1tls13",  NULL       ),
-	V( 32,     NID_brainpoolP384r1tls13,                 "brainpoolP384r1tls13",  NULL       ),
-	V( 33,     NID_brainpoolP512r1tls13,                 "brainpoolP512r1tls13",  NULL       ),
-	V( 34,     NID_id_tc26_gost_3410_2012_256_paramSetA, "GC256A",                NULL       ),
-	V( 35,     NID_id_tc26_gost_3410_2012_256_paramSetB, "GC256B",                NULL       ),
-	V( 36,     NID_id_tc26_gost_3410_2012_256_paramSetC, "GC256C",                NULL       ),
-	V( 37,     NID_id_tc26_gost_3410_2012_256_paramSetD, "GC256D",                NULL       ),
-	V( 38,     NID_id_tc26_gost_3410_2012_512_paramSetA, "GC512A",                NULL       ),
-	V( 39,     NID_id_tc26_gost_3410_2012_512_paramSetB, "GC512B",                NULL       ),
-	V( 40,     NID_id_tc26_gost_3410_2012_512_paramSetC, "GC512C",                NULL       ),
-	V( 256,    NID_ffdhe2048,                            "ffdhe2048",             NULL       ),
-	V( 257,    NID_ffdhe3072,                            "ffdhe3072",             NULL       ),
-	V( 258,    NID_ffdhe4096,                            "ffdhe4096",             NULL       ),
-	V( 259,    NID_ffdhe6144,                            "ffdhe6144",             NULL       ),
-	V( 260,    NID_ffdhe8192,                            "ffdhe8192",             NULL       ),
+	V( 1,      NID_sect163k1,                                 NULL,           "sect163k1",                        "K-163"  ),
+	V( 2,      NID_sect163r1,                                 NULL,           "sect163r1",                        NULL     ),
+	V( 3,      NID_sect163r2,                                 NULL,           "sect163r2",                        "B-163"  ),
+	V( 4,      NID_sect193r1,                                 NULL,           "sect193r1",                        NULL     ),
+	V( 5,      NID_sect193r2,                                 NULL,           "sect193r2",                        NULL     ),
+	V( 6,      NID_sect233k1,                                 NULL,           "sect233k1",                        "K-233"  ),
+	V( 7,      NID_sect233r1,                                 NULL,           "sect233r1",                        "B-233"  ),
+	V( 8,      NID_sect239k1,                                 NULL,           "sect239k1",                        NULL     ),
+	V( 9,      NID_sect283k1,                                 NULL,           "sect283k1",                        "K-283"  ),
+	V( 10,     NID_sect283r1,                                 NULL,           "sect283r1",                        "B-283"  ),
+	V( 11,     NID_sect409k1,                                 NULL,           "sect409k1",                        "K-409"  ),
+	V( 12,     NID_sect409r1,                                 NULL,           "sect409r1",                        "B-409"  ),
+	V( 13,     NID_sect571k1,                                 NULL,           "sect571k1",                        "K-571"  ),
+	V( 14,     NID_sect571r1,                                 NULL,           "sect571r1",                        "B-571"  ),
+	V( 15,     NID_secp160k1,                                 NULL,           "secp160k1",                        NULL     ),
+	V( 16,     NID_secp160r1,                                 NULL,           "secp160r1",                        NULL     ),
+	V( 17,     NID_secp160r2,                                 NULL,           "secp160r2",                        NULL     ),
+	V( 18,     NID_secp192k1,                                 NULL,           "secp192k1",                        NULL     ),
+	V( 19,     NID_X9_62_prime192v1,                          "prime192v1",   "secp192r1",                        "P-192"  ),
+	V( 20,     NID_secp224k1,                                 NULL,           "secp224k1",                        NULL     ),
+	V( 21,     NID_secp224r1,                                 NULL,           "secp224r1",                        "P-224"  ),
+	V( 22,     NID_secp256k1,                                 NULL,           "secp256k1",                        NULL     ),
+	V( 23,     NID_X9_62_prime256v1,                          "prime256v1",   "secp256r1",                        "P-256"  ),
+	V( 24,     NID_secp384r1,                                 NULL,           "secp384r1",                        "P-384"  ),
+	V( 25,     NID_secp521r1,                                 NULL,           "secp521r1",                        "P-521"  ),
+	V( 26,     NID_brainpoolP256r1,                           NULL,           "brainpoolP256r1",                  NULL     ),
+	V( 27,     NID_brainpoolP384r1,                           NULL,           "brainpoolP384r1",                  NULL     ),
+	V( 28,     NID_brainpoolP512r1,                           NULL,           "brainpoolP512r1",                  NULL     ),
+	V( 29,     NID_X25519,                                    NULL,           "x25519",                           NULL     ),
+	V( 30,     NID_X448,                                      NULL,           "x448",                             NULL     ),
+	V( 31,     NID_brainpoolP256r1tls13,                      NULL,           "brainpoolP256r1tls13",             NULL     ),
+	V( 32,     NID_brainpoolP384r1tls13,                      NULL,           "brainpoolP384r1tls13",             NULL     ),
+	V( 33,     NID_brainpoolP512r1tls13,                      NULL,           "brainpoolP512r1tls13",             NULL     ),
+	V( 34,     NID_id_tc26_gost_3410_2012_256_paramSetA,      NULL,           "GC256A",                           NULL     ),
+	V( 35,     NID_id_tc26_gost_3410_2012_256_paramSetB,      NULL,           "GC256B",                           NULL     ),
+	V( 36,     NID_id_tc26_gost_3410_2012_256_paramSetC,      NULL,           "GC256C",                           NULL     ),
+	V( 37,     NID_id_tc26_gost_3410_2012_256_paramSetD,      NULL,           "GC256D",                           NULL     ),
+	V( 38,     NID_id_tc26_gost_3410_2012_512_paramSetA,      NULL,           "GC512A",                           NULL     ),
+	V( 39,     NID_id_tc26_gost_3410_2012_512_paramSetB,      NULL,           "GC512B",                           NULL     ),
+	V( 40,     NID_id_tc26_gost_3410_2012_512_paramSetC,      NULL,           "GC512C",                           NULL     ),
+	V( 41,     NID_sm2,                                       NULL,           "curveSM2",                         NULL     ),
+	V( 256,    NID_ffdhe2048,                                 NULL,           "ffdhe2048",                        NULL     ),
+	V( 257,    NID_ffdhe3072,                                 NULL,           "ffdhe3072",                        NULL     ),
+	V( 258,    NID_ffdhe4096,                                 NULL,           "ffdhe4096",                        NULL     ),
+	V( 259,    NID_ffdhe6144,                                 NULL,           "ffdhe6144",                        NULL     ),
+	V( 260,    NID_ffdhe8192,                                 NULL,           "ffdhe8192",                        NULL     ),
 
+	/* AWS-LC MLKEM */
+	V( 512,    NID_MLKEM512,                                  NULL,           "MLKEM512",                         NULL     ),
+	V( 513,    NID_MLKEM768,                                  NULL,           "MLKEM768",                         NULL     ),
+	V( 514,    NID_MLKEM1024,                                 NULL,           "MLKEM1024",                        NULL     ),
 
-	/* The following curves are defined in the IANA list as well as in an
-	 * OpenSSL internal array but they don't have any corresponding NID.
+	/* OpenSSL MLKEM */
+	V( 512,    NID_ML_KEM_512,                                NULL,           "MLKEM512",                         NULL     ),
+	V( 513,    NID_ML_KEM_768,                                NULL,           "MLKEM768",                         NULL     ),
+	V( 514,    NID_ML_KEM_1024,                               NULL,           "MLKEM1024",                        NULL     ),
+
+	/* AWS-LC defines object NIDs for these hybrid groups. When absent
+	 * (e.g. with OpenSSL), the stringified NID leaves the mapping at -1.
 	 */
-	V( 25497,  -1,                                       "X25519Kyber768Draft00",           NULL ),
-	V( 25498,  -1,                                       "SecP256r1Kyber768Draft00",        NULL ),
-	V( 0xFF01, -1,                                       "arbitrary_explicit_prime_curves", NULL ),
-	V( 0xFF02, -1,                                       "arbitrary_explicit_char2_curves", NULL ),
-	{ 0, 0, NULL, NULL, NULL }
+	V( 4585,   -1,                                            NULL,           "SecP256r1MLKEM512",                NULL     ),
+	V( 4586,   -1,                                            NULL,           "MLKEM512X25519",                   NULL     ),
+	V( 4587,   NID_SecP256r1MLKEM768,                         NULL,           "SecP256r1MLKEM768",                NULL     ),
+	V( 4588,   NID_X25519MLKEM768,                            NULL,           "X25519MLKEM768",                   NULL     ),
+	V( 4589,   NID_SecP384r1MLKEM1024,                        NULL,           "SecP384r1MLKEM1024",               NULL     ),
+	V( 4590,   -1,                                            NULL,           "curveSM2MLKEM768",                 NULL     ),
+
+	/* AWS-LC Kyber draft groups */
+	V( 25497,  NID_X25519Kyber768Draft00,                     NULL,           "X25519Kyber768Draft00",            NULL     ),
+	V( 25498,  NID_SecP256r1Kyber768Draft00,                  NULL,           "SecP256r1Kyber768Draft00",         NULL     ),
+
+	/* Explicit-curve markers have no object NID. */
+	V( 0xFF01, -1,                                            NULL,           "arbitrary_explicit_prime_curves",  NULL     ),
+	V( 0xFF02, -1,                                            NULL,           "arbitrary_explicit_char2_curves",  NULL     ),
+	/* Keep the old OpenSSL trace labels as aliases for name-to-NID lookup.
+	 * These must follow the standard names above, since curveid2str()
+	 * returns the first entry matching the TLS group identifier.
+	 */
+	V( 29,     NID_X25519,                                    NULL,           "ecdh_x25519",                      NULL     ),
+	V( 30,     NID_X448,                                      NULL,           "ecdh_x448",                        NULL     ),
+	{ 0, 0, NULL, NULL, NULL, NULL }
 };
 
 void init_curves_tab(void)
@@ -1068,9 +1168,9 @@ const char *curveid2str(int curve_id)
 {
 	struct curve *item = curves_list;
 
-	while (item->name) {
+	while (item->curve_id) {
 		if (item->curve_id == curve_id)
-			return item->name;
+			return item->iana;
 
 		++item;
 	}
@@ -1084,11 +1184,91 @@ int curves2nid(const char *curve)
 	struct curve *curves = curves_list;
 
 	while (curves->curve_id) {
-		if ((curves->name && strcmp(curve, curves->name) == 0) ||
-		    (curves->nist && strcmp(curve, curves->nist) == 0))
+		if (curves->nid != -1 &&
+		    ((curves->ansi && strcmp(curve, curves->ansi) == 0) ||
+		     (curves->iana && strcmp(curve, curves->iana) == 0) ||
+		     (curves->nist && strcmp(curve, curves->nist) == 0)))
 			return curves->nid;
 		curves++;
 	}
 	return -1;
 }
 
+
+/* Validate the requested curve naming convention. */
+static int check_curve2name(struct arg *args, struct sample_conv *conv,
+                            const char *file, int line, char **err)
+{
+	const char *format = args[0].data.str.area;
+
+	if (!strcasecmp(format, "iana") ||
+	    !strcasecmp(format, "ansi") || !strcasecmp(format, "nist"))
+		return 1;
+
+	memprintf(err, "expected 'iana', 'ansi' or 'nist'");
+	return 0;
+}
+
+/* Compare a sample string without requiring a terminating NUL. */
+static int curve_name_matches(const struct buffer *input, const char *name)
+{
+	return name && input->data == strlen(name) &&
+	       !strncasecmp(input->area, name, input->data);
+}
+
+static int sample_conv_curve2name(const struct arg *args, struct sample *smp,
+                                  void *private)
+{
+	struct curve *item, *canonical;
+	const char *format = args[0].data.str.area;
+	const char *name = NULL;
+
+	if (smp->data.type == SMP_T_SINT) {
+		for (item = curves_list; item->curve_id; item++) {
+			if (item->curve_id == smp->data.u.sint)
+				break;
+		}
+	}
+	else if (smp->data.type == SMP_T_STR) {
+		for (item = curves_list; item->curve_id; item++) {
+			if (curve_name_matches(&smp->data.u.str, item->ansi) ||
+			    curve_name_matches(&smp->data.u.str, item->iana) ||
+			    curve_name_matches(&smp->data.u.str, item->nist))
+				break;
+		}
+	}
+	else
+		return 0;
+
+	if (!item->curve_id)
+		return sample_convert(smp, SMP_T_STR);
+
+	/* Resolve compatibility aliases to the first entry for the group. */
+	for (canonical = curves_list; canonical->curve_id != item->curve_id; canonical++)
+		;
+
+	if (!strcasecmp(format, "iana"))
+		name = canonical->iana;
+	else if (!strcasecmp(format, "ansi"))
+		name = canonical->ansi;
+	else if (!strcasecmp(format, "nist"))
+		name = canonical->nist;
+
+	if (!name)
+		return sample_convert(smp, SMP_T_STR);
+
+	smp->data.type = SMP_T_STR;
+	smp->data.u.str.area = (char *)name;
+	smp->data.u.str.data = strlen(name);
+	smp->data.u.str.size = 0;
+	smp->flags |= SMP_F_CONST;
+	return 1;
+}
+
+/* ANY preserves the input type; curve2name only accepts integers and strings. */
+static struct sample_conv_kw_list curve_conv_kws = { ILH, {
+	{ "curve2name", sample_conv_curve2name, ARG1(1,STR), check_curve2name, SMP_T_ANY, SMP_T_STR },
+	{ NULL, NULL, 0, 0, 0 },
+}};
+
+INITCALL1(STG_REGISTER, sample_register_convs, &curve_conv_kws);

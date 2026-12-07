@@ -62,9 +62,13 @@
 #include <haproxy/tcpcheck.h>
 #include <haproxy/thread.h>
 #include <haproxy/time.h>
-#include <haproxy/tools.h>
 #include <haproxy/trace.h>
 #include <haproxy/vars.h>
+
+/* Dummy frontend used to create all checks sessions. */
+struct proxy checks_fe;
+
+#if defined(USE_TRACE)
 
 /* trace source and events */
 static void check_trace(enum trace_level level, uint64_t mask,
@@ -138,11 +142,6 @@ struct trace_source trace_check = {
 
 #define TRACE_SOURCE &trace_check
 INITCALL1(STG_REGISTER, trace_register_source, TRACE_SOURCE);
-
-
-/* Dummy frontend used to create all checks sessions. */
-struct proxy checks_fe;
-
 
 static inline void check_trace_buf(const struct buffer *buf, size_t ofs, size_t len)
 {
@@ -232,6 +231,9 @@ static void check_trace(enum trace_level level, uint64_t mask,
 		chunk_appendf(&trace_buf, " sc=%p(0x%08x)", check->sc, check->sc->flags);
 	}
 
+	if (check->type != PR_O2_TCPCHK_CHK)
+		return;
+
 	if (mask & CHK_EV_TCPCHK) {
 		const char *type;
 
@@ -282,6 +284,7 @@ static void check_trace(enum trace_level level, uint64_t mask,
 
 }
 
+#endif /* USE_TRACE */
 
 /**************************************************************************/
 /************************ Handle check results ****************************/
@@ -812,7 +815,7 @@ void chk_report_conn_err(struct check *check, int errno_bck, int expired)
 	}
 
 	errno = unclean_errno(errno_bck);
-	if (conn && !errno)
+	if (conn && !errno && !(conn->flags & CO_FL_FDLESS))
 		retrieve_errno_from_socket(conn);
 
 	TRACE_ENTER(CHK_EV_HCHK_END|CHK_EV_HCHK_ERR, check, 0, 0, (size_t[]){expired});
@@ -941,9 +944,13 @@ void chk_report_conn_err(struct check *check, int errno_bck, int expired)
 		/*
 		 * might be due to a server IP change.
 		 * Let's trigger a DNS resolution if none are currently running.
+		 * Only try the lock: resolvers take the server lock under it.
 		 */
-		if (check->server)
+		if (check->server && check->server->resolvers &&
+		    HA_SPIN_TRYLOCK(DNS_LOCK, &check->server->resolvers->lock) == 0) {
 			resolv_trigger_resolution(check->server->resolv_requester);
+			HA_SPIN_UNLOCK(DNS_LOCK, &check->server->resolvers->lock);
+		}
 
 	}
 	else if (conn->flags & CO_FL_WAIT_L6_CONN) {
@@ -1404,7 +1411,20 @@ struct task *process_chk_conn(struct task *t, void *context, unsigned int state)
 
 	check_release_buf(check, &check->bi);
 	check_release_buf(check, &check->bo);
-	_HA_ATOMIC_DEC(&th_ctx->running_checks);
+
+	if (unlikely(LIST_INLIST(&check->check_queue))) {
+		/*
+		 * If that check is still queued, and we're about to
+		 * purge it, then remove it from the queue, as it is
+		 * about to be freed.
+		 * This can happen if a server is deleted while the check
+		 * is queued.
+		 */
+		if (check->state & CHK_ST_PURGE)
+			LIST_DEL_INIT(&check->check_queue);
+	}
+	else
+		_HA_ATOMIC_DEC(&th_ctx->running_checks);
 	_HA_ATOMIC_DEC(&th_ctx->active_checks);
 	check->state &= ~(CHK_ST_INPROGRESS|CHK_ST_IN_ALLOC|CHK_ST_OUT_ALLOC);
 	check->state &= ~CHK_ST_READY;
@@ -1563,6 +1583,7 @@ void free_check(struct check *check)
 		ha_free(&check->tcpcheck);
 	}
 
+	LIST_DEL_INIT(&check->check_queue);
 	pool_free(pool_head_uniqueid, istptr(check->unique_id));
 	check->unique_id = IST_NULL;
 	ha_free(&check->pool_conn_name);
@@ -1679,10 +1700,10 @@ static int start_checks()
 	 * a shorter interval will start independently and will not dictate
 	 * too short an interval for all others.
 	 */
-	for (px = proxies_list; px; px = px->next) {
-		for (s = px->srv; s; s = s->next) {
+	list_for_each_entry(px, &main_proxies, el) {
+		list_for_each_entry(s, &px->servers, el_px) {
 			if ((px->options2 & PR_O2_USE_SBUF_CHECK) &&
-			    (s->check.tcpcheck->rs->flags & TCPCHK_RULES_MAY_USE_SBUF))
+			    (s->check.tcpcheck->rs && s->check.tcpcheck->rs->flags & TCPCHK_RULES_MAY_USE_SBUF))
 				s->check.state |= CHK_ST_USE_SMALL_BUFF;
 
 			if (s->check.state & CHK_ST_CONFIGURED) {
@@ -1711,7 +1732,7 @@ static int start_checks()
 	 * by the number of servers, weighted by the server's position in the
 	 * list.
 	 */
-	for (px = proxies_list; px; px = px->next) {
+	list_for_each_entry(px, &main_proxies, el) {
 		if ((px->options2 & PR_O2_CHK_ANY) == PR_O2_EXT_CHK) {
 			if (init_pid_list()) {
 				ha_alert("Starting [%s] check: out of memory.\n", px->id);
@@ -1719,7 +1740,7 @@ static int start_checks()
 			}
 		}
 
-		for (s = px->srv; s; s = s->next) {
+		list_for_each_entry(s, &px->servers, el_px) {
 			/* A task for the main check */
 			if (s->check.state & CHK_ST_CONFIGURED) {
 				if (s->check.type == PR_O2_EXT_CHK) {
@@ -1799,6 +1820,9 @@ int init_srv_check(struct server *srv)
 	if (!srv->do_check || !(srv->proxy->cap & PR_CAP_BE))
 		goto out;
 
+	if (!srv->check.type && (srv->proxy->options2 & PR_O2_CHK_ANY) != PR_O2_TCPCHK_CHK)
+		goto init;
+
 	check_type = srv->check.tcpcheck->rs->flags & TCPCHK_RULES_PROTO_CHK;
 
 	if (!(srv->flags & SRV_F_DYNAMIC)) {
@@ -1849,6 +1873,16 @@ int init_srv_check(struct server *srv)
 			srv->check.xprt = xprt_get(XPRT_QUIC);
 		else if (srv->check.use_ssl == 1)
 			srv->check.xprt = xprt_get(XPRT_SSL);
+	}
+
+	/* special case for log backends, we enforce stream socket type
+	 * if type is DGRAM because although log backends support UDP endpoints
+	 * there is no such thing as raw UDP checks, and we don't offer ICMP
+	 * checks, so let's stick to TCP (for checks) as per the documentation.
+	 */
+	if (srv->proxy->mode == PR_MODE_SYSLOG && srv->check.addr_type.proto_type == PROTO_TYPE_DGRAM) {
+		srv->check.addr_type.proto_type = PROTO_TYPE_STREAM;
+		srv->check.addr_type.xprt_type = PROTO_TYPE_STREAM;
 	}
 
 	/* Inherit the mux protocol from the server if not already defined for
@@ -1939,7 +1973,7 @@ int init_srv_check(struct server *srv)
 	}
 
   init:
-	err = init_check(&srv->check, srv->proxy->options2 & PR_O2_CHK_ANY);
+	err = init_check(&srv->check, srv->check.type ? srv->check.type : (srv->proxy->options2 & PR_O2_CHK_ANY));
 	if (err) {
 		ha_alert("config: %s '%s': unable to init check for server '%s' (%s).\n",
 			 proxy_type_str(srv->proxy), srv->proxy->id, srv->id, err);

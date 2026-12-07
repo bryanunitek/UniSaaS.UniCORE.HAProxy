@@ -17,6 +17,7 @@
 #include <haproxy/api.h>
 #include <haproxy/base64.h>
 #include <haproxy/cfgparse.h>
+#include <haproxy/global.h>
 #include <haproxy/h1.h>
 #include <haproxy/http-hdr.h>
 #include <haproxy/tools.h>
@@ -123,6 +124,8 @@ static int h1_validate_connect_authority(struct ist scheme, struct ist authority
 	if (!istlen(uri_port))
 		goto invalid_authority;
 	uri_host.len -= (istlen(uri_port) + 1);
+	if (!istlen(uri_host))
+		goto invalid_authority;
 
 	if (!host_hdr || !isttest(*host_hdr))
 		goto end;
@@ -217,7 +220,12 @@ static int h1_validate_mismatch_authority(struct ist scheme, struct ist authorit
  * function is safe for being called multiple times if multiple occurrences
  * are found. If the flag H1_MF_CLEAN_CONN_HDR, the header value is cleaned
  * up from "keep-alive" and "close" values. To do so, the header value is
- * rewritten in place and its length is updated.
+ * rewritten in place and its length is updated. The bytes freed at the end of
+ * the original value are replaced with spaces so that parsing the same area
+ * again (e.g. when the parser restarts on an incomplete message) gives the
+ * same value. However the removed values are not there anymore, so the caller
+ * must preserve the H1_MF_CONN_CLO and H1_MF_CONN_KAL flags across such
+ * restarts.
  */
 void h1_parse_connection_header(struct h1m *h1m, struct ist *value)
 {
@@ -270,11 +278,19 @@ void h1_parse_connection_header(struct h1m *h1m, struct ist *value)
 	  skip_val:
 		word.ptr = p = n;
 	}
+
+	/* blank the freed area to make the operation idempotent */
+	if ((h1m->flags & H1_MF_CLEAN_CONN_HDR) && value->ptr + value->len < e)
+		memset(value->ptr + value->len, ' ', e - (value->ptr + value->len));
 }
 
 /* Parse the Upgrade: header of an HTTP/1 request.
  * If "websocket" is found, set H1_MF_UPG_WEBSOCKET flag
- * If "h2c" or "h2" found, the value is skipped.
+ * If "h2c" or "h2" found and the flag H1_MF_CLEAN_CONN_HDR is set, the value is
+ * skipped. The header value is rewritten in place and the bytes freed at the
+ * end of the original value are replaced with spaces so that parsing the same
+ * area again gives the same value. Without H1_MF_CLEAN_CONN_HDR, the value is
+ * never modified.
  */
 void h1_parse_upgrade_header(struct h1m *h1m, struct ist *value)
 {
@@ -300,8 +316,16 @@ void h1_parse_upgrade_header(struct h1m *h1m, struct ist *value)
 
 		if (isteqi(word, ist("websocket")))
 			h1m->flags |= H1_MF_UPG_WEBSOCKET;
-		else if (isteqi(word, ist("h2c")) || isteqi(word, ist("h2")))
+		else if ((h1m->flags & H1_MF_CLEAN_CONN_HDR) &&
+			 (isteqi(word, ist("h2c")) || isteqi(word, ist("h2"))))
 			goto skip_val;
+		else if (!isteqi(word, ist("webtransport"))) {
+			/* neither websocket nor h2c nor n2 nor webtransport,
+			 * maybe we have to delete other values.
+			 */
+			if (http_harden(HTTP_HRD_REJ_UNEXP_REQ_UPG))
+				goto skip_val;
+		}
 
 		if (value->ptr + value->len == p) {
 			/* no rewrite done till now */
@@ -316,6 +340,10 @@ void h1_parse_upgrade_header(struct h1m *h1m, struct ist *value)
 	  skip_val:
 		word.ptr = p = n;
 	}
+
+	/* blank the freed area to make the operation idempotent */
+	if ((h1m->flags & H1_MF_CLEAN_CONN_HDR) && value->ptr + value->len < e)
+		memset(value->ptr + value->len, ' ', e - (value->ptr + value->len));
 
 	if (istlen(*value))
 		h1m->flags |= H1_MF_UPG_HDR;
@@ -428,13 +456,21 @@ int h1_headers_to_hdr_list(char *start, const char *stop,
 
 	if (h1m->flags & H1_MF_HDRS_ONLY) {
 		state = H1_MSG_HDR_FIRST;
-		h1m->next = 0;
+		h1m->flags &= (H1_MF_RESTART_MASK|H1_MF_VER_11);
+		h1m->curr_len = h1m->body_len = h1m->next = 0;
 	}
 	else {
 		state = h1m->state;
 		if (h1m->state != H1_MSG_RQBEFORE && h1m->state != H1_MSG_RPBEFORE)
 			restarting = 1;
 	}
+
+	/* When restarting from an interrupted state, the start line elements
+	 * were not set by this call. They are not used in this case but let's
+	 * make sure they never point to random locations (rq and st members
+	 * are at the same places).
+	 */
+	sl.rq.m = sl.rq.u = sl.rq.v = ist2(start, 0);
 
 	ptr   = start + h1m->next;
 	end   = stop;
@@ -481,8 +517,15 @@ int h1_headers_to_hdr_list(char *start, const char *stop,
 
 	case H1_MSG_RQMETH:
 	http_msg_rqmeth:
-		if (likely(HTTP_IS_TOKEN(*ptr)))
+		if (likely(HTTP_IS_TOKEN(*ptr))) {
+			if (unlikely(islower((unsigned char)*ptr))) {
+				if (http_harden(HTTP_HRD_REJ_LCASE_METHOD)) {
+					state = H1_MSG_RQMETH;
+					goto http_msg_invalid;
+				}
+			}
 			EAT_AND_JUMP_OR_RETURN(ptr, end, http_msg_rqmeth, http_msg_ood, state, H1_MSG_RQMETH);
+		}
 
 		if (likely(HTTP_IS_SPHT(*ptr))) {
 			sl.rq.m.len = ptr - sl.rq.m.ptr;
@@ -534,7 +577,8 @@ int h1_headers_to_hdr_list(char *start, const char *stop,
 	http_msg_rquri2:
 		if (likely((unsigned char)(*ptr - 33) <= 93)) { /* 33 to 126 included */
 			if (*ptr == '#') {
-				if (h1m->err_pos < -1) /* PR_O2_REQBUG_OK not set */
+				if (h1m->err_pos < -1 || /* PR_O2_REQBUG_OK not set */
+				    !(global.acc_hreq_vio & (1U << HTTP_VIO_URL_FRAG))) /* !fragment-in-url */
 					goto invalid_char;
 				if (h1m->err_pos == -1) /* PR_O2_REQBUG_OK set: just log */
 					h1m->err_pos = ptr - start + skip;
@@ -551,7 +595,7 @@ int h1_headers_to_hdr_list(char *start, const char *stop,
 			 * accept-unsafe-violations-in-http-request is enabled in the frontend.
 			 * In any case, we capture the faulty char.
 			 */
-			if (h1m->err_pos < -1)
+			if (h1m->err_pos < -1 || !(global.acc_hreq_vio & (1U << HTTP_VIO_URL_NON_ASCII)))
 				goto invalid_char;
 			if (h1m->err_pos == -1)
 				h1m->err_pos = ptr - start + skip;
@@ -687,7 +731,7 @@ int h1_headers_to_hdr_list(char *start, const char *stop,
 		if (likely(HTTP_IS_SPHT(*ptr))) {
 			sl.st.v.len = ptr - sl.st.v.ptr;
 
-			if ((sl.st.v.len == 8) &&
+			if (!restarting && (sl.st.v.len == 8) &&
 			    (*(sl.st.v.ptr + 5) > '1' ||
 			     (*(sl.st.v.ptr + 5) == '1' && *(sl.st.v.ptr + 7) >= '1')))
 				h1m->flags |= H1_MF_VER_11;
@@ -713,14 +757,16 @@ int h1_headers_to_hdr_list(char *start, const char *stop,
 	case H1_MSG_RPCODE:
 	http_msg_rpcode:
 		if (likely(HTTP_IS_DIGIT(*ptr))) {
-			if (ptr - sl.st.c.ptr >= 3) {
-				/* more than 3 digits */
-				if (h1m->err_pos == -1) /* only capture the error pointer */
-					h1m->err_pos = ptr - start + skip;
-				else if (h1m->err_pos < -1 || sl.st.status >= ((uint16_t)~0 - 9) / 10) {
+			if (!restarting && ptr - sl.st.c.ptr >= 3) {
+				/* more than 3 digits (checked again after a restart) */
+				if (sl.st.status >= ((uint16_t)~0 - 9) / 10 || h1m->err_pos < -1 ||
+				    !(global.acc_hres_vio & (1U << HTTP_VIO_STATUS_LONG))) {
 					/* strict checks or risk of overflow */
 					state = H1_MSG_RPCODE;
 					goto http_msg_invalid;
+				} else if (h1m->err_pos == -1) {
+					/* only capture the error pointer */
+					h1m->err_pos = ptr - start + skip;
 				}
 			}
 			sl.st.status = sl.st.status * 10 + *ptr - '0';
@@ -734,6 +780,16 @@ int h1_headers_to_hdr_list(char *start, const char *stop,
 
 		if (likely(HTTP_IS_SPHT(*ptr))) {
 			sl.st.c.len = ptr - sl.st.c.ptr;
+			if (sl.st.c.len < 3) {
+				/* less than 3 digits */
+				if (h1m->err_pos < -1 || !(global.acc_hres_vio & (1U << HTTP_VIO_STATUS_SHORT))) {
+					state = H1_MSG_RPCODE;
+					goto http_msg_invalid;
+				} else if (h1m->err_pos == -1) {
+					/* only capture the error pointer */
+					h1m->err_pos = ptr - start + skip;
+				}
+			}
 			EAT_AND_JUMP_OR_RETURN(ptr, end, http_msg_rpcode_sp, http_msg_ood, state, H1_MSG_RPCODE_SP);
 		}
 
@@ -808,6 +864,13 @@ int h1_headers_to_hdr_list(char *start, const char *stop,
 				/* turn it to lower case if needed */
 				if (isupper((unsigned char)*ptr) && h1m->flags & H1_MF_TOLOWER)
 					*ptr = tolower((unsigned char)*ptr);
+				else if (unlikely(*ptr == '_')) {
+					if ((h1m->state != H1_MSG_TRAILERS && http_harden(HTTP_HRD_REJ_USCORE_HDR_NAM)) ||
+					    (h1m->state == H1_MSG_TRAILERS && http_harden(HTTP_HRD_REJ_USCORE_TLR_NAM))) {
+						state = H1_MSG_RQMETH;
+						goto http_msg_invalid;
+					}
+				}
 			}
 			EAT_AND_JUMP_OR_RETURN(ptr, end, http_msg_hdr_name, http_msg_ood, state, H1_MSG_HDR_NAME);
 		}
@@ -821,7 +884,9 @@ int h1_headers_to_hdr_list(char *start, const char *stop,
 			EAT_AND_JUMP_OR_RETURN(ptr, end, http_msg_hdr_l1_sp, http_msg_ood, state, H1_MSG_HDR_L1_SP);
 		}
 
-		if (likely(h1m->err_pos < -1) || *ptr == '\n') {
+		if (likely(h1m->err_pos < -1) || *ptr == '\n' ||
+		    (!(h1m->flags & H1_MF_RESP) && !(global.acc_hreq_vio & (1U << HTTP_VIO_HDR_NAME_NON_TOK))) ||
+		    ((h1m->flags & H1_MF_RESP) && !(global.acc_hres_vio & (1U << HTTP_VIO_HDR_NAME_NON_TOK)))) {
 			state = H1_MSG_HDR_NAME;
 			goto http_msg_invalid;
 		}
@@ -857,6 +922,11 @@ int h1_headers_to_hdr_list(char *start, const char *stop,
 	case H1_MSG_HDR_L1_LWS:
 	http_msg_hdr_l1_lws:
 		if (likely(HTTP_IS_SPHT(*ptr))) {
+			/* OBS-fold: either reject header folding or transform CR/LF to LWS */
+			if (http_harden(HTTP_HRD_REJ_HDR_FOLD)) {
+				state = H1_MSG_HDR_L1_LWS;
+				goto http_msg_invalid;
+			}
 			if (!skip_update) {
 				/* replace HT,CR,LF with spaces */
 				for (; start + sov < ptr; sov++)
@@ -874,21 +944,21 @@ int h1_headers_to_hdr_list(char *start, const char *stop,
 		 * points to the first character of the value.
 		 */
 
-		/* speedup: we'll skip packs of 4 or 8 bytes not containing bytes 0x0D
+		/* speedup: we'll skip packs of 4 or 8 bytes not containing bytes 0x1F
 		 * and lower. In fact since most of the time is spent in the loop, we
-		 * also remove the sign bit test so that bytes 0x8e..0x0d break the
+		 * also remove the sign bit test so that bytes 0xA0..0x1F break the
 		 * loop, but we don't care since they're very rare in header values.
 		 */
 #ifdef HA_UNALIGNED_LE64
 		while (ptr <= end - sizeof(long)) {
-			if (is_char8_below_opt(*(ulong *)ptr, 0x0e))
+			if (is_char8_outside(*(ulong *)ptr, 0x20, 0x7e))
 				goto http_msg_hdr_val2;
 			ptr += sizeof(long);
 		}
 #endif
 #ifdef HA_UNALIGNED_LE
 		while (ptr <= end - sizeof(int)) {
-			if (is_char4_below_opt(*(uint *)ptr, 0x0e))
+			if (is_char4_outside(*(uint *)ptr, 0x20, 0x7e))
 				goto http_msg_hdr_val2;
 			ptr += sizeof(int);
 		}
@@ -898,28 +968,44 @@ int h1_headers_to_hdr_list(char *start, const char *stop,
 			goto http_msg_ood;
 		}
 	http_msg_hdr_val2:
-		if (likely(!*ptr)) {
-			/* RFC9110 clarified that NUL is explicitly forbidden in header values
-			 * (like CR and LF).
+		if (unlikely((uchar)*ptr < 0x20 || *ptr == 0x7f)) { /* NUL, CTL, TAB, CR/LF */
+			if (likely(!*ptr)) {
+				/* RFC9110 clarified that NUL is explicitly forbidden in header values
+				 * (like CR and LF).
+				 */
+				if (h1m->err_pos < -1 || /* PR_O2_R*BUG_OK not set */
+				    (!(h1m->flags & H1_MF_RESP) && !(global.acc_hreq_vio & HTTP_VIO_HDR_VALUE_NUL)) ||
+				    ((h1m->flags & H1_MF_RESP) && !(global.acc_hres_vio & HTTP_VIO_HDR_VALUE_NUL))) {
+					state = H1_MSG_HDR_VAL;
+					goto http_msg_invalid;
+				}
+				if (h1m->err_pos == -1) /* PR_O2_REQBUG_OK set: just log */
+					h1m->err_pos = ptr - start + skip;
+			}
+
+			if (likely(HTTP_IS_CRLF(*ptr))) {
+				eol = ptr - start;
+				/* Note: we could also copy eol into ->eoh so that we have the
+				 * real header end in case it ends with lots of LWS, but is this
+				 * really needed ?
+				 */
+				if (likely(*ptr == '\r'))
+					EAT_AND_JUMP_OR_RETURN(ptr, end, http_msg_hdr_l2_lf, http_msg_ood, state, H1_MSG_HDR_L2_LF);
+				goto http_msg_hdr_l2_lf;
+			}
+
+			/* CR/LF/NUL have already been deal with, only remain
+			 * CTL/HT/DEL, OK in default mode, but only HT is
+			 * allowed in strict mode.
 			 */
-			if (h1m->err_pos < -1) { /* PR_O2_REQBUG_OK not set */
+			if (*ptr != 9 && http_harden(HTTP_HRD_REJ_CTL_IN_HDR)) {
 				state = H1_MSG_HDR_VAL;
 				goto http_msg_invalid;
 			}
-			if (h1m->err_pos == -1) /* PR_O2_REQBUG_OK set: just log */
-				h1m->err_pos = ptr - start + skip;
 		}
-		if (likely(!HTTP_IS_CRLF(*ptr)))
-			EAT_AND_JUMP_OR_RETURN(ptr, end, http_msg_hdr_val2, http_msg_ood, state, H1_MSG_HDR_VAL);
 
-		eol = ptr - start;
-		/* Note: we could also copy eol into ->eoh so that we have the
-		 * real header end in case it ends with lots of LWS, but is this
-		 * really needed ?
-		 */
-		if (likely(*ptr == '\r'))
-			EAT_AND_JUMP_OR_RETURN(ptr, end, http_msg_hdr_l2_lf, http_msg_ood, state, H1_MSG_HDR_L2_LF);
-		goto http_msg_hdr_l2_lf;
+		/* OK, not < 0x20 or a valid one (e.g. tab) */
+		EAT_AND_JUMP_OR_RETURN(ptr, end, http_msg_hdr_val2, http_msg_ood, state, H1_MSG_HDR_VAL);
 
 	case H1_MSG_HDR_L2_LF:
 	http_msg_hdr_l2_lf:
@@ -929,6 +1015,11 @@ int h1_headers_to_hdr_list(char *start, const char *stop,
 	case H1_MSG_HDR_L2_LWS:
 	http_msg_hdr_l2_lws:
 		if (unlikely(HTTP_IS_SPHT(*ptr))) {
+			/* OBS-fold: either reject header folding or transform CR/LF to LWS */
+			if (http_harden(HTTP_HRD_REJ_HDR_FOLD)) {
+				state = H1_MSG_HDR_L2_LWS;
+				goto http_msg_invalid;
+			}
 			if (!skip_update) {
 				/* LWS: replace HT,CR,LF with spaces */
 				for (; start + eol < ptr; eol++)
@@ -979,12 +1070,47 @@ int h1_headers_to_hdr_list(char *start, const char *stop,
 						break;
 				}
 
+				/* we may have to delete headers with underscores
+				 * in their names. These ones are already marked
+				 * as found when not rejected so we can avoid a
+				 * costly lookup in normal times.
+				 */
+				if (unlikely(http_hdng_chk.found & HTTP_HRD_REJ_USCORE_HDR_NAM) &&
+				    ((h1m->state != H1_MSG_TRAILERS && istlen(istfind(n, '_')) &&
+				      http_harden(HTTP_HRD_DEL_USCORE_HDR_NAM)) ||
+				     (h1m->state == H1_MSG_TRAILERS && istlen(istfind(n, '_')) &&
+				      http_harden(HTTP_HRD_DEL_USCORE_TLR_NAM)))) {
+					/* skip it, so it won't be added */
+					break;
+				}
+
+
+				/* we may have to delete unregistered header names (X-) */
+				if (h1m->state != H1_MSG_TRAILERS &&
+				    unlikely((http_hdng_chk.rules & HTTP_HRD_DEL_UNREG_HDR) &&
+					     (n.len > 1 && n.ptr[1] == '-' &&
+					      (n.ptr[0] == 'x' || n.ptr[0] == 'X'))) &&
+				    http_harden(HTTP_HRD_DEL_UNREG_HDR)) {
+					/* skip it, so it won't be added */
+					break;
+				}
+				else if (h1m->state == H1_MSG_TRAILERS &&
+				    unlikely((http_hdng_chk.rules & HTTP_HRD_DEL_UNREG_TLR) &&
+					     (n.len > 1 && n.ptr[1] == '-' &&
+					      (n.ptr[0] == 'x' || n.ptr[0] == 'X'))) &&
+				    http_harden(HTTP_HRD_DEL_UNREG_TLR)) {
+					/* skip it, so it won't be added */
+					break;
+				}
+
 				if (isteqi(n, ist("transfer-encoding"))) {
 					ret = h1_parse_xfer_enc_header(h1m, v);
 					if (ret < 0) {
-						/* For the response only, don't report error if PR_O2_RSPBUG_OK is set
-						 * and the error can be hidden */
-						if (ret == -2 || !(h1m->flags & H1_MF_RESP) || (h1m->err_pos < -1)) {
+						/* Unparsable transfer-encoding. For the response only, don't report
+						 * error if PR_O2_RSPBUG_OK is set and the error can be hidden.
+						 */
+						if (ret == -2 || !(h1m->flags & H1_MF_RESP) || (h1m->err_pos < -1) ||
+						    !(global.acc_hres_vio & (1U << HTTP_VIO_TE_BAD))) {
 							state = H1_MSG_HDR_L2_LWS;
 							ptr = v.ptr; /* Set ptr on the error */
 							goto http_msg_invalid;
@@ -1042,7 +1168,12 @@ int h1_headers_to_hdr_list(char *start, const char *stop,
 							ptr = v.ptr; /* Set ptr on the error */
 							goto http_msg_invalid;
 						}
-						/* if the same host, skip it */
+						/* if the same host, skip or reject it */
+						if (http_harden(HTTP_HRD_REJ_DUP_HOST_HDR)) {
+							state = H1_MSG_HDR_L2_LWS;
+							ptr = v.ptr; /* Set ptr on the error */
+							goto http_msg_invalid;
+						}
 						break;
 					}
 				}
@@ -1090,7 +1221,8 @@ int h1_headers_to_hdr_list(char *start, const char *stop,
 		if (!(h1m->flags & (H1_MF_HDRS_ONLY|H1_MF_RESP))) {
 			struct http_uri_parser parser = http_uri_parser_init(sl.rq.u);
 			struct ist scheme, authority = IST_NULL;
-			int ret;
+			int ret = 0;
+			int bad_authority = 0;
 
 			/* WT: gcc seems to see a path where sl.rq.u.ptr was used
 			 * uninitialized, but it doesn't know that the function is
@@ -1116,8 +1248,9 @@ int h1_headers_to_hdr_list(char *start, const char *stop,
 			case URI_PARSER_FORMAT_ABSURI_OR_AUTHORITY:
 				scheme = http_parse_scheme(&parser);
 				authority = http_parse_authority(&parser, 1);
-				if (http_authority_has_forbidden_char(authority)) {
-					if (h1m->err_pos < -1) {
+				bad_authority = http_authority_has_forbidden_char(authority);
+				if (bad_authority) {
+					if (h1m->err_pos < -1 || !(global.acc_hreq_vio & (1U << HTTP_VIO_AUTH_UNPARSABLE))) {
 						state = H1_MSG_LAST_LF;
 						/* WT: gcc seems to see a path where sl.rq.u.ptr was used
 						 * uninitialized, but it doesn't know that the function is
@@ -1141,8 +1274,19 @@ int h1_headers_to_hdr_list(char *start, const char *stop,
 					if (host_idx != -1)
 						host = &hdr[host_idx].v;
 					ret = h1_validate_connect_authority(scheme, authority, host);
+
+					/* RFC9112#3.2.3: the authority-form only contains
+					 * "uri-host:port". The authority was validated
+					 * without any userinfo, path or query, which must
+					 * then not be present since the request target is
+					 * forwarded as-is.
+					 */
+					if (!ret && (istptr(authority) != istptr(sl.rq.u) ||
+						     istlen(authority) != istlen(sl.rq.u)))
+						ret = -1;
+
 					if (ret < 0) {
-						if (h1m->err_pos < -1) {
+						if (h1m->err_pos < -1 || !(global.acc_hreq_vio & (1U << HTTP_VIO_AUTH_CONNECT_INV))) {
 							state = H1_MSG_LAST_LF;
 							/* WT: gcc seems to see a path where sl.rq.u.ptr was used
 							 * uninitialized, but it doesn't know that the function is
@@ -1158,10 +1302,30 @@ int h1_headers_to_hdr_list(char *start, const char *stop,
 				}
 				else { /* Scheme found:  MUST be an absolute-URI */
 					struct ist host = IST_NULL;
+					struct ist uri_host = authority;
+					struct ist uri_port = http_get_host_port(authority);
 
 					if (sl.rq.meth == HTTP_METH_CONNECT) {
 						ptr = sl.rq.u.ptr; /* Set ptr on the error */
 						goto http_msg_invalid;
+					}
+
+					/* RFC9110#4.2.1/4.2.2: an http(s) URI with an
+					 * empty host is invalid. Otherwise the target
+					 * seen by the rules (no host) would differ from
+					 * the one some servers would find in the URI.
+					 */
+					if (isttest(uri_port))
+						uri_host.len -= istlen(uri_port) + 1;
+					if (!istlen(uri_host) &&
+					    (isteqi(scheme, ist("http://")) || isteqi(scheme, ist("https://")))) {
+						if (h1m->err_pos < -1 || !(global.acc_hreq_vio & (1U << HTTP_VIO_AUTH_EMPTY_HOST))) {
+							state = H1_MSG_LAST_LF;
+							ptr = sl.rq.u.ptr; /* Set ptr on the error */
+							goto http_msg_invalid;
+						}
+						if (h1m->err_pos == -1) /* capture the error pointer */
+							h1m->err_pos = sl.rq.u.ptr - start + skip; /* >= 0 now */
 					}
 
 					if (host_idx != -1)
@@ -1170,15 +1334,35 @@ int h1_headers_to_hdr_list(char *start, const char *stop,
 					if (isttest(host) && !isteqi(authority, host)) {
 						ret = h1_validate_mismatch_authority(scheme, authority, host);
 						if (ret < 0) {
-							if (h1m->err_pos < -1) {
+							if (h1m->err_pos < -1 || !(global.acc_hreq_vio & (1U << HTTP_VIO_AUTH_HOST_DIFF))) {
 								state = H1_MSG_LAST_LF;
 								ptr = host.ptr; /* Set ptr on the error */
 								goto http_msg_invalid;
 							}
 							if (h1m->err_pos == -1) /* capture the error pointer */
-								h1m->err_pos = v.ptr - start + skip; /* >= 0 now */
+								h1m->err_pos = host.ptr - start + skip; /* >= 0 now */
 						}
 					}
+				}
+
+				/* No Host header: the authority of the request target is
+				 * the host (RFC9112#3.2.2 and 3.2.3). Add a Host header
+				 * with its value A default port is removed.
+				 */
+				if (!ret && host_idx == -1 && istlen(authority) && hdr && !skip_update &&
+				    !bad_authority) {
+					struct ist new_host = authority;
+					struct ist port = http_get_host_port(authority);
+
+					if (unlikely(hdr_count >= hdr_num)) {
+						state = H1_MSG_LAST_LF;
+						goto http_output_full;
+					}
+					if (isttest(port) && http_is_default_port(scheme, port))
+						new_host.len -= istlen(port) + 1;
+					hdr[hdr_count] = hdr[hdr_count - 1];
+					http_set_hdr(&hdr[hdr_count - 1], ist("host"), new_host);
+					hdr_count++;
 				}
 				break;
 
@@ -1191,6 +1375,11 @@ int h1_headers_to_hdr_list(char *start, const char *stop,
 		state = H1_MSG_DATA;
 		if (h1m->flags & H1_MF_XFER_ENC) {
 			if (h1m->flags & H1_MF_CLEN) {
+				if (http_harden(HTTP_HRD_REJ_CL_TE)) {
+					/* strict mode: we don't want to accept that one */
+					goto http_msg_invalid;
+				}
+
 				/* T-E + C-L: force close and remove C-L */
 				if (!h1_do_not_close_on_insecure_t_e)
 					h1m->flags |= H1_MF_CONN_CLO;

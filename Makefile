@@ -60,12 +60,14 @@
 #   USE_WURFL               : enable WURFL detection library from Scientiamobile
 #   USE_OBSOLETE_LINKER     : use when the linker fails to emit __start_init/__stop_init
 #   USE_THREAD_DUMP         : use the more advanced thread state dump system. Automatic.
-#   USE_OT                  : enable the OpenTracing filter
 #   USE_MEMORY_PROFILING    : enable the memory profiler. Linux-glibc only.
 #   USE_LIBATOMIC           : force to link with/without libatomic. Automatic.
 #   USE_PTHREAD_EMULATION   : replace pthread's rwlocks with ours
 #   USE_SHM_OPEN            : use shm_open() for features that can make use of shared memory
 #   USE_KTLS                : use kTLS.(requires at least Linux 4.17).
+#   USE_FCGI                : enable the FCGI subsystem. Always on.
+#   USE_H2                  : enable HTTP/2 subsystem. Always on.
+#   USE_SPOE                : enable the SPOE subsystem. Always on.
 #
 # Options can be forced by specifying "USE_xxx=1" or can be disabled by using
 # "USE_xxx=" (empty string). The list of enabled and disabled options for a
@@ -94,7 +96,7 @@
 #   SILENT_DEFINE may be used to specify other defines which will not be
 #     reported by "haproxy -vv".
 #   EXTRA   is used to force building or not building some extra tools.
-#   EXTRA_MAKE space-separated list of external addons using a Makefile.inc
+#   EXTRA_MAKE space-separated list of external addons using a Makefile.mk
 #   DESTDIR is not set by default and is used for installation only.
 #           It might be useful to set DESTDIR if you want to install haproxy
 #           in a sandbox.
@@ -125,11 +127,6 @@
 #   LUA_INC        : force the include path to lua
 #   LUA_LIB_NAME   : force the lib name (or automatically evaluated, by order of
 #                    priority: lua5.5, lua55, lua5.4, lua54, lua5.3, lua53, lua).
-#   OT_DEBUG       : compile the OpenTracing filter in debug mode
-#   OT_INC         : force the include path to libopentracing-c-wrapper
-#   OT_LIB         : force the lib path to libopentracing-c-wrapper
-#   OT_RUNPATH     : add RUNPATH for libopentracing-c-wrapper to haproxy executable
-#   OT_USE_VARS    : allows the use of variables for the OpenTracing context
 #   IGNOREGIT      : ignore GIT commit versions if set.
 #   VERSION        : force haproxy version reporting.
 #   SUBVERS        : add a sub-version (eg: platform, model, ...).
@@ -147,6 +144,21 @@ include include/make/errors.mk
 include include/make/compiler.mk
 include include/make/options.mk
 
+#### Addons
+# External addons are loaded through EXTRA_MAKE after the options are set up.
+# Their Makefile.mk fragments may declare options, objects, includes, flags,
+# a late hook and install targets through the EXTRA_* variables consumed later
+# in this Makefile.
+EXTRA_USE_OPTS      =
+EXTRA_CFLAGS       =
+EXTRA_INCLUDES      =
+EXTRA_LATE_HOOK     =
+EXTRA_LDFLAGS       =
+EXTRA_INSTALL       =
+EXTRA_UNINSTALL     =
+# External fragments may define rules; keep "all" as the default goal.
+.DEFAULT_GOAL := all
+
 #### Installation options.
 DESTDIR =
 INSTALL = install
@@ -160,7 +172,7 @@ DOCDIR = $(PREFIX)/doc/haproxy
 # following list (use the default "generic" if uncertain) :
 #    linux-glibc, linux-glibc-legacy, linux-musl, solaris, freebsd, freebsd-glibc,
 #    dragonfly, openbsd, netbsd, cygwin, haiku, aix51, aix52, aix72-gcc, osx, generic,
-#    custom
+#    custom, tiny
 TARGET =
 
 #### No longer used
@@ -184,8 +196,16 @@ $(call $(complain),the "ARCH" variable was forced to "$(ARCH)" but is no \
 endif
 
 #### Toolchain options.
-CC = cc
+# CROSS_TOOLCHAIN is an optional prefix for the target's tools, e.g.
+# CROSS_TOOLCHAIN=arm-linux-gnueabi- for arm-linux-gnueabi-gcc, -nm, etc.
+CROSS_TOOLCHAIN =
+CC = $(if $(CROSS_TOOLCHAIN),$(CROSS_TOOLCHAIN)gcc,cc)
 LD = $(CC)
+NM = $(CROSS_TOOLCHAIN)nm
+OBJCOPY = $(CROSS_TOOLCHAIN)objcopy
+OBJDUMP = $(CROSS_TOOLCHAIN)objdump
+READELF = $(CROSS_TOOLCHAIN)readelf
+XZ = xz
 
 #### Default optimizations
 # Those are integrated early in the list of CFLAGS, and may be overridden by
@@ -344,22 +364,19 @@ use_opts = USE_EPOLL USE_KQUEUE USE_NETFILTER USE_POLL                        \
            USE_TPROXY USE_LINUX_TPROXY USE_LINUX_CAP                          \
            USE_LINUX_SPLICE USE_LIBCRYPT USE_CRYPT_H USE_ENGINE               \
            USE_GETADDRINFO USE_OPENSSL USE_OPENSSL_WOLFSSL USE_OPENSSL_AWSLC  \
-           USE_ECH USE_TRACE                                                  \
+           USE_ECH USE_TRACE USE_FCGI USE_H2 USE_SPOE                         \
            USE_SSL USE_LUA USE_ACCEPT4 USE_CLOSEFROM USE_ZLIB USE_SLZ         \
            USE_CPU_AFFINITY USE_TFO USE_NS USE_DL USE_RT USE_LIBATOMIC        \
            USE_MATH USE_DEVICEATLAS USE_51DEGREES                             \
            USE_WURFL USE_OBSOLETE_LINKER USE_PRCTL USE_PROCCTL                \
-           USE_THREAD_DUMP USE_EVPORTS USE_OT USE_QUIC USE_PROMEX             \
-           USE_MEMORY_PROFILING USE_SHM_OPEN                                  \
+           USE_THREAD_DUMP USE_EVPORTS USE_QUIC USE_PROMEX                    \
+           USE_MEMORY_PROFILING USE_SHM_OPEN USE_MINIDEBUG                    \
            USE_STATIC_PCRE USE_STATIC_PCRE2                                   \
            USE_PCRE USE_PCRE_JIT USE_PCRE2 USE_PCRE2_JIT                      \
-           USE_QUIC_OPENSSL_COMPAT USE_KTLS
+           USE_QUIC_OPENSSL_COMPAT USE_KTLS $(EXTRA_USE_OPTS)
 
 # preset all variables for all supported build options among use_opts
 $(reset_opts_vars)
-
-# Check that any USE_* variable that was forced actually exist.
-$(warn_unknown_options)
 
 #### Target system options
 
@@ -370,6 +387,15 @@ USE_POLL   = default
 # traces are always enabled
 USE_TRACE  = default
 
+# FCGI is always enabled
+USE_FCGI = default
+
+# HTTP/2 is always enabled
+USE_H2 = default
+
+# SPOE is always enabled
+USE_SPOE = default
+
 # SLZ is always supported unless explicitly disabled by passing USE_SLZ=""
 # or disabled by enabling ZLIB using USE_ZLIB=1
 ifeq ($(USE_ZLIB:0=),)
@@ -379,6 +405,13 @@ endif
 # generic system target has nothing specific
 ifeq ($(TARGET),generic)
   set_target_defaults = $(call default_opts,USE_POLL USE_TPROXY)
+endif
+
+# For embedded systems or to be used as a base, tiniest binary with fewest
+# features. Only poll() is enabled to avoid issues with select().
+ifeq ($(TARGET),tiny)
+  set_target_defaults = $(call disable_opts,$(use_opts)) $(call enable_opts,USE_POLL)
+  INSTALL = install -v
 endif
 
 # Haiku
@@ -519,7 +552,7 @@ endif
 # holding the same names in the current directory.
 
 ifeq ($(IGNOREGIT),)
-  VERSION := $(shell [ -d .git/. ] && (git describe --tags --match 'v*' --abbrev=0 | cut -c 2-) 2>/dev/null)
+  VERSION := $(shell [ -e .git ] && (git describe --tags --match 'v*' --abbrev=0 | cut -c 2-) 2>/dev/null)
   ifneq ($(VERSION),)
     # OK git is there and works.
     SUBVERS := $(shell comms=`git log --format=oneline --no-merges v$(VERSION).. 2>/dev/null | wc -l | tr -d '[:space:]'`; commit=`(git log -1 --pretty=%h --abbrev=6) 2>/dev/null`; [ $$comms -gt 0 ] && echo "-$$commit-$$comms")
@@ -547,8 +580,34 @@ OPTIONS_CFLAGS  =
 OPTIONS_LDFLAGS =
 OPTIONS_OBJS    =
 
-#### Extra objects to be built and integrated (used only for development)
+#### Extra objects to be built and integrated, including external addons
 EXTRA_OBJS =
+
+# A compressed table of the symbols which are not exported (mostly the static
+# functions) may be stored into the executable's .gnu_debugdata section, so
+# that backtraces still name them once the executable is stripped or when its
+# file is unreachable. This is the "MiniDebugInfo" format that gdb reads too,
+# so gdb benefits from it as well. It is produced after the link using nm,
+# objcopy and xz, hence it is enabled by default only when the three are
+# available, together with the readelf that scripts/minidbg.sh needs, and the
+# compiler produces ELF objects, as the placeholders are ELF-specific. That
+# script appends the table to the program just linked, which moves nothing, so
+# it needs neither reserved room nor a second link.
+# Try to get something that works with most version of nm, objcopy and readelf.
+# This should work with GNU binutils, LLVM tools, elftoolchain, and OpenBSD's
+# nm.
+ifeq ($(origin USE_MINIDEBUG),undefined)
+USE_MINIDEBUG := $(if $(and $(shell command -v $(XZ) 2>/dev/null || :),$(shell $(CC) -dM -E -xc - </dev/null 2>/dev/null | grep __ELF__),$(shell \
+	printf 'static int _probe_local;\nint _probe_global;\nint main(void){ return _probe_local + _probe_global; }\n' > .minidbg_probe.c && \
+	$(CC) -rdynamic .minidbg_probe.c -o .minidbg_probe >/dev/null 2>&1 && \
+	$(NM) -P .minidbg_probe 2>/dev/null | grep -q '^_probe_local ' && \
+	$(NM) -D -P .minidbg_probe 2>/dev/null | grep -q '^_probe_global ' && \
+	printf '_probe_global\n' > .minidbg_probe.syms && \
+	$(OBJCOPY) --only-keep-debug .minidbg_probe .minidbg_probe.dbg 2>/dev/null && \
+	$(OBJCOPY) -S --remove-section .comment --keep-symbols=.minidbg_probe.syms .minidbg_probe.dbg .minidbg_probe.mini 2>/dev/null && \
+	$(READELF) -hW -SW -lW .minidbg_probe >/dev/null 2>&1 && echo 1; \
+	rm -f .minidbg_probe.c .minidbg_probe .minidbg_probe.syms .minidbg_probe.dbg .minidbg_probe.mini)),1,)
+endif
 
 # This variable collects all USE_* values except those set to "implicit". This
 # is used to report a list of all flags which were used to build this version.
@@ -573,8 +632,20 @@ ifneq ($(USE_ZLIB:0=),)
   ZLIB_LDFLAGS     = $(if $(ZLIB_LIB),-L$(ZLIB_LIB)) -lz
 endif
 
+ifneq ($(USE_H2:0=),)
+  OPTIONS_OBJS   += src/mux_h2.o src/h2.o
+endif
+
+ifneq ($(USE_FCGI:0=),)
+  OPTIONS_OBJS   += src/mux_fcgi.o src/fcgi-app.o src/fcgi.o
+endif
+
+ifneq ($(USE_SPOE:0=),)
+  OPTIONS_OBJS   += src/mux_spop.o src/flt_spoe.o
+endif
+
 ifneq ($(USE_SLZ:0=),)
-  OPTIONS_OBJS   += src/slz.o
+  OPTIONS_OBJS   += src/slz_common.o src/slz.o src/uslz.o
 endif
 
 ifneq ($(USE_POLL:0=),)
@@ -635,6 +706,7 @@ endif
 ifneq ($(USE_OPENSSL_AWSLC:0=),)
   # always automatically set USE_OPENSSL
   USE_OPENSSL     := $(if $(USE_OPENSSL:0=),$(USE_OPENSSL:0=),implicit)
+  OPTIONS_OBJS   += src/fips.o
 endif
 
 # This is for any variant of the OpenSSL API. By default it uses OpenSSL.
@@ -648,7 +720,10 @@ ifneq ($(USE_OPENSSL:0=),)
   OPTIONS_OBJS += src/ssl_sock.o src/ssl_ckch.o src/ssl_ocsp.o src/ssl_crtlist.o       \
                   src/ssl_sample.o src/cfgparse-ssl.o src/ssl_gencert.o                \
                   src/ssl_utils.o src/jwt.o src/ssl_clienthello.o src/jws.o src/acme.o \
-                  src/acme_resolvers.o src/ssl_trace.o src/jwe.o
+                  src/acme_resolvers.o src/jwe.o
+  ifneq ($(USE_TRACE:0=),)
+    OPTIONS_OBJS += src/ssl_trace.o
+  endif
 endif
 
 ifneq ($(USE_ENGINE:0=),)
@@ -809,14 +884,12 @@ ifneq ($(USE_LINUX_CAP:0=),)
   OPTIONS_OBJS   += src/linuxcap.o
 endif
 
-ifneq ($(USE_OT:0=),)
-  $(call warning, The opentracing filter was deprecated in haproxy 3.3 and will be removed in 3.5.)
-  include addons/ot/Makefile
-endif
-
 ifneq ($(EXTRA_MAKE),)
   include $(addsuffix /Makefile.mk,$(EXTRA_MAKE))
 endif
+
+# Check options after external addons have registered their runtime switches.
+$(warn_unknown_options)
 
 # better keep this one close to the end, as several libs above may need it
 ifneq ($(USE_DL:0=),)
@@ -833,6 +906,10 @@ endif
 
 #### End of the USE_* options handling, any such option that would be added
 #### below could be silently ignored.
+
+# Extra compiler flags, including those provided by external addons.
+OPTIONS_CFLAGS += $(EXTRA_CFLAGS)
+OPTIONS_LDFLAGS += $(EXTRA_LDFLAGS)
 
 # appends all foo_{C,LD}FLAGS to OPTIONS_{C,LD}FLAGS
 $(collect_opts_flags)
@@ -862,6 +939,9 @@ endif
 # These options are added at the end of the "ld" command line. Use LDFLAGS to
 # add options at the beginning of the "ld" command line if needed.
 LDOPTS = $(TARGET_LDFLAGS) $(OPTIONS_LDFLAGS) $(ADDLIB)
+
+# External addons may supply their own build and cleanup targets.
+ifeq ($(EXTRA_TARGET_BUILD),)
 
 ifeq ($(TARGET),)
 all:
@@ -913,30 +993,31 @@ endif # TARGET
 
 OBJS =
 HATERM_OBJS =
+HALOAD_OBJS =
 
 ifneq ($(EXTRA_OBJS),)
   OBJS += $(EXTRA_OBJS)
 endif
 
-OBJS += src/mux_h2.o src/mux_h1.o src/mux_fcgi.o src/log.o		\
+OBJS += src/mux_h1.o src/log.o						\
         src/server.o src/stream.o src/tcpcheck.o src/http_ana.o		\
-        src/stick_table.o src/tools.o src/mux_spop.o src/sample.o	\
-        src/activity.o src/cfgparse.o src/peers.o src/cli.o		\
+        src/stick_table.o src/tools.o src/sample.o			\
+        src/activity.o src/cfgparse.o src/peers.o src/cli.o src/sym.o	\
         src/backend.o src/connection.o src/resolvers.o src/proxy.o	\
         src/cache.o src/stconn.o src/http_htx.o src/debug.o		\
         src/check.o src/stats-html.o src/haproxy.o src/listener.o	\
         src/applet.o src/pattern.o src/cfgparse-listen.o		\
-        src/flt_spoe.o src/cebis_tree.o src/http_ext.o			\
+        src/cebis_tree.o src/http_ext.o					\
         src/http_act.o src/http_fetch.o src/cebs_tree.o			\
         src/cebib_tree.o src/http_client.o src/dns.o			\
         src/cebb_tree.o src/vars.o src/event_hdl.o src/tcp_rules.o	\
-        src/trace.o src/stats-proxy.o src/pool.o src/stats.o		\
+        src/stats-proxy.o src/pool.o src/stats.o src/twork.o	\
         src/cfgparse-global.o src/filters.o src/mux_pt.o		\
         src/flt_http_comp.o src/sock.o src/h1.o src/sink.o		\
         src/ceba_tree.o src/session.o src/payload.o src/htx.o		\
-        src/cebl_tree.o src/ceb32_tree.o src/ceb64_tree.o		\
+        src/cebl_tree.o src/ceb32_tree.o src/ceb64_tree.o src/intops.o	\
         src/server_state.o src/proto_rhttp.o src/flt_trace.o src/fd.o	\
-        src/task.o src/map.o src/fcgi-app.o src/h2.o src/mworker.o	\
+        src/task.o src/map.o src/mworker.o				\
         src/tcp_sample.o src/mjson.o src/h1_htx.o src/tcp_act.o		\
         src/ring.o src/flt_bwlim.o src/acl.o src/thread.o src/queue.o	\
         src/http_rules.o src/http.o src/channel.o src/proto_tcp.o	\
@@ -960,16 +1041,41 @@ OBJS += src/mux_h2.o src/mux_h1.o src/mux_fcgi.o src/log.o		\
         src/http_acl.o src/dict.o src/dgram.o src/pipe.o		\
         src/hpack-huff.o src/hpack-enc.o src/ebtree.o src/hash.o	\
         src/httpclient_cli.o src/version.o src/ncbmbuf.o src/ech.o	\
-        src/cfgparse-peers.o src/haterm.o
+        src/flt_decomp.o src/cfgparse-peers.o src/haterm.o
 
 ifneq ($(TRACE),)
   OBJS += src/calltrace.o
 endif
 
-HATERM_OBJS += $(OBJS) src/haterm_init.o
+ifneq ($(USE_TRACE:0=),)
+  OBJS += src/trace.o
+endif
+
+# xz decoder, used to read the compressed symbol tables of stripped objects.
+# Only link it when the compiler produces ELF objects: its only user, the
+# symbol tables of sym.c, is not compiled for another object format, which
+# must not carry the decoder for nothing.
+# CRC64 support must be enabled as this is the integrity check that the "xz"
+# tool uses by default, and it also gates declarations in the public header.
+ifneq ($(shell $(CC) -dM -E -xc - </dev/null 2>/dev/null | grep __ELF__),)
+OPTIONS_CFLAGS += -DXZ_USE_CRC64
+OBJS += src/xz_dec_stream.o src/xz_dec_lzma2.o src/xz_crc32.o		\
+        src/xz_crc64.o
+endif
+
+# Late addon hook, expanded once every OPTIONS_CFLAGS append has happened.
+_ := $(EXTRA_LATE_HOOK)
+
+ifneq ($(USE_MINIDEBUG:0=),)
+  MINIDEBUG_TOOL = $(SHELL) scripts/minidbg.sh
+endif
+
+HATERM_OBJS += $(OBJS) src/haterm_init.o src/hbuf.o
+
+HALOAD_OBJS += $(OBJS) src/haload_init.o src/haload.o src/hbuf.o
 
 # Used only for forced dependency checking. May be cleared during development.
-INCLUDES = $(wildcard include/*/*.h)
+INCLUDES = $(wildcard include/*/*.h) $(EXTRA_INCLUDES)
 DEP = $(INCLUDES) .build_opts
 
 help:
@@ -998,8 +1104,9 @@ help:
 IGNORE_OPTS=help install install-man install-doc install-bin \
 	uninstall clean tags cscope tar git-tar version update-version \
 	opts reg-tests reg-tests-help unit-tests admin/halog/halog dev/flags/flags \
-	dev/haring/haring dev/ncpu/ncpu dev/poll/poll dev/tcploop/tcploop \
-	dev/term_events/term_events dev/gdb/pm-from-core dev/gdb/libs-from-core
+	dev/h2/h2dec dev/h2/mkhdr dev/haring/haring dev/ncpu/ncpu dev/poll/poll \
+	dev/tcploop/tcploop dev/term_events/term_events dev/gdb/pm-from-core \
+	dev/gdb/libs-from-core dev/sse-latency/sse-latency
 
 ifneq ($(TARGET),)
 ifeq ($(filter $(firstword $(MAKECMDGOALS)),$(IGNORE_OPTS)),)
@@ -1012,14 +1119,66 @@ else
 .build_opts:
 endif # non-empty target
 
+# Extracts the symbols which are not in the dynamic symbol table, builds a
+# symbols-only ELF file out of them, compresses it and appends it to the program
+# just linked, where minidbg.sh points its .gnu_debugdata placeholders at it.
+# Only the last step can leave the program half-written, so it is the only one
+# whose failure is fatal; not being able to produce the table just leaves the
+# program without one, as happens when the tools do not know the target.
+# If the linker was not being cooperative, and did not create our own special
+# note in its own segment, then revert to try to link the binary a second time,
+# once we know the size of .gnu_debugdata, to include it.
+# The nm options are spelled with their portable short forms (-P, -D) as some
+# implementations lack the long ones, and undefined symbols are told by their
+# type in awk instead of --defined-only, which these implementations lack too.
+define make_minidebug
+	$(call qinfo,  MINIDBG)LC_ALL=C; export LC_ALL; cp -f $@ $@.noxz; \
+	if ! ( \
+	    $(NM) -D -P $@ | awk '$$2 != "U" && $$2 != "w" { print $$1 }' | sort > $@.dsyms && \
+	    $(NM) -P $@ | awk '$$2 == "T" || $$2 == "t" { print $$1 }' | sort > $@.fsyms && \
+	    $(NM) -P $@ | awk '$$2 == "T" || $$2 == "t" { print $$1, $$3 }' | sort > $@.symaddrs && \
+	    comm -13 $@.dsyms $@.fsyms > $@.ksyms && \
+	    $(OBJCOPY) --only-keep-debug $@ $@.dbg && \
+	    $(OBJCOPY) -S --remove-section .gdb_index --remove-section .comment --keep-symbols=$@.ksyms $@.dbg $@.mini && \
+	    $(XZ) -f --check=crc64 $@.mini \
+	  ); then \
+	    echo "$@: cannot build the symbol table, see the error above; the program is" >&2; \
+	    echo "$@: left without one. Cross-builds need NM, OBJCOPY and READELF pointed at" >&2; \
+	    echo "$@: the target's tools, and USE_MINIDEBUG=0 skips this step altogether." >&2; \
+	  elif READELF='$(READELF)' $(MINIDEBUG_TOOL) $@ $@.mini.xz; then \
+	    :; \
+	  elif [ $$? -ne 2 ]; then \
+	    rm -f $@ $@.dsyms $@.fsyms $@.symaddrs $@.ksyms $@.dbg $@.mini $@.mini.xz; \
+	    exit 1; \
+	  elif ! { echo "  LD      $@ (relinked with the symbol table)" >&2 && \
+	    printf '.section .gnu_debugdata,"a"\n\t.hidden __symtab_xz\n\t.global __symtab_xz\n__symtab_xz:\n\t.incbin "%s"\n\t.hidden __symtab_xz_end\n\t.global __symtab_xz_end\n__symtab_xz_end:\n\t.section .note.GNU-stack,"",@progbits\n' "$@.mini.xz" > $@.mini.S && \
+	    $(CC) $(ARCH_FLAGS) -c -o $@.mini.raw.o $@.mini.S && \
+	    $(OBJCOPY) --remove-section .note.gnu.property $@.mini.raw.o $@.mini.o && \
+	    $(LD) $(ARCH_FLAGS) $(LDFLAGS) -o $@.minidbg $@.mini.o $^ $(LDOPTS) && \
+	    $(NM) -P $@.minidbg 2>/dev/null | awk '$$2 == "T" || $$2 == "t" { print $$1, $$3 }' | sort | cmp -s - $@.symaddrs; }; then \
+	    echo "$@: the second linkage could not embed the symbol table either; the" >&2; \
+	    echo "$@: program is left without one. USE_MINIDEBUG=0 skips this step" >&2; \
+	    echo "$@: altogether." >&2; \
+	  else \
+	    mv -f $@.minidbg $@; \
+	  fi; \
+	  rm -f $@.dsyms $@.fsyms $@.symaddrs $@.ksyms $@.dbg $@.mini $@.mini.xz $@.mini.S $@.mini.raw.o $@.mini.o $@.minidbg
+endef
+
 haproxy: $(OPTIONS_OBJS) $(OBJS)
 	$(cmd_LD) $(ARCH_FLAGS) $(LDFLAGS) -o $@ $^ $(LDOPTS)
+ifneq ($(USE_MINIDEBUG:0=),)
+	$(make_minidebug)
+endif
 
 haterm: $(OPTIONS_OBJS) $(HATERM_OBJS)
 	$(cmd_LD) $(ARCH_FLAGS) $(LDFLAGS) -o $@ $^ $(LDOPTS)
 
+haload: $(OPTIONS_OBJS) $(HALOAD_OBJS)
+	$(cmd_LD) $(ARCH_FLAGS) $(LDFLAGS) -o $@ $^ $(LDOPTS)
+
 objsize: haproxy
-	$(Q)objdump -t $^|grep ' g '|grep -F '.text'|awk '{print $$5 FS $$6}'|sort
+	$(Q)$(OBJDUMP) -t $^|grep ' g '|grep -F '.text'|awk '{print $$5 FS $$6}'|sort
 
 %.o:	%.c $(DEP)
 	$(cmd_CC) $(COPTS) -c -o $@ $<
@@ -1037,6 +1196,12 @@ dev/gdb/libs-from-core: dev/gdb/libs-from-core.o
 	$(cmd_LD) $(ARCH_FLAGS) $(LDFLAGS) -o $@ $^ $(LDOPTS)
 
 dev/gdb/pm-from-core: dev/gdb/pm-from-core.o
+	$(cmd_LD) $(ARCH_FLAGS) $(LDFLAGS) -o $@ $^ $(LDOPTS)
+
+dev/h2/h2dec: dev/h2/h2dec.o
+	$(cmd_LD) $(ARCH_FLAGS) $(LDFLAGS) -o $@ $^ $(LDOPTS)
+
+dev/h2/mkhdr: dev/h2/mkhdr.o
 	$(cmd_LD) $(ARCH_FLAGS) $(LDFLAGS) -o $@ $^ $(LDOPTS)
 
 dev/haring/haring: dev/haring/haring.o
@@ -1057,6 +1222,9 @@ dev/qpack/decode: dev/qpack/decode.o
 dev/tcploop/tcploop:
 	$(cmd_MAKE) -C dev/tcploop tcploop CC='$(CC)' OPTIMIZE='$(COPTS)' V='$(V)'
 
+dev/sse-latency/sse-latency:
+	$(cmd_MAKE) -C dev/sse-latency sse-latency CC='$(CC)' OPTIMIZE='$(COPTS)' V='$(V)'
+
 dev/udp/udp-perturb: dev/udp/udp-perturb.o
 	$(cmd_LD) $(ARCH_FLAGS) $(LDFLAGS) -o $@ $^ $(LDOPTS)
 
@@ -1064,7 +1232,8 @@ dev/term_events/term_events: dev/term_events/term_events.o
 	$(cmd_LD) $(ARCH_FLAGS) $(LDFLAGS) -o $@ $^ $(LDOPTS)
 
 # rebuild it every time
-.PHONY: src/version.c dev/ncpu/ncpu dev/poll/poll dev/tcploop/tcploop
+.PHONY: src/version.c dev/ncpu/ncpu dev/poll/poll dev/tcploop/tcploop \
+        dev/sse-latency/sse-latency
 
 src/calltrace.o: src/calltrace.c $(DEP)
 	$(cmd_CC) $(TRACE_COPTS) -c -o $@ $<
@@ -1107,9 +1276,9 @@ install-bin:
 	$(Q)$(INSTALL) -d "$(DESTDIR)$(SBINDIR)"
 	$(Q)$(INSTALL) haproxy $(EXTRA) "$(DESTDIR)$(SBINDIR)"
 
-install: install-bin install-admin install-man install-doc
+install: install-bin install-admin install-man install-doc $(EXTRA_INSTALL)
 
-uninstall:
+uninstall: $(EXTRA_UNINSTALL)
 	$(Q)rm -f "$(DESTDIR)$(MANDIR)"/man1/haproxy.1
 	$(Q)for x in $(DOCUMENTATION); do \
 		rm -f "$(DESTDIR)$(DOCDIR)"/$$x.txt ; \
@@ -1119,6 +1288,8 @@ uninstall:
 
 clean:
 	$(Q)rm -f *.[oas] src/*.[oas] haproxy haterm test .build_opts .build_opts.new
+	$(Q)rm -f haproxy.noxz
+	$(Q)for p in haproxy; do rm -f $$p.dsyms $$p.fsyms $$p.ksyms $$p.dbg $$p.mini $$p.mini.xz; done
 	$(Q)for dir in . src dev/* admin/* addons/* include/* doc; do rm -f $$dir/*~ $$dir/*.rej $$dir/core; done
 	$(Q)rm -f haproxy-$(VERSION).tar.gz haproxy-$(VERSION)$(SUBVERS)$(EXTRAVERSION).tar.gz
 	$(Q)rm -f haproxy-$(VERSION) haproxy-$(VERSION)$(SUBVERS)$(EXTRAVERSION) nohup.out gmon.out
@@ -1138,6 +1309,7 @@ distclean: clean
 	$(Q)rm -f dev/haring/haring dev/ncpu/ncpu{,.so} dev/poll/poll dev/tcploop/tcploop
 	$(Q)rm -f dev/hpack/decode dev/hpack/gen-enc dev/hpack/gen-rht
 	$(Q)rm -f dev/qpack/decode dev/gdb/pm-from-core dev/gdb/libs-from-core
+	$(Q)rm -f dev/sse-latency/sse-latency dev/h2/h2dec dev/h2/mkhdr
 
 tags:
 	$(Q)find src include \( -name '*.c' -o -name '*.h' \) -print0 | \
@@ -1174,6 +1346,8 @@ update-version:
 	echo "$(VERSION)" > VERSION
 	echo "$(SUBVERS)" > SUBVERS
 	echo "$(VERDATE)" > VERDATE
+
+endif # EXTRA_TARGET_BUILD
 
 # just display the build options. The "USE_*" options and their respective
 # settings are also listed if they're explicitly set on the command line, or if
@@ -1250,6 +1424,10 @@ reg-tests-help:
 	@echo "    experimental: for scripts which are experimental, typically used to"
 	@echo "                  develop new scripts."
 	@echo
+	@echo "Tests which declare '#REGTEST_EXTRA=<name>' are skipped, and only run"
+	@echo "when <name> is passed to the script with --extra:"
+	@echo "    $$ make reg-tests -- --extra qclient"
+	@echo
 	@echo "Note that 'reg-tests' target run '"$(REG_TEST_SCRIPT)"' script"
 	@echo "(see --help option of this script for more information)."
 
@@ -1268,7 +1446,7 @@ unit-tests:
 # failure.
 
 range:
-	$(Q)[ -d .git/. ] || { echo "## Fatal: \"make $@\" may only be used inside a Git repository."; exit 1; }
+	$(Q)[ -e .git ] || { echo "## Fatal: \"make $@\" may only be used inside a Git repository."; exit 1; }
 
 	$(Q)if git diff-index --name-only HEAD 2>/dev/null | grep -q ^; then \
 		echo "Fatal: \"make $@\" requires a clean working tree."; exit 1; fi

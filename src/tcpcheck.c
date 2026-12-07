@@ -62,7 +62,6 @@
 #include <haproxy/task.h>
 #include <haproxy/tcpcheck.h>
 #include <haproxy/ticks.h>
-#include <haproxy/tools.h>
 #include <haproxy/trace.h>
 #include <haproxy/vars.h>
 
@@ -556,15 +555,14 @@ static enum tcpcheck_eval_ret tcpcheck_mysql_expect_packet(struct check *check, 
 {
 	enum tcpcheck_eval_ret ret = TCPCHK_EVAL_CONTINUE;
 	enum healthcheck_status status;
+	struct ist desc = IST_NULL, version;
 	struct buffer *msg = NULL;
-	struct ist desc = IST_NULL;
 	unsigned int err = 0, plen = 0;
-
 
 	TRACE_ENTER(CHK_EV_TCPCHK_EXP, check);
 
-	/* 3 Bytes for the packet length and 1 byte for the sequence id */
-	if (b_data(&check->bi) < offset+4) {
+	/* 3 Bytes for the packet length, 1 byte for the sequence id and 1 byte for the type */
+	if (b_data(&check->bi) < offset+5) {
 		if (!last_read)
 			goto wait_more_data;
 
@@ -587,6 +585,16 @@ static enum tcpcheck_eval_ret tcpcheck_mysql_expect_packet(struct check *check, 
 	}
 
 	if (*b_peek(&check->bi, offset+4) == '\xff') {
+		/* The shortest error packet carries at least 4 payload bytes:
+		 * the packet type (0xff), a 2-byte error code and the
+		 * description (at least one byte).
+		 */
+		if (plen < 4) {
+			/* invalid length */
+			status = HCHK_STATUS_L7RSP;
+			goto error;
+		}
+
 		/* MySQL Error packet always begin with field_count = 0xff */
 		status = HCHK_STATUS_L7STS;
 		err = ((unsigned char) *b_peek(&check->bi, offset+5)) +
@@ -603,9 +611,20 @@ static enum tcpcheck_eval_ret tcpcheck_mysql_expect_packet(struct check *check, 
 	/* We set the MySQL Version in description for information purpose
 	 * FIXME : it can be cool to use MySQL Version for other purpose,
 	 * like mark as down old MySQL server.
+	 *
+	 * The version is a NUL-terminated string, but a non-compliant server
+	 * may not terminate it. It is bounded to the received data to not
+	 * rely on the buffer content past its end when it is copied into the
+	 * check status.
 	 */
 	status = ((rule->expect.ok_status != HCHK_STATUS_UNKNOWN) ? rule->expect.ok_status : HCHK_STATUS_L7OKD);
-	set_server_check_status(check, status, b_peek(&check->bi, 5));
+	version = iststop(ist2(b_peek(&check->bi, 5), b_data(&check->bi) - 5), '\0');
+	msg = alloc_trash_chunk();
+	if (msg) {
+		chunk_istcat(msg, version);
+		b_putchr(msg, '\0');
+	}
+	set_server_check_status(check, status, (msg ? b_head(msg) : NULL));
 
   out:
 	free_trash_chunk(msg);
@@ -632,7 +651,7 @@ static enum tcpcheck_eval_ret tcpcheck_mysql_expect_packet(struct check *check, 
  * TCPCHK_EVAL_CONTINUE to evaluate the next rule or TCPCHK_EVAL_STOP if an
  * error occurred.
  */
-enum tcpcheck_eval_ret tcpcheck_mysql_expect_iniths(struct check *check, struct tcpcheck_rule *rule, int last_read)
+static enum tcpcheck_eval_ret tcpcheck_mysql_expect_iniths(struct check *check, struct tcpcheck_rule *rule, int last_read)
 {
 	return tcpcheck_mysql_expect_packet(check, rule, 0, last_read);
 }
@@ -642,7 +661,7 @@ enum tcpcheck_eval_ret tcpcheck_mysql_expect_iniths(struct check *check, struct 
  * data, TCPCHK_EVAL_CONTINUE to evaluate the next rule or TCPCHK_EVAL_STOP if
  * an error occurred.
  */
-enum tcpcheck_eval_ret tcpcheck_mysql_expect_ok(struct check *check, struct tcpcheck_rule *rule, int last_read)
+static enum tcpcheck_eval_ret tcpcheck_mysql_expect_ok(struct check *check, struct tcpcheck_rule *rule, int last_read)
 {
 	unsigned int hslen = 0;
 
@@ -653,12 +672,340 @@ enum tcpcheck_eval_ret tcpcheck_mysql_expect_ok(struct check *check, struct tcpc
 	return tcpcheck_mysql_expect_packet(check, rule, hslen, last_read);
 }
 
+/* Walk the MySQL packets received after the packet at <offset>. The
+ * AuthMoreData packets announcing a successful caching_sha2_password fast
+ * authentication are skipped, an OK_Packet or an ERR_Packet always follows.
+ * It returns 1 and sets <*poff>, <*plen> and <*ptype> with the next packet to
+ * handle, 0 if more data are expected, -1 if the response is invalid or
+ * truncated, and -2 if a full authentication is requested by the server, which
+ * cannot be handled by a check.
+ */
+static int tcpcheck_mysql_walk_packets(struct check *check, unsigned int offset, int last_read,
+					unsigned int *poff, unsigned int *plen, unsigned char *ptype)
+{
+	for (;;) {
+		/* 3 bytes for the packet length, 1 byte for the sequence id and 1 byte for the type */
+		if (b_data(&check->bi) < offset + 5)
+			goto incomplete;
+
+		*plen = ((unsigned char)*b_peek(&check->bi, offset)) +
+			(((unsigned char)*b_peek(&check->bi, offset+1)) << 8) +
+			(((unsigned char)*b_peek(&check->bi, offset+2)) << 16);
+		if (b_data(&check->bi) < offset + *plen + 4)
+			goto incomplete;
+
+		*ptype = (unsigned char)*b_peek(&check->bi, offset+4);
+		if (*ptype != 0x01 || *plen < 2)
+			break;
+
+		/* AuthMoreData packet: 0x03 announces a successful fast
+		 * authentication, 0x02 and 0x04 mean the full authentication
+		 * is required, which needs the password.
+		 */
+		switch ((unsigned char)*b_peek(&check->bi, offset+5)) {
+		case 0x03:
+			break;
+		case 0x02:
+		case 0x04:
+			return -2;
+		default:
+			return -1;
+		}
+		offset += *plen + 4;
+		continue;
+
+	  incomplete:
+		return (last_read ? -1 : 0);
+	}
+
+	*poff = offset;
+	return 1;
+}
+
+/* Store a check-scoped variable used by the following send/expect rules to
+ * continue the MySQL authentication. Returns 0 on failure.
+ */
+static int tcpcheck_mysql_store_var(struct check *check, struct ist name, int type, const void *value, size_t len)
+{
+	struct sample smp;
+
+	memset(&smp, 0, sizeof(smp));
+	smp_set_owner(&smp, check->proxy, check->sess, NULL, SMP_OPT_FINAL);
+	smp.data.type = type;
+	if (type == SMP_T_BOOL)
+		smp.data.u.sint = 1;
+	else {
+		smp.data.u.str.area = (char *)value;
+		smp.data.u.str.data = len;
+	}
+	return vars_set_by_name_ifexist(istptr(name), istlen(name), &smp);
+}
+
+/* Custom tcp-check expect function to parse the server reply to the client
+ * HandshakeResponse packet. On an OK_Packet, the server version is stored for
+ * the check result and the authentication is reported as done. On an
+ * AuthSwitchRequest, the AuthSwitchResponse packet to send, carrying an empty
+ * password, is stored in the <check.authreply> variable. Returns
+ * TCPCHK_EVAL_WAIT to wait for more data, TCPCHK_EVAL_CONTINUE to evaluate
+ * the next rule or TCPCHK_EVAL_STOP if an error occurred.
+ */
+static enum tcpcheck_eval_ret tcpcheck_mysql_expect_auth(struct check *check, struct tcpcheck_rule *rule, int last_read)
+{
+	enum tcpcheck_eval_ret ret = TCPCHK_EVAL_CONTINUE;
+	enum healthcheck_status status = HCHK_STATUS_L7RSP;
+	struct buffer *msg = NULL;
+	struct ist desc = IST_NULL, plugin, version;
+	unsigned int hslen, poff = 0, plen = 0, reply_len;
+	unsigned char ptype = 0, seq;
+	char *reply = NULL;
+	int walk;
+
+	TRACE_ENTER(CHK_EV_TCPCHK_EXP, check);
+
+	/* Skip the initial handshake packet at the beginning of the buffer to
+	 * reach the server reply to the authentication request.
+	 */
+	if (b_data(&check->bi) < 5)
+		goto wait_more_data;
+	hslen = 4 + ((unsigned char)*b_peek(&check->bi, 0)) +
+		(((unsigned char)*b_peek(&check->bi, 1)) << 8) +
+		(((unsigned char)*b_peek(&check->bi, 2)) << 16);
+
+	walk = tcpcheck_mysql_walk_packets(check, hslen, last_read, &poff, &plen, &ptype);
+	switch (walk) {
+	case 0:
+		goto wait_more_data;
+	case -1:
+		desc = ist("Invalid or truncated response to the authentication request");
+		goto error;
+	case -2:
+		desc = ist("Full authentication requested by the server, a password is required");
+		goto error;
+	}
+
+	/* The initial handshake packet, with the server version, is still at
+	 * the beginning of the buffer. The version is a NUL-terminated
+	 * string at offset 5, right after the protocol version byte.
+	 */
+	version = iststop(ist2(b_peek(&check->bi, 5), b_data(&check->bi) - 5), '\0');
+	if (!tcpcheck_mysql_store_var(check, ist("check.version"), SMP_T_STR,
+				      istptr(version), istlen(version))) {
+		desc = ist("Failed to store the MySQL server version");
+		goto error;
+	}
+
+	switch (ptype) {
+	case 0x00: /* OK_Packet: the authentication is done */
+		/* Store the COM_QUIT command, sequence id 0, to cleanly close
+		 * the session once the authentication is completed.
+		 */
+		if (!tcpcheck_mysql_store_var(check, ist("check.authok"), SMP_T_BOOL, NULL, 0) ||
+		    !tcpcheck_mysql_store_var(check, ist("check.authreply"), SMP_T_BIN, "\x01\x00\x00\x00\x01", 5)) {
+			desc = ist("Failed to store the MySQL authentication completion");
+			goto error;
+		}
+		break;
+	case 0xff: /* ERR_Packet */
+		/* The shortest error packet carries at least 4 payload bytes:
+		 * the packet type (0xff), a 2-byte error code and the
+		 * description (at least one byte).
+		 */
+		if (plen < 4) {
+			desc = ist("Invalid MySQL error packet");
+			goto error;
+		}
+		check->code = ((unsigned char)*b_peek(&check->bi, poff+5)) +
+			(((unsigned char)*b_peek(&check->bi, poff+6)) << 8);
+		desc = ist2(b_peek(&check->bi, poff+7), plen - 3);
+		status = HCHK_STATUS_L7STS;
+		goto error;
+	case 0xfe: /* AuthSwitchRequest: reply with an empty password */
+		/* The plugin name is a NUL-terminated string at the beginning
+		 * of the packet payload. It is the only payload field, a
+		 * packet with no payload byte or without the terminating NUL
+		 * is invalid. The auth response for an empty password is
+		 * empty: mysql_native_password does not use a length prefix,
+		 * the sha2 plugins use a length-encoded empty string. The
+		 * COM_QUIT command is pipelined behind the reply, it starts a
+		 * new sequence and cleanly closes the session.
+		 */
+		if (plen < 2) {
+			desc = ist("Invalid MySQL authentication method switch request");
+			goto error;
+		}
+		plugin = iststop(ist2(b_peek(&check->bi, poff+5), plen-1), '\0');
+		if (istlen(plugin) == plen - 1) {
+			/* no terminating NUL found inside the packet */
+			desc = ist("Invalid MySQL authentication method switch request");
+			goto error;
+		}
+		if (isteq(plugin, ist("mysql_native_password")))
+			reply_len = 0;
+		else if (isteq(plugin, ist("caching_sha2_password")) ||
+			 isteq(plugin, ist("sha256_password")))
+			reply_len = 1;
+		else {
+			desc = ist("Unsupported authentication plugin requested by the server");
+			goto error;
+		}
+
+		reply = malloc(9 + reply_len);
+		if (!reply) {
+			desc = ist("Out of memory");
+			goto error;
+		}
+		seq = (unsigned char)*b_peek(&check->bi, poff+3);
+		reply[0] = (char)reply_len;
+		reply[1] = reply[2] = 0;
+		reply[3] = (char)(seq + 1);
+		if (reply_len)
+			reply[4] = 0;
+		/* COM_QUIT command, sequence id 0 */
+		reply[4 + reply_len] = 0x01;
+		reply[5 + reply_len] = reply[6 + reply_len] = 0;
+		reply[7 + reply_len] = 0;
+		reply[8 + reply_len] = 0x01;
+
+		if (!tcpcheck_mysql_store_var(check, ist("check.authreply"), SMP_T_BIN, reply, 9 + reply_len)) {
+			desc = ist("Failed to store the MySQL authentication reply");
+			goto error;
+		}
+		break;
+	default:
+		desc = ist("Unexpected MySQL packet in response to the authentication request");
+		goto error;
+	}
+
+  out:
+	free(reply);
+	free_trash_chunk(msg);
+	TRACE_LEAVE(CHK_EV_TCPCHK_EXP, check, 0, 0, (size_t[]){ret});
+	return ret;
+
+  error:
+	ret = TCPCHK_EVAL_STOP;
+	msg = alloc_trash_chunk();
+	if (msg)
+		tcpcheck_expect_onerror_message(msg, check, rule, 0, desc);
+	set_server_check_status(check, status, (msg ? b_head(msg) : NULL));
+	goto out;
+
+  wait_more_data:
+	TRACE_DEVEL("waiting for more data", CHK_EV_TCPCHK_EXP, check);
+	ret = TCPCHK_EVAL_WAIT;
+	goto out;
+}
+
+/* Custom tcp-check expect function to conclude the MySQL check. It parses the
+ * reply to the authentication or to the AuthSwitchResponse packet. With no
+ * data at all and a connection cleanly closed by the server, the check
+ * succeeds if the authentication was already completed. Returns
+ * TCPCHK_EVAL_WAIT to wait for more data, TCPCHK_EVAL_CONTINUE to evaluate
+ * the next rule or TCPCHK_EVAL_STOP if an error occurred or if the check
+ * succeeded.
+ */
+static enum tcpcheck_eval_ret tcpcheck_mysql_expect_auth_done(struct check *check, struct tcpcheck_rule *rule, int last_read)
+{
+	enum tcpcheck_eval_ret ret = TCPCHK_EVAL_CONTINUE;
+	enum healthcheck_status status = HCHK_STATUS_L7RSP;
+	struct buffer *msg = NULL;
+	struct ist desc = IST_NULL;
+	struct sample smp;
+	unsigned int poff = 0, plen = 0;
+	unsigned char ptype = 0;
+	char *info = NULL;
+	int walk;
+
+	TRACE_ENTER(CHK_EV_TCPCHK_EXP, check);
+
+	if (!b_data(&check->bi)) {
+		if (!last_read)
+			goto wait_more_data;
+
+		/* The server closed the connection without sending the result
+		 * of the authentication. It is only valid if it was already
+		 * completed, the connection was then closed because of the
+		 * COM_QUIT command.
+		 */
+		memset(&smp, 0, sizeof(smp));
+		smp_set_owner(&smp, check->proxy, check->sess, NULL, SMP_OPT_FINAL);
+		if (!vars_get_by_name(istptr(ist("check.authok")), istlen(ist("check.authok")), &smp, NULL) ||
+		    smp.data.type != SMP_T_BOOL || !smp.data.u.sint) {
+			desc = ist("Connection closed before the end of the MySQL authentication");
+			goto error;
+		}
+		goto success;
+	}
+
+	walk = tcpcheck_mysql_walk_packets(check, 0, last_read, &poff, &plen, &ptype);
+	switch (walk) {
+	case 0:
+		goto wait_more_data;
+	case -1:
+		desc = ist("Invalid or truncated response to the authentication request");
+		goto error;
+	case -2:
+		desc = ist("Full authentication requested by the server, a password is required");
+		goto error;
+	}
+
+	switch (ptype) {
+	case 0x00: /* OK_Packet */
+		goto success;
+	case 0xff: /* ERR_Packet */
+		if (plen < 4) {
+			desc = ist("Invalid MySQL error packet");
+			goto error;
+		}
+		check->code = ((unsigned char)*b_peek(&check->bi, poff+5)) +
+			(((unsigned char)*b_peek(&check->bi, poff+6)) << 8);
+		desc = ist2(b_peek(&check->bi, poff+7), plen - 3);
+		status = HCHK_STATUS_L7STS;
+		goto error;
+	case 0xfe:
+		desc = ist("Unexpected MySQL authentication method switch request");
+		goto error;
+	default:
+		desc = ist("Unexpected MySQL packet in response to the authentication request");
+		goto error;
+	}
+
+  success:
+	status = ((rule->expect.ok_status != HCHK_STATUS_UNKNOWN) ? rule->expect.ok_status : HCHK_STATUS_L7OKD);
+	memset(&smp, 0, sizeof(smp));
+	smp_set_owner(&smp, check->proxy, check->sess, NULL, SMP_OPT_FINAL);
+	if (vars_get_by_name(istptr(ist("check.version")), istlen(ist("check.version")), &smp, NULL) &&
+	    smp.data.type == SMP_T_STR)
+		info = b_head(&smp.data.u.str);
+	set_server_check_status(check, status, (info ? info : "MySQL server is ok"));
+	ret = TCPCHK_EVAL_STOP;
+	goto out;
+
+  error:
+	ret = TCPCHK_EVAL_STOP;
+	msg = alloc_trash_chunk();
+	if (msg)
+		tcpcheck_expect_onerror_message(msg, check, rule, 0, desc);
+	set_server_check_status(check, status, (msg ? b_head(msg) : NULL));
+	goto out;
+
+  wait_more_data:
+	TRACE_DEVEL("waiting for more data", CHK_EV_TCPCHK_EXP, check);
+	ret = TCPCHK_EVAL_WAIT;
+	goto out;
+
+  out:
+	free_trash_chunk(msg);
+	TRACE_LEAVE(CHK_EV_TCPCHK_EXP, check, 0, 0, (size_t[]){ret});
+	return ret;
+}
+
 /* Custom tcp-check expect function to parse and validate the LDAP bind response
  * package packet. Returns TCPCHK_EVAL_WAIT to wait for more data,
  * TCPCHK_EVAL_CONTINUE to evaluate the next rule or TCPCHK_EVAL_STOP if an
  * error occurred.
  */
-enum tcpcheck_eval_ret tcpcheck_ldap_expect_bindrsp(struct check *check, struct tcpcheck_rule *rule, int last_read)
+static enum tcpcheck_eval_ret tcpcheck_ldap_expect_bindrsp(struct check *check, struct tcpcheck_rule *rule, int last_read)
 {
 	enum tcpcheck_eval_ret ret = TCPCHK_EVAL_CONTINUE;
 	enum healthcheck_status status;
@@ -676,10 +1023,11 @@ enum tcpcheck_eval_ret tcpcheck_ldap_expect_bindrsp(struct check *check, struct 
 	 */
 	ptr = b_head(&check->bi);
 	end = ptr + b_data(&check->bi);
-	ptr++; /* First byte was already matched by the previous expect rule
-		* and at least 14 bytes are available
-		* (see do_parse_ldap_check_opt)
-		*/
+	ptr++; /* First byte was already matched by the previous expect rule.
+		 * The message size is read first, it must be available.
+		 */
+	if (ptr >= end)
+		goto too_short;
 
 	/* size of LDAPMessage */
 	if (*ptr & 0x80) {
@@ -704,7 +1052,7 @@ enum tcpcheck_eval_ret tcpcheck_ldap_expect_bindrsp(struct check *check, struct 
 		msglen = *ptr;
 	ptr += 1 + nbytes;
 
-	if (end - ptr < msglen)
+	if (end - ptr < msglen || msglen < 5)
 		goto too_short;
 
 	/* http://tools.ietf.org/html/rfc4511#section-4.2.2
@@ -777,12 +1125,13 @@ enum tcpcheck_eval_ret tcpcheck_ldap_expect_bindrsp(struct check *check, struct 
 	goto out;
 }
 
+#if defined(USE_SPOE)
 /* Custom tcp-check expect function to parse and validate the SPOP HELLO
  * response packet. Returns TCPCHK_EVAL_WAIT to wait for more data,
  * TCPCHK_EVAL_CONTINUE to evaluate the next rule or TCPCHK_EVAL_STOP if an
  * error occurred.
  */
-enum tcpcheck_eval_ret tcpcheck_spop_expect_hello(struct check *check, struct tcpcheck_rule *rule, int last_read)
+static enum tcpcheck_eval_ret tcpcheck_spop_expect_hello(struct check *check, struct tcpcheck_rule *rule, int last_read)
 {
 	enum tcpcheck_eval_ret ret = TCPCHK_EVAL_CONTINUE;
 	enum healthcheck_status status;
@@ -814,8 +1163,14 @@ enum tcpcheck_eval_ret tcpcheck_spop_expect_hello(struct check *check, struct tc
 	if (*(ptr+9) != 0 || *(ptr+10) != 0)
 		goto invalid_frame;
 
-	if (b_data(&check->bi) < 4 + flen)
+	/* the length is read from the wire, make the comparison overflow-safe,
+	 * and a frame with no payload is invalid: both the AGENT-HELLO and
+	 * AGENT-DISCONNECT frames carry at least one K/V item.
+	 */
+	if (flen > b_data(&check->bi) - 4)
 		goto too_short;
+	if (!flen)
+		goto invalid_frame;
 
 	ptr += 11;
 	end = b_tail(&check->bi);
@@ -824,7 +1179,7 @@ enum tcpcheck_eval_ret tcpcheck_spop_expect_hello(struct check *check, struct tc
 		while (ptr < end) {
 			char  *str;
 			uint64_t sz;
-			int ret;
+			int type, ret;
 
 			/* Decode the item key */
 			ret = spoe_decode_buffer(&ptr, end, &str, &sz);
@@ -833,7 +1188,9 @@ enum tcpcheck_eval_ret tcpcheck_spop_expect_hello(struct check *check, struct tc
 
 			/* Check "status-code" K/V item */
 			if (isteq(ist2(str, sz), ist("status-code"))) {
-				int type = *ptr++;
+				if (ptr == end)
+					goto invalid_frame;
+				type = *ptr++;
 
 				/* The value must be an integer */
 				if ((type & SPOP_DATA_T_MASK) != SPOP_DATA_T_INT32 &&
@@ -850,7 +1207,9 @@ enum tcpcheck_eval_ret tcpcheck_spop_expect_hello(struct check *check, struct tc
 
 			/* Check "message" K/V item */
 			else if (isteq(ist2(str, sz), ist("message"))) {
-				int type = *ptr++;
+				if (ptr == end)
+					goto invalid_frame;
+				type = *ptr++;
 
 				/* The value must be a string */
 				if ((type & SPOP_DATA_T_MASK) != SPOP_DATA_T_STR)
@@ -874,7 +1233,7 @@ enum tcpcheck_eval_ret tcpcheck_spop_expect_hello(struct check *check, struct tc
         while (ptr < end) {
                 char  *str;
                 uint64_t sz;
-                int ret;
+                int type, ret;
 
                 /* Decode the item key */
                 ret = spoe_decode_buffer(&ptr, end, &str, &sz);
@@ -883,7 +1242,9 @@ enum tcpcheck_eval_ret tcpcheck_spop_expect_hello(struct check *check, struct tc
 
                 /* Check "version" K/V item */
 		if (isteq(ist2(str, sz), ist("version"))) {
-                        int type = *ptr++;
+			if (ptr == end)
+				goto invalid_frame;
+			type = *ptr++;
 
                         /* The value must be a string */
                         if ((type & SPOP_DATA_T_MASK) != SPOP_DATA_T_STR)
@@ -903,7 +1264,9 @@ enum tcpcheck_eval_ret tcpcheck_spop_expect_hello(struct check *check, struct tc
 		}
                 /* Check "max-frame-size" K/V item */
                 else if (isteq(ist2(str, sz), ist("max-frame-size"))) {
-                        int type = *ptr++;
+			if (ptr == end)
+				goto invalid_frame;
+			type = *ptr++;
 
                         /* The value must be integer */
                         if ((type & SPOP_DATA_T_MASK) != SPOP_DATA_T_INT32 &&
@@ -921,7 +1284,9 @@ enum tcpcheck_eval_ret tcpcheck_spop_expect_hello(struct check *check, struct tc
 		}
 		/* Check "capabilities" K/V item */
                 else if (isteq(ist2(str, sz), ist("capabilities"))) {
-                        int type = *ptr++;
+			if (ptr == end)
+				goto invalid_frame;
+			type = *ptr++;
 
                         /* The value must be a string */
                         if ((type & SPOP_DATA_T_MASK) != SPOP_DATA_T_STR)
@@ -985,6 +1350,7 @@ enum tcpcheck_eval_ret tcpcheck_spop_expect_hello(struct check *check, struct tc
 	ret = TCPCHK_EVAL_WAIT;
 	goto out;
 }
+#endif /* USE_SPOE */
 
 /* Custom tcp-check expect function to parse and validate the agent-check
  * reply. Returns TCPCHK_EVAL_WAIT to wait for more data, TCPCHK_EVAL_CONTINUE
@@ -1789,6 +2155,8 @@ enum tcpcheck_eval_ret tcpcheck_eval_send(struct check *check, struct tcpcheck_r
 				if ((sl->flags & HTX_SL_F_HAS_AUTHORITY) && isteqi(hdr->name, ist("host"))) {
 					if (!http_update_authority(htx, sl, hdr_value))
 						goto error_htx;
+					/* the start-line may have been moved */
+					sl = http_get_stline(htx);
 				}
 				if (isteqi(hdr->name, ist("connection")))
 					connection_hdr = 1;
@@ -1829,7 +2197,7 @@ enum tcpcheck_eval_ret tcpcheck_eval_send(struct check *check, struct tcpcheck_r
 			goto error_htx;
 
 		/* no more data are expected */
-		htx->flags |= HTX_FL_EOM;
+		htx_set_eom(htx);
 		htx_to_buf(htx, &check->bo);
 		break;
 	}
@@ -1998,7 +2366,7 @@ enum tcpcheck_eval_ret tcpcheck_eval_expect_http(struct check *check, struct tcp
 
 	TRACE_ENTER(CHK_EV_TCPCHK_EXP, check);
 
-	last_read |= (!htx_free_data_space(htx) || (htx->flags & HTX_FL_EOM));
+	last_read |= (!htx_free_data_space(htx) || htx_msg_ended(htx));
 
 	if (htx->flags & HTX_FL_PARSING_ERROR) {
 		TRACE_ERROR("invalid response", CHK_EV_TCPCHK_EXP|CHK_EV_TCPCHK_ERR, check);
@@ -2348,7 +2716,14 @@ enum tcpcheck_eval_ret tcpcheck_eval_expect(struct check *check, struct tcpcheck
 		match = my_memmem(b_head(&check->bi), b_data(&check->bi), istptr(expect->data), istlen(expect->data)) != NULL;
 		break;
 	case TCPCHK_EXPECT_STRING_REGEX:
-		match = regex_exec2(expect->regex, b_head(&check->bi), MIN(b_data(&check->bi), b_size(&check->bi)-1));
+		/* The input buffer may not be allocated at all, in which case
+		 * b_head() is NULL while regex_exec2() requires a writable
+		 * area of at least <length>+1 bytes. There is nothing to match
+		 * against in that case.
+		 */
+		match = (b_size(&check->bi) &&
+			 regex_exec2(expect->regex, b_head(&check->bi),
+				     MIN(b_data(&check->bi), b_size(&check->bi)-1)));
 		break;
 
 	case TCPCHK_EXPECT_BINARY_REGEX:
@@ -2396,12 +2771,11 @@ enum tcpcheck_eval_ret tcpcheck_eval_expect(struct check *check, struct tcpcheck
 		break;
 
 	case TCPCHK_EXPECT_CUSTOM:
-		/* Don't eval custom function if the buffer is empty. It means
-		 * custom functions can't expect an empty response. If this
-		 * change, don't forget to change this test and update all
-		 * custom functions.
+		/* Don't eval custom function if the buffer is empty, unless
+		 * explicitly allowed. Custom functions not flagged as such
+		 * can't expect an empty response.
 		 */
-		if (!b_data(&check->bi))
+		if (!b_data(&check->bi) && !(expect->flags & TCPCHK_EXPT_FL_ALLOW_EMPTY))
 			break;
 		if (expect->custom)
 			ret = expect->custom(check, rule, last_read);
@@ -3078,6 +3452,13 @@ struct tcpcheck_rule *parse_tcpcheck_send_http(char **args, int cur_arg, struct 
 			else if (strcasecmp(args[cur_arg+1], "content-length") == 0 ||
 				 strcasecmp(args[cur_arg+1], "transfer-encoding") == 0)
 				goto skip_hdr;
+
+			/* keep room for the terminating IST_NULL entry */
+			if (i >= global.tune.max_http_hdr - 1) {
+				memprintf(errmsg, "too many headers (tune.http.maxhdr is %d)",
+					  global.tune.max_http_hdr);
+				goto error;
+			}
 
 			hdrs[i].n = ist(args[cur_arg + 1]);
 			hdrs[i].v = ist(args[cur_arg + 2]);
@@ -4198,7 +4579,7 @@ int check_server_tcpcheck(struct server *srv)
 		}
 		srv->check.tcpcheck->rs = rs;
 		srv->check.tcpcheck->flags = rs->conf.flags;
-
+		srv->check.type = PR_O2_TCPCHK_CHK;
 		err_code = check_tcpcheck_ruleset(srv->proxy, rs);
 	}
 
@@ -4921,9 +5302,34 @@ static int do_parse_mysql_check_opt(char **args, int cur_arg, struct proxy *curp
 		"00"                           /* auth response length (0 = no password) */
 		"6d7973716c5f6e61746976655f"   /* auth plugin name: "mysql_native_password\0" */
 		"70617373776f726400"
-		"010000"                       /* packet length */
-		"00"                           /* sequence ID */
-		"01"                           /* COM_QUIT command */
+	};
+
+	/* MySQL >=8.0 client Authentication packet with CLIENT_PLUGIN_AUTH capability
+	 * and caching_sha2_password as the auth plugin. This is the default
+	 * authentication plugin since MySQL 8.0, and the only one enabled by default
+	 * since MySQL 8.4 (mysql_native_password is disabled and removed in 9.0).
+	 *
+	 * If the plugin does not match the one of the check user, the server
+	 * replies with an AuthSwitchRequest, which is handled by the check: it
+	 * answers with an empty password for the requested plugin and cleanly
+	 * closes the session once the authentication is done.
+	 *
+	 * Client capabilities: 0x00088200 (little-endian: 00820800)
+	 *   - CLIENT_PROTOCOL_41       (0x00000200)
+	 *   - CLIENT_SECURE_CONNECTION (0x00008000)
+	 *   - CLIENT_PLUGIN_AUTH       (0x00080000)
+	 */
+	static char mysql80_sha2_req[] = {
+		"%[var(check.header),hex]"     /* 3 bytes for the packet length and 1 byte for the sequence ID */
+		"00820800"                     /* client capabilities with CLIENT_PLUGIN_AUTH */
+		"00800001"                     /* max packet */
+		"21"                           /* character set (UTF-8) */
+		"000000000000000000000000"     /* 23 bytes, all zeroes */
+		"0000000000000000000000"
+		"%[var(check.username),hex]00" /* the username */
+		"00"                           /* auth response length (0 = no password) */
+		"63616368696e675f736861325f"   /* auth plugin name: "caching_sha2_password\0" */
+		"70617373776f726400"
 	};
 
 	struct tcpcheck *tc = &curpx->tcpcheck;
@@ -4975,8 +5381,13 @@ static int do_parse_mysql_check_opt(char **args, int cur_arg, struct proxy *curp
 			packetlen = userlen + 7 + 27 + 22;
 			mysql_req = mysql80_req;
 		}
+		else if (strcmp(args[cur_arg+2], "post-80-sha2") == 0) {
+			/* post-80-sha2: CLIENT_PLUGIN_AUTH + caching_sha2_password (22 bytes) */
+			packetlen = userlen + 7 + 27 + 22;
+			mysql_req = mysql80_sha2_req;
+		}
 		else  {
-			ha_alert("parsing [%s:%d] : keyword '%s' only supports 'post-41', 'pre-41' and 'post-80' (got '%s').\n",
+			ha_alert("parsing [%s:%d] : keyword '%s' only supports 'post-41', 'pre-41', 'post-80' and 'post-80-sha2' (got '%s').\n",
 				 file, line, args[cur_arg], args[cur_arg+2]);
 			goto error;
 		}
@@ -5046,7 +5457,10 @@ static int do_parse_mysql_check_opt(char **args, int cur_arg, struct proxy *curp
 	chk->index = index++;
 	LIST_APPEND(&rs->rules, &chk->list);
 
-	if (mysql_req) {
+	if (mysql_req == mysql41_req || mysql_req == mysql40_req) {
+		/* Legacy modes: the COM_QUIT command is pipelined after the
+		 * handshake response and the check stops on the server reply.
+		 */
 		chk = parse_tcpcheck_expect((char *[]){"tcp-check", "expect", "custom", ""},
 					    1, curpx, &rs->rules, TCPCHK_RULES_MYSQL_CHK, file, line, &errmsg);
 		if (!chk) {
@@ -5054,6 +5468,40 @@ static int do_parse_mysql_check_opt(char **args, int cur_arg, struct proxy *curp
 			goto error;
 		}
 		chk->expect.custom = tcpcheck_mysql_expect_ok;
+		chk->index = index++;
+		LIST_APPEND(&rs->rules, &chk->list);
+	}
+	else if (mysql_req) {
+		/* post-80 modes: handle a possible AuthSwitchRequest before
+		 * closing the session with COM_QUIT.
+		 */
+		chk = parse_tcpcheck_expect((char *[]){"tcp-check", "expect", "custom", ""},
+					    1, curpx, &rs->rules, TCPCHK_RULES_MYSQL_CHK, file, line, &errmsg);
+		if (!chk) {
+			ha_alert("parsing [%s:%d] : %s\n", file, line, errmsg);
+			goto error;
+		}
+		chk->expect.custom = tcpcheck_mysql_expect_auth;
+		chk->index = index++;
+		LIST_APPEND(&rs->rules, &chk->list);
+
+		chk = parse_tcpcheck_send((char *[]){"tcp-check", "send-binary-lf", "%[var(check.authreply),hex]", ""},
+					  1, curpx, &rs->rules, file, line, &errmsg);
+		if (!chk) {
+			ha_alert("parsing [%s:%d] : %s\n", file, line, errmsg);
+			goto error;
+		}
+		chk->index = index++;
+		LIST_APPEND(&rs->rules, &chk->list);
+
+		chk = parse_tcpcheck_expect((char *[]){"tcp-check", "expect", "custom", ""},
+					    1, curpx, &rs->rules, TCPCHK_RULES_MYSQL_CHK, file, line, &errmsg);
+		if (!chk) {
+			ha_alert("parsing [%s:%d] : %s\n", file, line, errmsg);
+			goto error;
+		}
+		chk->expect.custom = tcpcheck_mysql_expect_auth_done;
+		chk->expect.flags |= TCPCHK_EXPT_FL_ALLOW_EMPTY;
 		chk->index = index++;
 		LIST_APPEND(&rs->rules, &chk->list);
 	}
@@ -5130,6 +5578,7 @@ static int do_parse_ldap_check_opt(char **args, int cur_arg, struct proxy *curpx
 	goto out;
 }
 
+#if defined(USE_SPOE)
 static int do_parse_spop_check_opt(char **args, int cur_arg, struct proxy *curpx, struct tcpcheck_ruleset *rs,
 				   const char *file, int line)
 {
@@ -5189,6 +5638,7 @@ static int do_parse_spop_check_opt(char **args, int cur_arg, struct proxy *curpx
 	err_code |= ERR_ALERT | ERR_FATAL;
 	goto out;
 }
+#endif /* USE_SPOE */
 
 
 static struct tcpcheck_rule *do_parse_httpchk_req(char **args, int cur_arg, struct proxy *px, char **errmsg)
@@ -5555,6 +6005,7 @@ int proxy_parse_ldap_check_opt(char **args, int cur_arg, struct proxy *curpx, co
 	return err_code;
 }
 
+#if defined(USE_SPOE)
 /* Parses the "option spop-check" proxy keyword */
 int proxy_parse_spop_check_opt(char **args, int cur_arg, struct proxy *curpx, const struct proxy *defpx,
 			       const char *file, int line)
@@ -5584,6 +6035,7 @@ int proxy_parse_spop_check_opt(char **args, int cur_arg, struct proxy *curpx, co
   out:
 	return err_code;
 }
+#endif /* USE_SPOE */
 
 /* Parses the "option mysql-check" proxy keyword */
 int proxy_parse_mysql_check_opt(char **args, int cur_arg, struct proxy *curpx, const struct proxy *defpx,
@@ -5592,6 +6044,7 @@ int proxy_parse_mysql_check_opt(char **args, int cur_arg, struct proxy *curpx, c
 	static char mysql40_rsname[] = "*mysql40-check";
 	static char mysql41_rsname[] = "*mysql41-check";
 	static char mysql80_rsname[] = "*mysql80-check";
+	static char mysql80_sha2_rsname[] = "*mysql80-sha2-check";
 	char *mysql_rsname = "*mysql-check";
 	struct tcpcheck_ruleset *rs = NULL;
 	int err_code = 0;
@@ -5624,8 +6077,10 @@ int proxy_parse_mysql_check_opt(char **args, int cur_arg, struct proxy *curpx, c
 			mysql_rsname  = mysql40_rsname;
 		else if (strcmp(args[cur_arg+2], "post-80") == 0)
 			mysql_rsname  = mysql80_rsname;
+		else if (strcmp(args[cur_arg+2], "post-80-sha2") == 0)
+			mysql_rsname  = mysql80_sha2_rsname;
 		else  {
-			ha_alert("parsing [%s:%d] : keyword '%s' only supports 'post-41', 'pre-41' and 'post-80' (got '%s').\n",
+			ha_alert("parsing [%s:%d] : keyword '%s' only supports 'post-41', 'pre-41', 'post-80' and 'post-80-sha2' (got '%s').\n",
 				 file, line, args[cur_arg], args[cur_arg+2]);
 			err_code |= ERR_ALERT | ERR_ABORT;
 			goto out;
@@ -5736,6 +6191,7 @@ int cfg_parse_healthchecks(const char *file, int linenum, char **args, int kwm)
 				err_code |= ERR_ALERT | ERR_FATAL;
 				goto out;
 			}
+			main_proxies_register(tcpchecks_proxy);
 		}
 		tcpchecks_proxy->options2 &= ~PR_O2_CHK_ANY;
 		tcpchecks_proxy->tcpcheck.flags = 0;
@@ -5843,11 +6299,13 @@ int cfg_parse_healthchecks(const char *file, int linenum, char **args, int kwm)
 			err_code |= do_parse_ldap_check_opt(args, 2, tcpchecks_proxy, cur_rs, file, linenum);
 			goto out;
 		}
+#if defined(USE_SPOE)
 		else if (strcmp(args[1], "spop-check") == 0) {
 			cur_rs->flags |= TCPCHK_RULES_SPOP_CHK;
 			err_code |= do_parse_spop_check_opt(args, 2, tcpchecks_proxy, cur_rs, file, linenum);
 			goto out;
 		}
+#endif
 		else {
 			ha_alert("parsing [%s:%d] : unknown healthcheck type '%s' (expects 'tcp-check', 'httpchk', 'ssl-hello-chk', "
 				 "'smtpchk', 'pgsql-check', 'redis-check', 'mysql-check', 'ldap-check', 'spop-check').\n",
@@ -5970,7 +6428,7 @@ static int srv_parse_healthcheck(char **args, int *cur_arg, struct proxy *curpx,
 		goto out;
 	}
 
-	if (srv->check.tcpcheck->healthcheck) {
+	if (srv->check.tcpcheck && srv->check.tcpcheck->healthcheck) {
 		/* a healthcheck section was already defined. Replace it */
 		ha_free(&srv->check.tcpcheck->healthcheck);
 	}

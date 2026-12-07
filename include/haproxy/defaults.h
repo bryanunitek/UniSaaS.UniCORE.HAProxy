@@ -255,11 +255,16 @@
 #endif
 
 // The base max number of tasks to run at once to be used when not set by
-// tune.runqueue-depth. It will automatically be divided by the square root
-// of the number of threads for better fairness. As such, 64 threads will
-// use 35 and a single thread will use 280.
+// tune.runqueue-depth.
 #ifndef RUNQUEUE_DEPTH
 #define RUNQUEUE_DEPTH 280
+#endif
+
+/* default number of cross-thread work items processed per tasklet call
+ * (tune.sched.remote-work-budget).
+ */
+#ifndef TWORK_BUDGET
+#define TWORK_BUDGET 16
 #endif
 
 // cookie delimiter in "prefix" mode. This character is inserted between the
@@ -436,6 +441,66 @@
 /* cipher suites used as defaults on TLS 1.3 listeners */
 #ifndef LISTEN_DEFAULT_CIPHERSUITES
 #define LISTEN_DEFAULT_CIPHERSUITES NULL
+#endif
+
+/* FIPS-approved TLS 1.2 ciphers for AWS-LC FIPS builds (AES-GCM only) */
+#ifndef CONNECT_DEFAULT_FIPS_CIPHERS
+#define CONNECT_DEFAULT_FIPS_CIPHERS \
+	"ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:" \
+	"ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384"
+#endif
+
+#ifndef LISTEN_DEFAULT_FIPS_CIPHERS
+#define LISTEN_DEFAULT_FIPS_CIPHERS \
+	"ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:" \
+	"ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384"
+#endif
+
+/* FIPS-approved TLS 1.3 cipher suites for AWS-LC FIPS builds */
+#ifndef CONNECT_DEFAULT_FIPS_CIPHERSUITES
+#define CONNECT_DEFAULT_FIPS_CIPHERSUITES "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384"
+#endif
+
+#ifndef LISTEN_DEFAULT_FIPS_CIPHERSUITES
+#define LISTEN_DEFAULT_FIPS_CIPHERSUITES "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384"
+#endif
+
+/* FIPS-approved elliptic curves for AWS-LC FIPS builds (NIST P-curves only) */
+#ifndef CONNECT_DEFAULT_FIPS_CURVES
+#define CONNECT_DEFAULT_FIPS_CURVES "P-256:P-384:P-521"
+#endif
+
+#ifndef LISTEN_DEFAULT_FIPS_CURVES
+#define LISTEN_DEFAULT_FIPS_CURVES "P-256:P-384:P-521"
+#endif
+
+/* FIPS-approved signature algorithms for AWS-LC FIPS builds */
+#ifndef CONNECT_DEFAULT_FIPS_SIGALGS
+#define CONNECT_DEFAULT_FIPS_SIGALGS \
+	"ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:" \
+	"rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:" \
+	"rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512"
+#endif
+
+#ifndef LISTEN_DEFAULT_FIPS_SIGALGS
+#define LISTEN_DEFAULT_FIPS_SIGALGS \
+	"ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:" \
+	"rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:" \
+	"rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512"
+#endif
+
+#ifndef CONNECT_DEFAULT_FIPS_CLIENT_SIGALGS
+#define CONNECT_DEFAULT_FIPS_CLIENT_SIGALGS \
+	"ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:" \
+	"rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:" \
+	"rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512"
+#endif
+
+#ifndef LISTEN_DEFAULT_FIPS_CLIENT_SIGALGS
+#define LISTEN_DEFAULT_FIPS_CLIENT_SIGALGS \
+	"ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:" \
+	"rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:" \
+	"rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512"
 #endif
 
 /* named curve used as defaults for ECDHE ciphers */
@@ -688,5 +753,14 @@
 #ifndef STKTABLE_MAX_UPDATES_AT_ONCE
 #define STKTABLE_MAX_UPDATES_AT_ONCE 100
 #endif /* STKTABLE_MAX_UPDATES_AT_ONCE */
+
+/* number of time cache entries, must be a power of two, hence the setting in
+ * bits. Note that 2 or 4 slots is already sufficient in practice.
+ */
+#ifndef TIME_CACHE_BITS
+# define TIME_CACHE_BITS 2
+#endif
+#define TIME_CACHE_SLOTS (1U << TIME_CACHE_BITS)
+
 
 #endif /* _HAPROXY_DEFAULTS_H */

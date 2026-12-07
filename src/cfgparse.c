@@ -63,6 +63,7 @@
 #include <haproxy/global.h>
 #include <haproxy/http_ana.h>
 #include <haproxy/http_rules.h>
+#include <haproxy/http.h>
 #include <haproxy/http_htx.h>
 #include <haproxy/lb_chash.h>
 #include <haproxy/lb_fas.h>
@@ -95,7 +96,6 @@
 #include <haproxy/tcp_rules.h>
 #include <haproxy/tcpcheck.h>
 #include <haproxy/thread.h>
-#include <haproxy/tools.h>
 #include <haproxy/uri_auth.h>
 
 
@@ -118,6 +118,14 @@ int cfg_maxpconn = 0;                   /* # of simultaneous connections per pro
 int cfg_maxconn = 0;			/* # of simultaneous connections, (-n) */
 char *cfg_scope = NULL;                 /* the current scope during the configuration parsing */
 int non_global_section_parsed = 0;
+
+/* keyword modifier ("no" or "default") found in front of the keyword which is
+ * currently being parsed. It is reset for each new line, and is only meaningful
+ * during the config parsing. Section parsers receive it as an argument, but the
+ * keyword parsers registered in a cfg_kw_list don't, so those which support a
+ * modifier have to consult this variable.
+ */
+int cfg_curr_kwm = KWM_STD;
 
 /* how to handle default paths */
 static enum default_path_mode {
@@ -472,15 +480,15 @@ int warnif_tcp_http_cond(const struct proxy *px, const struct acl_cond *cond)
 
 /* try to find in <list> the word that looks closest to <word> by counting
  * transitions between letters, digits and other characters. Will return the
- * best matching word if found, otherwise NULL. An optional array of extra
- * words to compare may be passed in <extra>, but it must then be terminated
- * by a NULL entry. If unused it may be NULL.
+ * best matching word if found, otherwise NULL. If no match is found, then the
+ * registered section names are checked and a matching one is proposed.
  */
-const char *cfg_find_best_match(const char *word, const struct list *list, int section, const char **extra)
+const char *cfg_find_best_match(const char *word, const struct list *list, int section)
 {
 	uint8_t word_sig[1024]; // 0..25=letter, 26=digit, 27=other, 28=begin, 29=end
 	uint8_t list_sig[1024];
 	const struct cfg_kw_list *kwl;
+	const struct cfg_section *cs;
 	int index;
 	const char *best_ptr = NULL;
 	int dist, best_dist = INT_MAX;
@@ -500,14 +508,16 @@ const char *cfg_find_best_match(const char *word, const struct list *list, int s
 		}
 	}
 
-	while (extra && *extra) {
-		make_word_fingerprint(list_sig, *extra);
+	/* the name of any section is a valid word at this place, and none of
+	 * them is registered as a keyword.
+	 */
+	list_for_each_entry(cs, &sections, list) {
+		make_word_fingerprint(list_sig, cs->section_name);
 		dist = word_fingerprint_distance(word_sig, list_sig);
 		if (dist < best_dist) {
 			best_dist = dist;
-			best_ptr = *extra;
+			best_ptr = cs->section_name;
 		}
-		extra++;
 	}
 
 	if (best_dist > 2 * strlen(word) || (best_ptr && best_dist > 2 * strlen(best_ptr)))
@@ -791,8 +801,8 @@ cfg_parse_netns(const char *file, int linenum, char **args, int kwm)
 #endif
 }
 
-int
-cfg_parse_users(const char *file, int linenum, char **args, int kwm)
+/* parser for a "userlist" section */
+int cfg_parse_users(const char *file, int linenum, char **args, int kwm)
 {
 
 	int err_code = 0;
@@ -851,7 +861,7 @@ cfg_parse_users(const char *file, int linenum, char **args, int kwm)
 
 		list_for_each_entry(kwl, &cfg_keywords.list, list) {
 			for (index = 0; kwl->kw[index].kw; index++) {
-				if ((kwl->kw[index].section & CFG_USERLIST) &&
+				if ((kwl->kw[index].section == CFG_USERLIST) &&
 					(strcmp(kwl->kw[index].kw, args[0]) == 0)) {
 						err_code |= kwl->kw[index].parse(args, CFG_USERLIST, NULL, NULL, file, linenum, &errmsg);
 						if (errmsg) {
@@ -995,9 +1005,11 @@ int cfg_parse_users_user(char **args, int section_type, struct proxy *curproxy, 
 #ifdef USE_LIBCRYPT
 			struct timeval tv_before, tv_after;
 			ulong ms_elapsed;
+			char *hash;
 
 			gettimeofday(&tv_before, NULL);
-			if (!crypt("", args[cur_arg + 1])) {
+			hash = crypt("", args[cur_arg + 1]);
+			if (!hash || hash[0] == '*') {
 				ha_alert("parsing [%s:%d]: the encrypted password used for user '%s' is not supported by crypt(3).\n",
 					 file, linenum, newuser->user);
 				err_code |= ERR_ALERT | ERR_FATAL;
@@ -2131,6 +2143,9 @@ next_line:
 			lshift_args(args);
 		}
 
+		/* also expose it to the keyword parsers, which don't receive it */
+		cfg_curr_kwm = kwm;
+
 		if (kwm != KWM_STD && strcmp(args[0], "option") != 0 &&
 		    strcmp(args[0], "log") != 0 && strcmp(args[0], "busy-polling") != 0 &&
 		    strcmp(args[0], "set-dumpable") != 0 && strcmp(args[0], "strict-limits") != 0 &&
@@ -2216,6 +2231,7 @@ section_parser:
 	}
 
 	ha_free(&global.cfg_curr_section);
+	cfg_curr_kwm = KWM_STD;
 
 	/* call post_section_parser of the last section when there is no more lines */
 	if (cs) {
@@ -2270,10 +2286,10 @@ err:
 int check_config_validity()
 {
 	int cfgerr = 0, ret;
-	struct proxy *init_proxies_list = NULL, *defpx;
+	struct proxy *defpx;
+	struct list *init_proxies_list = NULL;
 	struct stktable *t;
-	struct server *newsrv = NULL;
-	struct mt_list back;
+	struct server *newsrv = NULL, *tmpsrv, *defsrv;
 	int err_code = 0;
 	/* Value forced to skip '1' due to an historical bug, see below for more details. */
 	unsigned int next_pxid = 2;
@@ -2343,6 +2359,13 @@ int check_config_validity()
 		goto out;
 	}
 
+	if ((global.tune.tg_takeover == FULL_THREADGROUP_TAKEOVER) &&
+	    (global.tune.options & GTUNE_NO_TG_FD_SHARING) &&
+	    (global.nbtgroups > 1)) {
+		err_code |= ERR_FATAL | ERR_ALERT;
+		ha_alert("tune.fd.tables per-thread-group is incompatible with tune.idle-pool-shared full\n");
+		goto out;
+	}
 	pool_head_requri = create_pool("requri", global.tune.requri_len , MEM_F_SHARED);
 
 	pool_head_capture = create_pool("capture", global.tune.cookie_len, MEM_F_SHARED);
@@ -2358,27 +2381,19 @@ int check_config_validity()
 	if (err_code != ERR_NONE)
 		goto out;
 
-	/* first, we will invert the proxy list order */
-	curproxy = NULL;
-	while (proxies_list) {
-		struct proxy *next;
-
-		next = proxies_list->next;
-		proxies_list->next = curproxy;
-		curproxy = proxies_list;
-		if (!next)
-			break;
-		proxies_list = next;
-	}
-
+	/* Pre-initialize the filter instances of all proxies */
+	err_code |= flt_preinit_instances_all();
+	if (err_code & ERR_CODE)
+		goto out;
 	/*
 	 * we must finish to initialize certain things on the servers,
 	 * as some of the fields may be accessed soon
 	 */
-	MT_LIST_FOR_EACH_ENTRY_LOCKED(newsrv, &servers_list, global_list, back) {
+	list_for_each_entry_safe(newsrv, tmpsrv, &servers_to_init, el_alt) {
 		err_code |= srv_preinit(newsrv);
 		if (err_code & ERR_CODE)
 			goto out;
+		LIST_DEL_INIT(&newsrv->el_alt);
 	}
 
 	list_for_each_entry(defpx, &defaults_list, el) {
@@ -2410,10 +2425,10 @@ int check_config_validity()
 	}
 
 	/* starting to initialize the main proxies list */
-	init_proxies_list = proxies_list;
+	init_proxies_list = &main_proxies;
 
 init_proxies_list_stage1:
-	for (curproxy = init_proxies_list; curproxy; curproxy = curproxy->next) {
+	list_for_each_entry(curproxy, init_proxies_list, el) {
 		proxy_init_per_thr(curproxy);
 
 		/* Assign automatic UUID if unset except for internal proxies.
@@ -2439,6 +2454,22 @@ init_proxies_list_stage1:
 			ha_alert("global.tune.bufsize_large must be below 256 MB when HTTP is in use (current value = %d).\n",
 				 global.tune.bufsize_large);
 			cfgerr++;
+		}
+
+		/* Remove default-server instances if tune.defaults.purge is set for it. */
+		if (curproxy->cap & PR_CAP_BE && (global.tune.options & GTUNE_PURGE_DEF_SRV)) {
+			/* remove unnamed default server */
+			if (curproxy->defsrv) {
+				srv_free_params(curproxy->defsrv);
+				srv_free(&curproxy->defsrv);
+			}
+
+			/* also removed named default servers */
+			while ((defsrv = cebuis_item_first(&curproxy->defsrv_by_name, conf.name_node, id, struct server))) {
+				cebuis_item_delete(&curproxy->defsrv_by_name, conf.name_node, id, defsrv);
+				srv_free_params(defsrv);
+				srv_free(&defsrv);
+			}
 		}
 
 		if (curproxy->flags & PR_FL_DISABLED) {
@@ -2468,34 +2499,31 @@ init_proxies_list_stage1:
 	 * We have just initialized the main proxies list
 	 * we must also configure the log-forward proxies list
 	 */
-	if (init_proxies_list == proxies_list) {
-		init_proxies_list = cfg_log_forward;
-		/* check if list is not null to avoid infinite loop */
-		if (init_proxies_list)
-			goto init_proxies_list_stage1;
+	if (init_proxies_list == &main_proxies) {
+		init_proxies_list = &cfg_log_forward;
+		goto init_proxies_list_stage1;
 	}
 
-	if (init_proxies_list == cfg_log_forward) {
-		init_proxies_list = sink_proxies_list;
-		/* check if list is not null to avoid infinite loop */
-		if (init_proxies_list)
-			goto init_proxies_list_stage1;
+	if (init_proxies_list == &cfg_log_forward) {
+		init_proxies_list = &sink_proxies_list;
+		goto init_proxies_list_stage1;
 	}
 
 	/***********************************************************/
 	/* At this point, target names have already been resolved. */
 	/***********************************************************/
 
-	idle_conn_task = task_new_anywhere();
-	if (!idle_conn_task) {
-		ha_alert("parsing : failed to allocate global idle connection task.\n");
-		cfgerr++;
-	}
-	else {
-		idle_conn_task->process = srv_cleanup_idle_conns;
-		idle_conn_task->context = NULL;
+	for (i = 0; i < global.nbthread; i++) {
+		idle_conn_srv[i] = EB_ROOT;
+		idle_conn_task[i] = task_new_on(i);
+		if (!idle_conn_task[i]) {
+			ha_alert("parsing : failed to allocate global idle connection task.\n");
+			cfgerr++;
+		}
+		else {
+			idle_conn_task[i]->process = srv_cleanup_idle_conns;
+			idle_conn_task[i]->context = NULL;
 
-		for (i = 0; i < global.nbthread; i++) {
 			idle_conns[i].cleanup_task = task_new_on(i);
 			if (!idle_conns[i].cleanup_task) {
 				ha_alert("parsing : failed to allocate idle connection tasks for thread '%d'.\n", i);
@@ -2513,10 +2541,10 @@ init_proxies_list_stage1:
 	/* perform the final checks before creating tasks */
 
 	/* starting to initialize the main proxies list */
-	init_proxies_list = proxies_list;
+	init_proxies_list = &main_proxies;
 
 init_proxies_list_stage2:
-	for (curproxy = init_proxies_list; curproxy; curproxy = curproxy->next) {
+	list_for_each_entry(curproxy, init_proxies_list, el) {
 		struct listener *listener;
 		unsigned int next_id;
 
@@ -2604,7 +2632,7 @@ init_proxies_list_stage2:
 		/* Create the task associated with the proxy. Only necessary
 		 * for frontend or if a stick-table is defined.
 		 */
-		if ((curproxy->cap & PR_CAP_FE) || (curproxy->table && curproxy->table->current)) {
+		if ((curproxy->cap & PR_CAP_FE) || curproxy->table) {
 			curproxy->task = task_new_anywhere();
 			if (curproxy->task) {
 				curproxy->task->context = curproxy;
@@ -2618,29 +2646,27 @@ init_proxies_list_stage2:
 		}
 	}
 
+	curproxy = NULL;
+
 	/*
 	 * We have just initialized the main proxies list
 	 * we must also configure the log-forward proxies list
 	 */
-	if (init_proxies_list == proxies_list) {
-		init_proxies_list = cfg_log_forward;
-		/* check if list is not null to avoid infinite loop */
-		if (init_proxies_list)
-			goto init_proxies_list_stage2;
+	if (init_proxies_list == &main_proxies) {
+		init_proxies_list = &cfg_log_forward;
+		goto init_proxies_list_stage2;
 	}
 
-	if (init_proxies_list == cfg_log_forward) {
-		init_proxies_list = sink_proxies_list;
-		/* check if list is not null to avoid infinite loop */
-		if (init_proxies_list)
-			goto init_proxies_list_stage2;
+	if (init_proxies_list == &cfg_log_forward) {
+		init_proxies_list = &sink_proxies_list;
+		goto init_proxies_list_stage2;
 	}
 
 	/*
 	 * Recount currently required checks.
 	 */
 
-	for (curproxy=proxies_list; curproxy; curproxy=curproxy->next) {
+	list_for_each_entry(curproxy, &main_proxies, el) {
 		int optnum;
 
 		for (optnum = 0; cfg_opts[optnum].name; optnum++)
@@ -2675,6 +2701,14 @@ init_proxies_list_stage2:
 			else if (!curpeers->peers_fe || !curpeers->peers_fe->id) {
 				ha_warning("Removing incomplete section 'peers %s' (no peer named '%s').\n",
 					   curpeers->id, localpeer);
+				if (curpeers->peers_fe)
+					stop_proxy(curpeers->peers_fe);
+				curpeers->peers_fe = NULL;
+			}
+			else if (LIST_ISEMPTY(&curpeers->peers_fe->conf.listeners)) {
+				ha_alert("Incomplete section 'peers %s' (missing listen/bind information for local peer named '%s').\n",
+					   curpeers->id, localpeer);
+				cfgerr++;
 				if (curpeers->peers_fe)
 					stop_proxy(curpeers->peers_fe);
 				curpeers->peers_fe = NULL;
@@ -2806,7 +2840,7 @@ init_proxies_list_stage2:
 	 * be done earlier because the data size may be discovered while parsing
 	 * other proxies.
 	 */
-	for (curproxy = proxies_list; curproxy; curproxy = curproxy->next) {
+	list_for_each_entry(curproxy, &main_proxies, el) {
 		if ((curproxy->flags & PR_FL_DISABLED) || !curproxy->table)
 			continue;
 
@@ -2856,7 +2890,7 @@ init_proxies_list_stage2:
 
 	/* Update server_state_file_name to backend name if backend is supposed to use
 	 * a server-state file locally defined and none has been provided */
-	for (curproxy = proxies_list; curproxy; curproxy = curproxy->next) {
+	list_for_each_entry(curproxy, &main_proxies, el) {
 		if (curproxy->load_server_state_from_file == PR_SRV_STATE_FILE_LOCAL &&
 		    curproxy->server_state_file_name == NULL)
 			curproxy->server_state_file_name = strdup(curproxy->id);
@@ -3172,6 +3206,10 @@ void cfg_dump_registered_keywords()
 
 		}
 	}
+
+	/* this section's keywords are not registered via cfg_kw_list */
+	printf("http-hardening\n");
+	dump_http_hardening_kws();
 }
 
 /* these are the config sections handled by default */
@@ -3183,7 +3221,9 @@ REGISTER_CONFIG_SECTION("global",         cfg_parse_global,    NULL);
 REGISTER_CONFIG_SECTION("userlist",       cfg_parse_users,     NULL);
 REGISTER_CONFIG_SECTION("mailers",        cfg_parse_mailers,   NULL);
 REGISTER_CONFIG_SECTION("namespace_list", cfg_parse_netns,     NULL);
+#if defined(USE_TRACE)
 REGISTER_CONFIG_SECTION("traces",         cfg_parse_traces,    NULL);
+#endif
 
 static struct cfg_kw_list cfg_kws = {{ },{
 	{ CFG_GLOBAL, "default-path",     cfg_parse_global_def_path },

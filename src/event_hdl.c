@@ -22,11 +22,11 @@
 #include <haproxy/event_hdl.h>
 #include <haproxy/compiler.h>
 #include <haproxy/task.h>
-#include <haproxy/tools.h>
 #include <haproxy/errors.h>
 #include <haproxy/signal.h>
 #include <haproxy/xxhash.h>
 #include <haproxy/cfgparse.h>
+#include <haproxy/tools.h>
 
 /* event types changes in event_hdl-t.h file should be reflected in the
  * map below to allow string to type and type to string conversions
@@ -42,12 +42,21 @@ static struct event_hdl_sub_type_map event_hdl_sub_type_map[] = {
 	{"SERVER_ADMIN",        EVENT_HDL_SUB_SERVER_ADMIN},
 	{"SERVER_CHECK",        EVENT_HDL_SUB_SERVER_CHECK},
 	{"SERVER_INETADDR",     EVENT_HDL_SUB_SERVER_INETADDR},
+	{"SERVER_NAME",         EVENT_HDL_SUB_SERVER_NAME},
 	{"PAT_REF",             EVENT_HDL_SUB_PAT_REF},
 	{"PAT_REF_ADD",         EVENT_HDL_SUB_PAT_REF_ADD},
 	{"PAT_REF_DEL",         EVENT_HDL_SUB_PAT_REF_DEL},
 	{"PAT_REF_SET",         EVENT_HDL_SUB_PAT_REF_SET},
 	{"PAT_REF_COMMIT",      EVENT_HDL_SUB_PAT_REF_COMMIT},
 	{"PAT_REF_CLEAR",       EVENT_HDL_SUB_PAT_REF_CLEAR},
+	{"ACME",                EVENT_HDL_SUB_ACME},
+	{"ACME_NEWCERT",        EVENT_HDL_SUB_ACME_NEWCERT},
+	{"ACME_DEPLOY",         EVENT_HDL_SUB_ACME_DEPLOY},
+	{"PROXY",               EVENT_HDL_SUB_PROXY},
+	{"PROXY_ADD",           EVENT_HDL_SUB_PROXY_ADD},
+	{"PROXY_DEL",           EVENT_HDL_SUB_PROXY_DEL},
+	{"PROXY_PUB",           EVENT_HDL_SUB_PROXY_PUB},
+	{"PROXY_UNPUB",         EVENT_HDL_SUB_PROXY_UNPUB},
 };
 
 /* internal types (only used in this file) */

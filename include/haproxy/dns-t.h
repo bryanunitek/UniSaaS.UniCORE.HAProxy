@@ -39,8 +39,8 @@
 /* max pending requests per stream */
 #define DNS_STREAM_MAX_PIPELINED_REQ	4
 
-#define DNS_TCP_MSG_MAX_SIZE 65535
-#define DNS_TCP_MSG_RING_MAX_SIZE (1 + 1 + 3 + DNS_TCP_MSG_MAX_SIZE) // varint_bytes(DNS_TCP_MSG_MAX_SIZE) == 3
+#define DNS_MAX_MSG_SIZE 65535
+#define DNS_MSG_RING_MAX_SIZE (1 + 1 + 3 + DNS_MAX_MSG_SIZE) // varint_bytes(DNS_MAX_MSG_SIZE) == 3
 
 /* threshold to consider that the link to dns server is failing
  * and we should stop creating new sessions
@@ -136,6 +136,11 @@ struct dns_session {
 	int shutdown;
 };
 
+enum dns_server_type {
+	DNS_SERVER_DGRAM = 0,
+	DNS_SERVER_STREAM,
+};
+
 /* Structure describing a name server
  */
 struct dns_nameserver {
@@ -147,9 +152,9 @@ struct dns_nameserver {
 		int         line;       /* line where the section appears */
 	} conf;                         /* config information */
 
-	int (*process_responses)(struct dns_nameserver *ns); /* callback used to process responses */
+	int (*process_responses)(struct dns_nameserver *ns, enum dns_server_type type); /* callback used to process responses */
 	struct dns_dgram_server *dgram;  /* used for dgram dns */
-	struct dns_stream_server *stream; /* used for tcp dns */
+	struct dns_stream_server *stream; /* used for stream DNS and TCP fallback */
 
 	EXTRA_COUNTERS(extra_counters);
 	char *extra_counters_storage;    /* storage used for extra_counters above */
@@ -179,7 +184,8 @@ struct dns_counters {
 			long long invalid;      /* - malformed DNS response */
 			long long too_big;      /* - too big response */
 			long long outdated;     /* - outdated response (server slower than the other ones) */
-			long long truncated;    /* - truncated response */;
+			long long truncated;    /* - truncated response */
+			long long tcp_fallback; /* - truncated response retried over TCP */
 		} resolver;
 	} app;         /* application specific counteurs */
 };

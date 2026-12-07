@@ -11,10 +11,15 @@
  */
 
 #include <ctype.h>
+#include <import/cebis_tree.h>
 #include <haproxy/api.h>
+#include <haproxy/applet.h>
 #include <haproxy/cfgparse.h>
+#include <haproxy/chunk.h>
+#include <haproxy/cli.h>
+#include <haproxy/errors.h>
 #include <haproxy/http.h>
-#include <haproxy/tools.h>
+#include <haproxy/init.h>
 
 /* It is about twice as fast on recent architectures to lookup a byte in a
  * table than to perform a boolean AND or OR between two tests. Refer to
@@ -166,6 +171,7 @@ const int http_err_codes[HTTP_ERR_SIZE] = {
 	[HTTP_ERR_407] = 407,
 	[HTTP_ERR_408] = 408,
 	[HTTP_ERR_410] = 410,
+	[HTTP_ERR_411] = 411,
 	[HTTP_ERR_413] = 413,
 	[HTTP_ERR_414] = 414,
 	[HTTP_ERR_421] = 421,
@@ -254,6 +260,14 @@ const char *http_err_msgs[HTTP_ERR_SIZE] = {
 	"Content-Type: text/html\r\n"
 	"\r\n"
 	"<html><body><h1>410 Gone</h1>\nThe resource is no longer available and will not be available again.\n</body></html>\n",
+
+	[HTTP_ERR_411] =
+	"HTTP/1.1 411 Length Required\r\n"
+	"Content-length: 115\r\n"
+	"Cache-Control: no-cache\r\n"
+	"Content-Type: text/html\r\n"
+	"\r\n"
+	"<html><body><h1>411 Length Required</h1>\nThe request was sent without a required length indication.\n</body></html>\n",
 
 	[HTTP_ERR_413] =
 	"HTTP/1.1 413 Payload Too Large\r\n"
@@ -371,6 +385,11 @@ const struct ist http_known_methods[HTTP_METH_OTHER] = {
 long http_err_status_codes[512 / sizeof(long)] = { };
 long http_fail_status_codes[512 / sizeof(long)] = { };
 
+/* hardening checks to be run through the HTTP stack, preset by the caller,
+ * must always be cleared by the one that sets or checks them after use.
+ */
+THREAD_LOCAL struct http_hdng_chk http_hdng_chk = { };
+
 /*
  * returns a known method among HTTP_METH_* or HTTP_METH_OTHER for all unknown
  * ones.
@@ -396,19 +415,19 @@ enum http_meth_t find_http_meth(const char *str, const int len)
 int http_get_status_idx(unsigned int status)
 {
 	/* This table was built using dev/phash and easily finds solutions up
-	 * to 21 different entries and produces much better code with 32
+	 * to 22 different entries and produces much better code with 32
 	 * (padded with err 500 below as it's the default, though only [7] is
 	 * the real one).
 	 */
 	const uchar codes[32] = {
-		HTTP_ERR_500, HTTP_ERR_502, HTTP_ERR_429, HTTP_ERR_500,
-		HTTP_ERR_414, HTTP_ERR_404, HTTP_ERR_500, HTTP_ERR_500,
-		HTTP_ERR_500, HTTP_ERR_200, HTTP_ERR_422, HTTP_ERR_407,
-		HTTP_ERR_500, HTTP_ERR_503, HTTP_ERR_500, HTTP_ERR_500,
-		HTTP_ERR_425, HTTP_ERR_410, HTTP_ERR_405, HTTP_ERR_400,
-		HTTP_ERR_501, HTTP_ERR_500, HTTP_ERR_500, HTTP_ERR_413,
-		HTTP_ERR_408, HTTP_ERR_403, HTTP_ERR_504, HTTP_ERR_500,
-		HTTP_ERR_431, HTTP_ERR_421, HTTP_ERR_500, HTTP_ERR_401,
+		HTTP_ERR_500, HTTP_ERR_502, HTTP_ERR_429, HTTP_ERR_500, 
+		HTTP_ERR_414, HTTP_ERR_404, HTTP_ERR_500, HTTP_ERR_500, 
+		HTTP_ERR_500, HTTP_ERR_200, HTTP_ERR_422, HTTP_ERR_407, 
+		HTTP_ERR_500, HTTP_ERR_503, HTTP_ERR_500, HTTP_ERR_500, 
+		HTTP_ERR_425, HTTP_ERR_410, HTTP_ERR_405, HTTP_ERR_400, 
+		HTTP_ERR_501, HTTP_ERR_500, HTTP_ERR_500, HTTP_ERR_413, 
+		HTTP_ERR_408, HTTP_ERR_403, HTTP_ERR_504, HTTP_ERR_500, 
+		HTTP_ERR_431, HTTP_ERR_421, HTTP_ERR_411, HTTP_ERR_401,
 	};
 	uint hash = ((status * 406) >> 5) % 32;
 	uint ret  = codes[hash];
@@ -539,9 +558,9 @@ void http_status_del_range(long *array, uint low, uint high)
 }
 
 /* Returns the ist string corresponding to port part (without ':') in the host
- * <host>, IST_NULL if no ':' is found or an empty IST if there is no digit. In
- * the last case, the result is the original ist trimmed to 0. So be sure to test
- * the result length before doing any pointer arithmetic.
+ * <host>, IST_NULL if <host> is empty or if no ':' is found, or an empty IST if
+ * there is no digit. In the last case, the result is the original ist trimmed to
+ * 0. So be sure to test the result length before doing any pointer arithmetic.
 */
 struct ist http_get_host_port(const struct ist host)
 {
@@ -549,6 +568,13 @@ struct ist http_get_host_port(const struct ist host)
 
 	start = istptr(host);
 	end = istend(host);
+	if (start == end) {
+		/* empty (or unset) host, nothing to look for. This must be
+		 * tested first, otherwise the loop below would leave <ptr> on
+		 * <end> and the test on ':' would read out of the string.
+		 */
+		return IST_NULL;
+	}
 	for (ptr = end; ptr > start && isdigit((unsigned char)*--ptr););
 
 	/* no port found */
@@ -675,12 +701,12 @@ struct ist http_parse_authority(struct http_uri_parser *parser, int no_userinfo)
 	ptr = start = istptr(parser->uri);
 	end = istend(parser->uri);
 
-	while (ptr < end && *ptr != '/') {
+	while (ptr < end && *ptr != '/' && *ptr != '?' && *ptr != '#') {
 		if (*ptr++ == '@' && no_userinfo)
 			start = ptr;
 	}
 
-	/* OK, ptr point on the '/' or the end */
+	/* OK, ptr point on the '/', the '?', the '#' or the end */
 
   authority:
 	parser->uri = ist2(ptr, end - ptr);
@@ -795,7 +821,10 @@ int http_parse_cont_len_header(struct ist *value, unsigned long long *body_len,
 			if (unlikely(!cl && n > word.ptr)) {
 				/* There was a leading zero before this digit,
 				 * let's trim it.
+				 * In strict mode we reject it though.
 				 */
+				if (http_harden(HTTP_HRD_REJ_CL_LEAD_ZERO))
+					goto fail;
 				word.ptr = n;
 			}
 
@@ -820,7 +849,7 @@ int http_parse_cont_len_header(struct ist *value, unsigned long long *body_len,
 		}
 
 		/* if duplicate, must be equal */
-		if (check_prev && cl != *body_len)
+		if (check_prev && (cl != *body_len || http_harden(HTTP_HRD_REJ_CL_DUP)))
 			goto fail;
 
 		/* OK, store this result as the one to be indexed */
@@ -910,6 +939,133 @@ char *http_find_hdr_value_end(char *s, const char *e)
 		else if (*s == ',')            return s;
 	}
 	return s;
+}
+
+/* Extract the next parameter from a ';'-separated parameter list in a header
+ * value. <params> must point to the unconsumed portion of the list. <flags> is
+ * a combination of HTTP_PARAM_* values relaxing the otherwise strict parser:
+ *
+ *   - HTTP_PARAM_BADWS : tolerate "bad whitespace" around '=', as historically
+ *                        tolerated in the "Link" header ;
+ *   - HTTP_PARAM_NOVAL : accept a valueless parameter, i.e. one with no '='
+ *                        (e.g. "crossorigin"), which then returns an empty
+ *                        <value>.
+ *
+ * Without these flags the stricter generic HTTP grammar applies: no whitespace
+ * is allowed around '=', and a parameter must carry a '='. An empty value after
+ * '=' (e.g. "key=") is still returned as an empty <value>; callers requiring a
+ * non-empty value must check it themselves.
+ *
+ * On success, <name> and <value> are set to the parsed parameter, and <params>
+ * is advanced so the next call returns the following one.
+ *
+ * Whitespace at the boundary between parameters is absorbed at either the
+ * end of one call (trailing-of-value) or the start of the next (leading-of-key).
+ * The two are equivalent and either is sufficient on its own.
+ *
+ * Returns 1 on success, 0 when no more parameters remain and -1 when we
+ * encounter malformed input.
+ */
+int http_get_hdr_param(struct ist *params, struct ist *name, struct ist *value, int flags)
+{
+	const char *p = istptr(*params), *end = istend(*params);
+	const char *kbeg, *kend, *vbeg, *vend;
+
+	while (p < end && (HTTP_IS_LWS(*p) || *p == ';'))
+		p++;
+	if (p >= end)
+		return 0;
+
+	kbeg = p;
+	while (p < end && HTTP_IS_TOKEN(*p))
+		p++;
+	kend = p;
+
+	if (kbeg == kend)
+		return -1;
+
+	if (flags & HTTP_PARAM_BADWS) {
+		while (p < end && HTTP_IS_LWS(*p))
+			p++;
+	}
+
+	if (p < end && *p == '=') {
+		p++;
+		if (flags & HTTP_PARAM_BADWS) {
+			while (p < end && HTTP_IS_LWS(*p))
+				p++;
+		}
+		if (p < end && *p == '"') {
+			vbeg = ++p;
+			while (p < end && *p != '"') {
+				/* Skip quoted-pairs (RFC 9110#5.6.4) so that an
+				 * escaped '"' does not close the string. The
+				 * value is returned in its escaped form.
+				 */
+				if (*p == '\\' && p + 1 < end)
+					p++;
+				p++;
+			}
+			if (p == end)
+				return -1;
+			vend = p;
+			p++;
+		} else {
+			vbeg = p;
+			while (p < end && HTTP_IS_TOKEN(*p))
+				p++;
+			vend = p;
+		}
+	} else {
+		if (!(flags & HTTP_PARAM_NOVAL))
+			return -1;
+		vbeg = vend = p;
+	}
+
+	/* After a value, only optional whitespace and then a delimiter is
+	 * acceptable. We completely reject the value otherwise.
+	 */
+	while (p < end && HTTP_IS_LWS(*p))
+		p++;
+
+	if (p < end && *p != ';')
+		return -1;
+
+	*name = ist2(kbeg, kend - kbeg);
+	*value = ist2(vbeg, vend - vbeg);
+	*params = ist2(p, end - p);
+	return 1;
+}
+
+/* Extract the next value from a ','-separated value list in a header value.
+ * <iter> must point to the unconsumed portion of the list.
+ *
+ * On success, <value> is set to the parsed value (trimmed of surrounding
+ * whitespace), and <iter> is advanced so the next call returns the following
+ * one. Empty list elements are skipped, and an empty list yields no value at
+ * all, as mandated for recipients by RFC 9110 section 5.6.1.
+ *
+ * Returns 1 on success, 0 when no more values remain.
+ */
+int http_next_hdr_value(struct ist *iter, struct ist *value)
+{
+	const char *p = istptr(*iter), *end = istend(*iter);
+	char *next;
+	struct ist v;
+
+	while (p < end && (HTTP_IS_LWS(*p) || *p == ','))
+		p++;
+	if (p == end)
+		return 0;
+
+	next = http_find_hdr_value_end((char *)p, (char *)end);
+	v = ist2(p, next - p);
+	while (v.len && HTTP_IS_LWS(v.ptr[v.len - 1]))
+		v.len--;
+
+	*iter = ist2(next, end - next);
+	*value = v;
+	return 1;
 }
 
 /* Find the end of a cookie value contained between <s> and <e>. It works the
@@ -1132,8 +1288,9 @@ int http_parse_qvalue(const char *qvalue, const char **end)
 		goto out;
 	q = (*qvalue++ - '0') * 1000;
 
-	if (*qvalue++ != '.')
+	if (*qvalue != '.')
 		goto out;
+	qvalue++;
 
 	if (!isdigit((unsigned char)*qvalue))
 		goto out;
@@ -1492,6 +1649,598 @@ struct ist http_trim_trailing_spht(struct ist value)
 	return ret;
 }
 
+/* list of known HTTP configurable violations */
+const struct http_violation http_violations[] = {
+	{ "none",                           HTTP_VIO_NONE,             HTTP_DIR_BOTH },
+	/* insert new violations below this line */
+	{ "fragment-in-url",                HTTP_VIO_URL_FRAG,         HTTP_DIR_REQ  },
+	{ "non-ascii-in-url",               HTTP_VIO_URL_NON_ASCII,    HTTP_DIR_REQ  },
+	{ "long-status-code",               HTTP_VIO_STATUS_LONG,      HTTP_DIR_RES  },
+	{ "short-status-code",              HTTP_VIO_STATUS_SHORT,     HTTP_DIR_RES  },
+	{ "non-token-in-header-name",       HTTP_VIO_HDR_NAME_NON_TOK, HTTP_DIR_BOTH },
+	{ "nul-in-header-value",            HTTP_VIO_HDR_VALUE_NUL,    HTTP_DIR_BOTH },
+	{ "inconsistent-transfer-encoding", HTTP_VIO_TE_BAD,           HTTP_DIR_RES  },
+	{ "unparsable-authority",           HTTP_VIO_AUTH_UNPARSABLE,  HTTP_DIR_REQ  },
+	{ "invalid-connect-authority",      HTTP_VIO_AUTH_CONNECT_INV, HTTP_DIR_REQ  },
+	{ "empty-authority-host",           HTTP_VIO_AUTH_EMPTY_HOST,  HTTP_DIR_REQ  },
+	{ "mismatch-authority-host",        HTTP_VIO_AUTH_HOST_DIFF,   HTTP_DIR_REQ  },
+	{ "invalid-version-string",         HTTP_VIO_VERSION_STRING,   HTTP_DIR_BOTH },
+	{ "invalid-websocket-key",          HTTP_VIO_WEBSOCKET_KEY,    HTTP_DIR_BOTH },
+	{ "http-1.0-status-1xx",            HTTP_VIO_1XX_HTTP_1_0,     HTTP_DIR_RES  },
+	{ "trace-with-content",             HTTP_VIO_TRACE_CONTENT,    HTTP_DIR_REQ  },
+	/* insert new violations above this line */
+	{ "all",                            HTTP_VIO_ALL,              HTTP_DIR_BOTH },
+	{ NULL, 0 }
+};
+
+/* parses a global "acceptable-http-request-violations" and
+ * "acceptable-http-request-violations" directive.
+ */
+static int http_parse_acceptable_http_violations(char **args, int section_type, struct proxy *curpx,
+                                                 const struct proxy *defpx, const char *file, int line,
+                                                 char **err)
+{
+	char *cmd = args[0];
+	char *p, *b, *e;
+	size_t idx = 0;
+	uint *target, bits;
+	enum http_dir dir;
+	int queued = 0;
+	int ret = -1;
+	int match;
+	int op;
+
+	if (too_many_args(1, args, err, NULL))
+		return -1;
+
+	if (strcmp(cmd, "acceptable-http-request-violations") == 0) {
+		dir = HTTP_DIR_REQ;
+		target = &global.acc_hreq_vio;
+	}
+	else if (strcmp(cmd, "acceptable-http-response-violations") == 0) {
+		dir = HTTP_DIR_RES;
+		target = &global.acc_hres_vio;
+	}
+	else
+		ABORT_NOW();
+
+	p = args[1];
+	if (!*p) {
+		memprintf(err, "Missing violation names for '%s'.", cmd);
+		goto end;
+	}
+
+	e = p + strlen(p);
+
+	/* operation: <0 = remove, 0 = replace, >0 = add. */
+	op = 0; // assignment by default
+	bits = 0;
+	queued = 0;
+
+	while (*p) {
+		if (*p == '+' || *p == '-') {
+			/* must first commit what we already have */
+			goto commit;
+		}
+
+		/* not an operator, thus real keyword */
+		b = p;
+		p = strchr(p, ',');
+		if (p)
+			*(p++) = 0; // points to next word
+		else
+			p = e; // points to trailing zero
+
+		/* we have a delimited word at <b> */
+		match = find_word_index_in_array(http_violations, sizeof(http_violations[0]), -1,
+		                                 offsetof(struct http_violation, name), b, &idx);
+		if (match != 2) {
+			memprintf(err, "Invalid http-violation type '%s' in '%s' at position %lu.",
+			          b, cmd, (ulong)(b - *args));
+			if (match == 1)
+				memprintf(err, "%s Maybe you meant '%s' ?", *err, http_violations[idx].name);
+			goto end;
+		}
+
+		/* OK the keyword exists */
+		if (!(http_violations[idx].dir & dir)) {
+			memprintf(err, "http-violation '%s' is not compatible with '%s'.",
+			          b, cmd);
+			goto end;
+		}
+
+		/* set relevant bit(s) */
+		if (http_violations[idx].index == HTTP_VIO_NONE)
+			bits = 0;
+		else if (http_violations[idx].index == HTTP_VIO_ALL)
+			bits = ~0U;
+		else
+			bits |= 1U << http_violations[idx].index;
+		queued++;
+
+		/* do not commit yet */
+		if (*p)
+			continue;
+	commit:
+		if (queued) {
+			/* end reached or new operator, must commit */
+			if (op < 0)
+				*target &= ~bits;
+			else if (op > 0)
+				*target |= bits;
+			else
+				*target = bits;
+			bits = 0;
+			queued = 0;
+		}
+
+		/* now we can change the operator if needed */
+		if (*p == '+' || *p == '-') {
+			op =  (*p == '+') ? 1 : -1;
+			p++;
+		}
+	}
+	ret = 0;
+ end:
+	return ret;
+}
+
+/* list of known HTTP hardening options */
+const struct http_hardening_kw http_hardening_kws[] = {
+	/* insert new hardening options below this line */
+	{ "reject-duplicate-host-header",   HTTP_HRD_REJ_DUP_HOST_HDR, HTTP_DIR_REQ  },
+	{ "reject-lowercase-method",        HTTP_HRD_REJ_LCASE_METHOD, HTTP_DIR_REQ  },
+	{ "reject-underscore-in-header-name", HTTP_HRD_REJ_USCORE_HDR_NAM, HTTP_DIR_BOTH },
+	{ "reject-underscore-in-trailer-name", HTTP_HRD_REJ_USCORE_TLR_NAM, HTTP_DIR_BOTH },
+	{ "delete-underscore-in-header-name", HTTP_HRD_DEL_USCORE_HDR_NAM, HTTP_DIR_BOTH },
+	{ "delete-underscore-in-trailer-name", HTTP_HRD_DEL_USCORE_TLR_NAM, HTTP_DIR_BOTH },
+	{ "delete-unregistered-header-fields",HTTP_HRD_DEL_UNREG_HDR, HTTP_DIR_BOTH },
+	{ "delete-unregistered-trailer-fields",HTTP_HRD_DEL_UNREG_TLR, HTTP_DIR_BOTH },
+	{ "delete-all-trailer-fields",         HTTP_HRD_DEL_ALL_TLR, HTTP_DIR_BOTH },
+	{ "reject-header-trailer-folding",     HTTP_HRD_REJ_HDR_FOLD, HTTP_DIR_BOTH },
+	{ "reject-ctl-in-header-trailer",      HTTP_HRD_REJ_CTL_IN_HDR, HTTP_DIR_BOTH },
+	{ "reject-content-length-with-te",     HTTP_HRD_REJ_CL_TE, HTTP_DIR_BOTH },
+	{ "reject-content-length-leading-zero",HTTP_HRD_REJ_CL_LEAD_ZERO, HTTP_DIR_BOTH },
+	{ "reject-duplicate-content-length",   HTTP_HRD_REJ_CL_DUP, HTTP_DIR_BOTH },
+	{ "reject-forbidden-payload",          HTTP_HRD_REJ_FORB_PAYLOAD, HTTP_DIR_RES },
+	{ "reject-out-of-range-status",        HTTP_HRD_REJ_OOR_STATUS, HTTP_DIR_RES },
+	{ "reject-advanced-methods",           HTTP_HRD_REJ_ADV_METH, HTTP_DIR_REQ },
+	{ "reject-unexpected-request-payload", HTTP_HRD_REJ_UNEXP_REQ_PLD, HTTP_DIR_REQ },
+	{ "reject-unexpected-request-upgrade", HTTP_HRD_REJ_UNEXP_REQ_UPG, HTTP_DIR_REQ },
+	/* insert new hardening options above this line */
+	{ "all-reject",                     HTTP_HRD_ALL_REJECT,       HTTP_DIR_BOTH },
+	{ "all-delete",                     HTTP_HRD_ALL_DELETE,       HTTP_DIR_BOTH },
+	{ "all",                            HTTP_HRD_ALL,              HTTP_DIR_BOTH },
+	{ NULL, 0 }
+};
+
+/* Dumps the list of known HTTP hardening keywords on stdout, one per line. */
+void dump_http_hardening_kws()
+{
+	const struct http_hardening_kw *kw;
+
+	for (kw = http_hardening_kws; kw->name; kw++)
+		if (kw->mask & (kw->mask - 1)) // more than one bit set
+			printf("\t%s\n", kw->name);
+		else // single bit, report its position starting at 1
+			printf("\t%s (%d)\n", kw->name, my_flsl(kw->mask));
+}
+
+/* Declared profiles are indexed by name in <http_hardening_by_name>. They must
+ * be declared before being referenced, like for "defaults" sections. The
+ * implicit "untrusted" and "trusted" profiles are static, so that they may
+ * always be referenced, and are only inserted into the tree when their section
+ * is parsed, in which case they are reset to their default values beforehand.
+ */
+static struct ceb_root *http_hardening_by_name;
+struct http_hdng_prf http_hardening_basic_web  = { .name = "basic-web",  .mask = HTTP_HRD_BASIC_WEB_DEFAULT  };
+struct http_hdng_prf http_hardening_untrusted  = { .name = "untrusted",  .mask = HTTP_HRD_UNTRUSTED_DEFAULT  };
+struct http_hdng_prf http_hardening_trusted    = { .name = "trusted",    .mask = HTTP_HRD_TRUSTED_DEFAULT    };
+
+/* the profile being filled by the "http-hardening" section parser */
+static struct http_hdng_prf *curr_http_hdng_prf;
+
+/* Returns the declared profile named <name>, or the implicit one if it's
+ * "untrusted" or "trusted" and not declared, or NULL if it doesn't exist.
+ */
+struct http_hdng_prf *http_hardening_lookup(const char *name)
+{
+	struct http_hdng_prf *prf;
+
+	prf = cebuis_item_lookup(&http_hardening_by_name, name_node, name, name, struct http_hdng_prf);
+	if (!prf) {
+		if (strcmp(name, http_hardening_untrusted.name) == 0)
+			prf = &http_hardening_untrusted;
+		else if (strcmp(name, http_hardening_trusted.name) == 0)
+			prf = &http_hardening_trusted;
+		else if (strcmp(name, http_hardening_basic_web.name) == 0)
+			prf = &http_hardening_basic_web;
+	}
+	return prf;
+}
+
+/* Allocates a new profile named <name> and returns it without inserting it
+ * anywhere. The new profile has no hardening option enabled. NULL is returned
+ * on allocation failure.
+ */
+static struct http_hdng_prf *http_hardening_new(const char *name)
+{
+	struct http_hdng_prf *prf;
+
+	prf = calloc(1, sizeof(*prf));
+	if (!prf)
+		return NULL;
+
+	/* by default no hardening is performed */
+	prf->mask = HTTP_HRD_DEFAULT;
+	prf->name = strdup(name);
+	if (!prf->name) {
+		free(prf);
+		return NULL;
+	}
+	return prf;
+}
+
+/* Finds the profile named <name> for a reference made by a "bind" or "server"
+ * line. The profile must have been declared before. Returns the profile on
+ * success, or NULL with an error message in <err> that must be freed by the
+ * caller.
+ */
+struct http_hdng_prf *http_hardening_resolve(const char *name, char **err)
+{
+	struct http_hdng_prf *prf;
+
+	if (strcmp(name, "auto") == 0) {
+		memprintf(err, "http-hardening profile name 'auto' is reserved");
+		return NULL;
+	}
+
+	prf = http_hardening_lookup(name);
+	if (!prf)
+		memprintf(err, "unknown http-hardening profile '%s' (it must be declared before)", name);
+	return prf;
+}
+
+/* parses the "http-hardening" section and its keywords. A section is declared
+ * with a name, and optionally "from" and the name of an already declared
+ * profile whose settings are inherited. Otherwise the default settings of the
+ * "untrusted" (resp. "trusted") profile apply to all but "trusted". Each
+ * hardening option is followed by "on" or "off" to enable or disable the
+ * matching checks.
+ */
+static void http_hardening_free(struct http_hdng_prf *prf);
+
+int cfg_parse_http_hardening(const char *file, int linenum, char **args, int kwm)
+{
+	struct http_hdng_prf *prf, *other, *base = NULL;
+	char *file_copy;
+	const char *err;
+	int err_code = 0;
+	size_t idx = 0;
+	int match;
+
+	if (strcmp(args[0], "http-hardening") == 0) { /* new profile */
+		if (!*args[1]) {
+			ha_alert("parsing [%s:%d] : missing name for http-hardening section.\n", file, linenum);
+			err_code |= ERR_ALERT | ERR_ABORT;
+			goto out;
+		}
+
+		err = invalid_char(args[1]);
+		if (err) {
+			ha_alert("parsing [%s:%d] : character '%c' is not permitted in '%s' name '%s'.\n",
+				 file, linenum, *err, args[0], args[1]);
+			err_code |= ERR_ALERT | ERR_ABORT;
+			goto out;
+		}
+
+		if (strcmp(args[1], "auto") == 0) {
+			ha_alert("parsing [%s:%d] : '%s' name 'auto' is reserved.\n", file, linenum, args[0]);
+			err_code |= ERR_ALERT | ERR_ABORT;
+			goto out;
+		}
+
+		if (*args[2]) {
+			if (strcmp(args[2], "from") != 0 || !*args[3]) {
+				ha_alert("parsing [%s:%d] : '%s %s' only supports an optional 'from <name>'.\n",
+					 file, linenum, args[0], args[1]);
+				err_code |= ERR_ALERT | ERR_ABORT;
+				goto out;
+			}
+			if (alertif_too_many_args_idx(1, 2, file, linenum, args, &err_code)) {
+				err_code |= ERR_ABORT;
+				goto out;
+			}
+
+			base = http_hardening_lookup(args[3]);
+			if (!base) {
+				ha_alert("parsing [%s:%d] : '%s %s' cannot inherit from '%s' (not found).\n",
+					 file, linenum, args[0], args[1], args[3]);
+				err_code |= ERR_ALERT | ERR_ABORT;
+				goto out;
+			}
+		}
+
+		other = cebuis_item_lookup(&http_hardening_by_name, name_node, name, args[1], struct http_hdng_prf);
+		if (other) {
+			ha_alert("parsing [%s:%d] : http-hardening '%s' has same name as another one (declared at %s:%d).\n",
+				 file, linenum, args[1], other->file, other->line);
+			err_code |= ERR_ALERT | ERR_ABORT;
+			goto out;
+		}
+
+		/* use the implicit profile or create it */
+		if (strcmp(args[1], http_hardening_untrusted.name) == 0)
+			prf = &http_hardening_untrusted;
+		else if (strcmp(args[1], http_hardening_trusted.name) == 0)
+			prf = &http_hardening_trusted;
+		else
+			prf = http_hardening_new(args[1]);
+
+		if (!prf) {
+			ha_alert("parsing [%s:%d] : out of memory.\n", file, linenum);
+			err_code |= ERR_ALERT | ERR_ABORT;
+			goto out;
+		}
+
+		if (base == prf) {
+			ha_alert("parsing [%s:%d] : http-hardening '%s' cannot inherit from itself.\n",
+				 file, linenum, args[1]);
+			err_code |= ERR_ALERT | ERR_ABORT;
+			goto out;
+		}
+
+		file_copy = strdup(file);
+		if (!file_copy) {
+			ha_alert("parsing [%s:%d] : out of memory.\n", file, linenum);
+			err_code |= ERR_ALERT | ERR_ABORT;
+			http_hardening_free(prf);
+			goto out;
+		}
+		prf->file = file_copy;
+		prf->line = linenum;
+		cebuis_item_insert(&http_hardening_by_name, name_node, name, prf);
+
+		/* note: was preset during allocation */
+		if (base)
+			prf->mask = base->mask;
+		else if (prf == &http_hardening_trusted)
+			prf->mask = HTTP_HRD_TRUSTED_DEFAULT;
+		else if (prf == &http_hardening_untrusted)
+			prf->mask = HTTP_HRD_UNTRUSTED_DEFAULT;
+		else if (prf == &http_hardening_basic_web)
+			prf->mask = HTTP_HRD_BASIC_WEB_DEFAULT;
+
+		curr_http_hdng_prf = prf;
+	}
+	else if (!curr_http_hdng_prf) {
+		ha_alert("parsing [%s:%d] : '%s' found outside of an http-hardening section.\n", file, linenum, args[0]);
+		err_code |= ERR_ALERT | ERR_FATAL;
+	}
+	else {
+		prf = curr_http_hdng_prf;
+
+		if (kwm != KWM_STD) {
+			ha_alert("parsing [%s:%d] : negation or default is not supported for '%s' in http-hardening.\n",
+				 file, linenum, args[0]);
+			err_code |= ERR_ALERT | ERR_FATAL;
+			goto out;
+		}
+
+		match = find_word_index_in_array(http_hardening_kws, sizeof(http_hardening_kws[0]), -1,
+		                                 offsetof(struct http_hardening_kw, name), args[0], &idx);
+		if (match != 2) {
+			ha_alert("parsing [%s:%d] : unknown keyword '%s' in http-hardening '%s'.%s%s%s\n",
+				 file, linenum, args[0], prf->name,
+				 match == 1 ? " Maybe you meant '" : "",
+				 match == 1 ? http_hardening_kws[idx].name : "",
+				 match == 1 ? "' ?" : "");
+			err_code |= ERR_ALERT | ERR_FATAL;
+			goto out;
+		}
+
+		if (strcmp(args[1], "on") != 0 && strcmp(args[1], "off") != 0) {
+			ha_alert("parsing [%s:%d] : '%s' expects 'on' or 'off'.\n", file, linenum, args[0]);
+			err_code |= ERR_ALERT | ERR_FATAL;
+			goto out;
+		}
+
+		if (alertif_too_many_args(1, file, linenum, args, &err_code))
+			goto out;
+
+		if (strcmp(args[1], "on") == 0)
+			prf->mask |= http_hardening_kws[idx].mask;
+		else
+			prf->mask &= ~http_hardening_kws[idx].mask;
+	}
+ out:
+	return err_code;
+}
+
+/* ends the section being parsed */
+static int cfg_post_parse_http_hardening()
+{
+	curr_http_hdng_prf = NULL;
+	return 0;
+}
+
+/* releases a profile, except the static ones whose file name is still freed */
+static void http_hardening_free(struct http_hdng_prf *prf)
+{
+	ha_free(&prf->file);
+	if (prf != &http_hardening_untrusted && prf != &http_hardening_trusted) {
+		free(prf->name);
+		free(prf);
+	}
+}
+
+static void http_hardening_deinit()
+{
+	struct http_hdng_prf *prf;
+
+	while ((prf = cebuis_item_first(&http_hardening_by_name, name_node, name, struct http_hdng_prf))) {
+		cebuis_item_delete(&http_hardening_by_name, name_node, name, prf);
+		http_hardening_free(prf);
+	}
+}
+
+/* CLI context used during "show http-hardening" */
+struct show_http_hardening_ctx {
+	struct http_hdng_prf *profile;        /* profile to dump, NULL to list all */
+	struct http_hdng_prf *last;           /* last profile listed */
+	const struct http_hardening_kw *kw;   /* last kw dumped or NULL before first */
+	int stage;                            /* 0: implicit profiles, 1: tree */
+};
+
+/* parses "show http-hardening [<name>]", and if a name is given, sets the
+ * profile to dump.
+ */
+static int cli_parse_show_http_hardening(char **args, char *payload, struct appctx *appctx, void *trusted)
+{
+	struct show_http_hardening_ctx *ctx = applet_reserve_svcctx(appctx, sizeof(*ctx));
+
+	if (*args[2]) {
+		ctx->profile = http_hardening_lookup(args[2]);
+		if (!ctx->profile)
+			return cli_err(appctx, "Unknown http-hardening profile.\n");
+	}
+	return 0;
+}
+
+/* Lists the declared profiles, preceded by the implicit "untrusted" and "trusted"
+ * ones if they were not declared, or dumps the state of each single-bit
+ * option of the selected profile. Returns 0 if the output buffer is full and
+ * it needs to be called again, otherwise non-zero.
+ */
+static int cli_io_handler_show_http_hardening(struct appctx *appctx)
+{
+	struct show_http_hardening_ctx *ctx = appctx->svcctx;
+	struct http_hdng_prf *prf;
+	const struct http_hardening_kw *kw = ctx->kw;
+
+	chunk_reset(&trash);
+
+	if (ctx->profile) {
+		/* dump everything at once */
+		if (!kw)
+			kw = http_hardening_kws;
+
+		for (; kw->name; kw++) {
+			/* only report single-bit options, not sets */
+			if (!kw->mask || (kw->mask & (kw->mask - 1)) != 0)
+				continue;
+			chunk_appendf(&trash, "%2u %-40s  %-3s  %s\n", my_flsl(kw->mask), kw->name,
+			              kw->dir == HTTP_DIR_REQ ? "req" : kw->dir == HTTP_DIR_RES ? "res" : "-",
+			              (ctx->profile->mask & kw->mask) ? "on" : "off");
+		}
+		if (applet_putchk(appctx, &trash) == -1)
+			return 0;
+		ctx->kw = kw;
+		return 1;
+	}
+
+	if (ctx->stage == 0) {
+		if (!cebuis_item_lookup(&http_hardening_by_name, name_node, name, http_hardening_untrusted.name, struct http_hdng_prf))
+			chunk_appendf(&trash, "%s (implicit)\n", http_hardening_untrusted.name);
+		if (!cebuis_item_lookup(&http_hardening_by_name, name_node, name, http_hardening_trusted.name, struct http_hdng_prf))
+			chunk_appendf(&trash, "%s (implicit)\n", http_hardening_trusted.name);
+		if (!cebuis_item_lookup(&http_hardening_by_name, name_node, name, http_hardening_basic_web.name, struct http_hdng_prf))
+			chunk_appendf(&trash, "%s (implicit)\n", http_hardening_basic_web.name);
+		if (b_data(&trash) && applet_putchk(appctx, &trash) == -1)
+			return 0;
+		ctx->stage = 1;
+	}
+
+	/* the tree doesn't change once started so the last one is still valid */
+	if (ctx->last)
+		prf = cebuis_item_next(&http_hardening_by_name, name_node, name, ctx->last);
+	else
+		prf = cebuis_item_first(&http_hardening_by_name, name_node, name, struct http_hdng_prf);
+
+	while (prf) {
+		chunk_printf(&trash, "%s\n", prf->name);
+		if (applet_putchk(appctx, &trash) == -1)
+			return 0;
+		ctx->last = prf;
+		prf = cebuis_item_next(&http_hardening_by_name, name_node, name, prf);
+	}
+	return 1;
+}
+
+/* parses "set http-hardening <name> <option> {on|off}": changes an option of
+ * a profile. The profile is only read by the other threads, which are isolated
+ * during the update so that no lock is needed to read it.
+ */
+static int cli_parse_set_http_hardening(char **args, char *payload, struct appctx *appctx, void *trusted)
+{
+	struct http_hdng_prf *prf;
+	char *msg = NULL;
+	size_t idx = 0;
+	int match;
+	int v, on;
+
+	if (!cli_has_level(appctx, ACCESS_LVL_ADMIN))
+		return 1;
+
+	if (!*args[2] || !*args[3] || !*args[4] || *args[5])
+		return cli_err(appctx, "Usage: set http-hardening <name> <option> {on|off}\n");
+
+	prf = http_hardening_lookup(args[2]);
+	if (!prf)
+		return cli_err(appctx, "Unknown http-hardening profile.\n");
+
+	v = atoi(args[3]);
+	match = 0;
+	if (v > 0 && v <= 8 * sizeof(http_hardening_kws[0].mask)) {
+		/* numeric entry found, corresponds to bit position starting at 1 */
+		for (idx = 0; idx < sizeof(http_hardening_kws) / sizeof(http_hardening_kws[0]); idx++) {
+			if (1U << (v - 1) == http_hardening_kws[idx].mask) {
+				/* found at [idx] */
+				match = 2;
+				break;
+			}
+		}
+
+	}
+
+	if (match != 2)
+		match = find_word_index_in_array(http_hardening_kws, sizeof(http_hardening_kws[0]), -1,
+	                                         offsetof(struct http_hardening_kw, name), args[3], &idx);
+	if (match != 2) {
+		if (match == 1) {
+			memprintf(&msg, "Unknown http-hardening option. Maybe you meant '%s' ?\n",
+			          http_hardening_kws[idx].name);
+			return cli_dynerr(appctx, msg);
+		}
+		return cli_err(appctx, "Unknown http-hardening option.\n");
+	}
+
+	on = strcmp(args[4], "on") == 0;
+	if (!on && strcmp(args[4], "off") != 0)
+		return cli_err(appctx, "Expects 'on' or 'off'.\n");
+
+	thread_isolate();
+	if (on)
+		prf->mask |= http_hardening_kws[idx].mask;
+	else
+		prf->mask &= ~http_hardening_kws[idx].mask;
+	thread_release();
+	return 1;
+}
+
+static struct cli_kw_list http_hardening_cli_kws = {{ }, {
+	{ { "show", "http-hardening", NULL }, "show http-hardening [name]              : lists the profiles, or dumps one of them's rules",
+	  cli_parse_show_http_hardening, cli_io_handler_show_http_hardening },
+	{ { "set", "http-hardening", NULL }, "set http-hardening <name> <opt> on|off : enable or disable an option of a profile",
+	  cli_parse_set_http_hardening },
+	{{},}
+}};
+
+INITCALL1(STG_REGISTER, cli_register_kw, &http_hardening_cli_kws);
+
+REGISTER_CONFIG_SECTION("http-hardening", cfg_parse_http_hardening, cfg_post_parse_http_hardening);
+REGISTER_POST_DEINIT(http_hardening_deinit);
+
 /* initialize the required structures and arrays */
 static void _http_init()
 {
@@ -1592,9 +2341,82 @@ static int http_parse_http_err_fail_codes(char **args, int section_type, struct 
 
 }
 
+/* dump various HTTP settings to stdout, used by -dH on the cmdline. Supports
+ * a comma-delimited list of classes, dumps everything by default.
+ */
+void http_dump_settings(const char *what)
+{
+	const char *end;
+	int all = 0;
+
+	if (!*what) {
+		/* empty: dump everything */
+		what = "*";
+		all = 1;
+	}
+
+	for (; what && *what; what = end) {
+		end = strchr(what, ',');
+		if (!end)
+			end = what + strlen(what);
+
+		if (strncmp(what, "help", end - what) == 0) {
+			printf("# List of supported HTTP classes:\n");
+			printf("harden: list all hardening profiles\n");
+			continue;
+		}
+		else if (strncmp(what, "all", end - what) == 0) {
+			all = 1;
+		}
+
+		if (all || strncmp(what, "harden", end - what) == 0) {
+			const struct http_hardening_kw *kw;
+			int len, max;
+
+			printf("# List of HTTP hardening profiles, and default settings:\n");
+
+			len = max = 0;
+			for (kw = http_hardening_kws; kw->name; kw++) {
+				len = strlen(kw->name);
+				max = len > max ? len : max;
+			}
+			max += 2;
+
+			printf("http-hardening trusted\n");
+			if (!HTTP_HRD_TRUSTED_DEFAULT)
+				printf("\tall off\n");
+			else for (kw = http_hardening_kws; kw->name; kw++) {
+				// only report single bit flags
+				if (!(kw->mask & (kw->mask - 1)))
+					printf("\t%-*s %s\n", max, kw->name, (kw->mask & HTTP_HRD_TRUSTED_DEFAULT) ? "on" : "off");
+			}
+
+			printf("\nhttp-hardening untrusted\n");
+			if (!HTTP_HRD_UNTRUSTED_DEFAULT)
+				printf("\tall off\n");
+			else for (kw = http_hardening_kws; kw->name; kw++) {
+				// only report single bit flags
+				if (!(kw->mask & (kw->mask - 1)))
+					printf("\t%-*s %s\n", max, kw->name, (kw->mask & HTTP_HRD_UNTRUSTED_DEFAULT) ? "on" : "off");
+			}
+
+			printf("\nhttp-hardening basic-web\n");
+			if (!HTTP_HRD_BASIC_WEB_DEFAULT)
+				printf("\tall off\n");
+			else for (kw = http_hardening_kws; kw->name; kw++) {
+				// only report single bit flags
+				if (!(kw->mask & (kw->mask - 1)))
+					printf("\t%-*s %s\n", max, kw->name, (kw->mask & HTTP_HRD_BASIC_WEB_DEFAULT) ? "on" : "off");
+			}
+		}
+	}
+}
+
 static struct cfg_kw_list cfg_kws = {{ },{
 	{ CFG_GLOBAL, "http-err-codes",      http_parse_http_err_fail_codes },
 	{ CFG_GLOBAL, "http-fail-codes",     http_parse_http_err_fail_codes },
+	{ CFG_GLOBAL, "acceptable-http-request-violations",  http_parse_acceptable_http_violations },
+	{ CFG_GLOBAL, "acceptable-http-response-violations", http_parse_acceptable_http_violations },
 	{ /* END */ }
 }};
 

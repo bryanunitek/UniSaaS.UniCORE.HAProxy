@@ -16,6 +16,9 @@
 
 #include <errno.h>
 
+#include <haproxy/freq_ctr.h>
+#include <haproxy/global.h>
+#include <haproxy/init.h>
 #include <haproxy/pool.h>
 #include <haproxy/trace.h>
 #include <haproxy/quic_cc_drs.h>
@@ -62,6 +65,9 @@ static void quic_packet_encrypt(unsigned char *payload, size_t payload_len,
 		TRACE_ERROR("QUIC packet encryption failed", QUIC_EV_CONN_ENCPKT, qc);
 		*fail = 1;
 		enc_debug_info_init(&edi, payload, payload_len, aad, aad_len, pn);
+	}
+	else {
+		tls_ctx->tx.count++;
 	}
 
 	TRACE_LEAVE(QUIC_EV_CONN_ENCPKT, qc);
@@ -119,6 +125,34 @@ void qc_txb_release(struct quic_conn *qc)
 		b_free(buf);
 		offer_buffers(NULL, 1);
 	}
+}
+
+/* Return 1 if a packet may be encrypted with the keys currently in use to
+ * protect <qel>, 0 if their confidentiality limit is reached. <cc> is set when
+ * this packet carries the CONNECTION_CLOSE frame.
+ *
+ * The number of packets encrypted with a given key must never exceed the
+ * confidentiality limit of its AEAD algorithm, the CONNECTION_CLOSE frame
+ * included. One packet of the budget is therefore reserved for that frame, so
+ * that the peer can always be notified before the keys are exhausted.
+ */
+static int quic_tls_tx_allowed(const struct quic_conn *qc,
+                               const struct quic_enc_level *qel, int cc)
+{
+	uint64_t count, limit;
+
+	if (qel != qc->ael)
+		return 1;
+
+	if (!quic_tls_has_tx_sec(qel) || !qel->tls_ctx.tx.aead)
+		return 1;
+
+	count = qel->tls_ctx.tx.count;
+	limit = quic_aead_confidentiality_limit(qel->tls_ctx.tx.aead);
+	if (limit == QUIC_AEAD_NO_CONFIDENTIALITY_LIMIT)
+		return 1;
+
+	return cc ? count < limit : count + 1 < limit;
 }
 
 /* Return the TX buffer dedicated to the "connection close" datagram to be built
@@ -213,11 +247,16 @@ static int qc_may_build_pkt(struct quic_conn *qc, struct list *frms,
 	 * if there is nothing to send, i.e. if no CONNECTION_CLOSE or ACK are required
 	 * and if there is no more packets to send upon PTO expiration
 	 * and if there is no more ack-eliciting frames to send or in flight
-	 * congestion control limit is reached for prepared data
+	 * congestion control limit is reached for prepared data.
+	 *
+	 * Also do not build any packet if the confidentiality limit of the keys
+	 * in use is reached with no possible key update: no more packet may
+	 * consume them, except the one carrying the CONNECTION_CLOSE frame.
 	 */
 	if (!quic_tls_has_tx_sec(qel) ||
 	    (!cc && !probe && !*must_ack &&
-	     (LIST_ISEMPTY(frms) || qc->path->prep_in_flight >= qc->path->cwnd))) {
+	     (LIST_ISEMPTY(frms) || qc->path->prep_in_flight >= qc->path->cwnd)) ||
+	    !quic_tls_tx_allowed(qc, qel, cc)) {
 		return 0;
 	}
 
@@ -408,6 +447,19 @@ static int qc_send_ppkts(struct buffer *buf, struct quic_conn *qc)
 
 			pkt->time_sent_ns = time_sent_ns;
 			pkt->time_sent_ms = time_sent_ms;
+			/* Record the NEW_CONNECTION_ID sequence numbers as sent */
+			if (pkt->flags & QUIC_FL_TX_PACKET_NCIDS) {
+				struct quic_frame *f;
+
+				list_for_each_entry(f, &pkt->frms, list) {
+					if (f->type != QUIC_FT_NEW_CONNECTION_ID)
+						continue;
+
+					qc->max_sent_cid_seq_num =
+						QUIC_MAX(qc->max_sent_cid_seq_num,
+						         f->new_connection_id.seq_num);
+				}
+			}
 			if (pkt->flags & QUIC_FL_TX_PACKET_ACK_ELICITING) {
 				pkt->pktns->tx.time_of_last_eliciting = time_sent_ms;
 				qc->path->ifae_pkts++;
@@ -477,14 +529,13 @@ leave:
 	return ret;
 }
 
-/* Flush txbuf for <qc> connection. This must be called prior to a packet
- * preparation when txbuf contains older data. A send will be conducted for
- * these data.
+/* Flush txbuf for <qc> connection. Useful to retry emission on already
+ * prepared datagrams after a transient error.
  *
- * Returns 1 on success : buffer is empty and can be use for packet
- * preparation. On error 0 is returned.
+ * Returns 1 on success, everything sent and buffer now empty. Value 0 is used
+ * if emission failed and buffer still contains some data.
  */
-int qc_purge_txbuf(struct quic_conn *qc, struct buffer *buf)
+static int qc_flush_txbuf(struct quic_conn *qc, struct buffer *buf)
 {
 	TRACE_ENTER(QUIC_EV_CONN_TXPKT, qc);
 
@@ -875,6 +926,81 @@ static int qc_prep_pkts(struct quic_conn *qc, struct buffer *buf,
 	return -1;
 }
 
+/* Check the AEAD confidentiality limit of RFC 9001 6.6 for <qc> connection.
+ * Initiate a key update before the limit is reached, and close the connection
+ * if it is reached without any possible key update.
+ *
+ * This must be called before preparing packets, to initiate a key update or
+ * arm an immediate close before selecting the TX buffer. As a single call may
+ * encrypt several packets, qc_may_build_pkt() also checks the remaining budget
+ * before building each packet.
+ */
+static void qc_check_aead_confidentiality_limit(struct quic_conn *qc)
+{
+	struct quic_tls_ctx *tls_ctx;
+	uint64_t count, limit;
+	int can_update;
+
+	TRACE_ENTER(QUIC_EV_CONN_KP, qc);
+
+	if (qc->flags & (QUIC_FL_CONN_IMMEDIATE_CLOSE|QUIC_FL_CONN_CLOSING|
+	                 QUIC_FL_CONN_DRAINING))
+		goto leave;
+
+	/* The 1-RTT encryption level may be allocated without usable secrets. */
+	if (!quic_tls_has_tx_sec(qc->ael) || !qc->ael->tls_ctx.tx.aead)
+		goto leave;
+
+	tls_ctx = &qc->ael->tls_ctx;
+	count = tls_ctx->tx.count;
+	limit = quic_aead_confidentiality_limit(tls_ctx->tx.aead);
+	if (!limit) {
+		TRACE_ERROR("unknown AEAD algorithm", QUIC_EV_CONN_KP, qc);
+		quic_set_connection_close(qc, quic_err_transport(QC_ERR_INTERNAL_ERROR));
+		goto leave;
+	}
+
+	/* RFC 9001 6.6: the limit of this AEAD is greater than the number of
+	 * possible packets, so it may be disregarded.
+	 */
+	if (limit == QUIC_AEAD_NO_CONFIDENTIALITY_LIMIT)
+		goto leave;
+
+	/* Start the key update before the limit is reached, to leave enough
+	 * room for the acknowledgement required by the next one.
+	 */
+	if (count < limit - (limit >> 3))
+		goto leave;
+
+	/* RFC 9001 6.1. Initiating a Key Update
+	 *
+	 * An endpoint MUST NOT initiate a key update prior to having confirmed
+	 * the handshake (Section 4.1.2). An endpoint MUST NOT initiate a
+	 * subsequent key update unless it has received an acknowledgment for a
+	 * packet that was sent protected with keys from the current key phase.
+	 */
+	can_update = count + 1 < limit &&
+	             qc->state >= QUIC_HS_ST_CONFIRMED &&
+	             !(tls_ctx->flags & QUIC_FL_TLS_KP_LOCAL_IN_PROGRESS) &&
+	             tls_ctx->tx.pn <= qc->ael->pktns->rx.largest_acked_pn;
+	if (can_update && quic_tls_initiate_key_update(qc))
+		goto leave;
+
+	/* No key update is possible, and the keys may not encrypt any more
+	 * regular packet: no more than the confidentiality limit of the AEAD
+	 * algorithm may be consumed, the CONNECTION_CLOSE frame included. Close
+	 * the connection now, while the packet reserved for that frame is still
+	 * available.
+	 */
+	if (!can_update && count + 1 >= limit) {
+		TRACE_ERROR("AEAD confidentiality limit reached", QUIC_EV_CONN_KP, qc);
+		quic_set_connection_close(qc, quic_err_transport(QC_ERR_AEAD_LIMIT_REACHED));
+	}
+
+ leave:
+	TRACE_LEAVE(QUIC_EV_CONN_KP, qc);
+}
+
 /* Encode frames and send them as packets for <qc> connection. Input frames are
  * specified via quic_enc_level <send_list> through their send_frms member. Set
  * <old_data> when reemitted duplicated data.
@@ -898,6 +1024,13 @@ int qc_send(struct quic_conn *qc, int old_data, struct list *send_list,
 
 	TRACE_ENTER(QUIC_EV_CONN_TXPKT, qc);
 
+	/* The AEAD confidentiality limit is checked here, before anything is
+	 * prepared: an immediate close armed by that check is sent by the caller
+	 * or the connection layer, from its own dedicated buffer, so that no
+	 * further packet may be built with exhausted keys.
+	 */
+	qc_check_aead_confidentiality_limit(qc);
+
 	buf = qc_get_txb(qc);
 	if (!buf) {
 		TRACE_ERROR("buffer allocation failed", QUIC_EV_CONN_TXPKT, qc);
@@ -905,8 +1038,8 @@ int qc_send(struct quic_conn *qc, int old_data, struct list *send_list,
 		goto out;
 	}
 
-	if (b_data(buf) && !qc_purge_txbuf(qc, buf)) {
-		TRACE_ERROR("Could not purge TX buffer", QUIC_EV_CONN_TXPKT, qc);
+	if (b_data(buf) && !qc_flush_txbuf(qc, buf)) {
+		TRACE_ERROR("Could not flush TX buffer", QUIC_EV_CONN_TXPKT, qc);
 		ret = -1;
 		goto out;
 	}
@@ -1133,21 +1266,22 @@ int qc_dgrams_retransmit(struct quic_conn *qc)
 }
 
 /*
- * Send a Version Negotiation packet on response to <pkt> on socket <fd> to
- * address <addr>.
+ * Send a Version Negotiation packet on response to <pkt> on <l> listener
+ * socket to <dst> address. <src> is the local address targeted by the peer,
+ * used as datagram source if possible (see quic_lstnr_sock_send()).
  * Implementation of RFC9000 6. Version Negotiation
  *
  * TODO implement a rate-limiting sending of Version Negotiation packets
  *
  * Returns 0 on success else non-zero
  */
-int send_version_negotiation(int fd, struct sockaddr_storage *addr,
+int send_version_negotiation(struct listener *l, struct sockaddr_storage *src,
+                             struct sockaddr_storage *dst,
                              struct quic_rx_packet *pkt)
 {
 	char buf[256];
 	int ret = 0, i = 0, j;
 	uint32_t version;
-	const socklen_t addrlen = get_addr_len(addr);
 
 	TRACE_ENTER(QUIC_EV_CONN_TXPKT);
 	/*
@@ -1184,7 +1318,7 @@ int send_version_negotiation(int fd, struct sockaddr_storage *addr,
 		i += sizeof(version);
 	}
 
-	if (sendto(fd, buf, i, 0, (struct sockaddr *)addr, addrlen) < 0)
+	if (quic_lstnr_sock_send(l, buf, i, src, dst) < 0)
 		goto out;
 
 	ret = 1;
@@ -1193,20 +1327,35 @@ int send_version_negotiation(int fd, struct sockaddr_storage *addr,
 	return !ret;
 }
 
-/* Send a stateless reset packet depending on <pkt> RX packet information
- * from <fd> UDP socket to <dst>
+/* Stateless Reset rate limiting: each thread gets its own share of
+ * quic_tune.sec_stateless_reset_rate (the configured total, all
+ * threads), and its own freq_ctr to track how many it already sent.
+ */
+static THREAD_LOCAL struct freq_ctr quic_stateless_reset_freq_ctr;
+static THREAD_LOCAL uint quic_stateless_reset_rate;
+
+/* Send a stateless reset packet depending on <rxpkt> RX packet information
+ * from <l> listener socket to <dstaddr>. <srcaddr> is the local address
+ * targeted by the peer, used as datagram source if possible (see
+ * quic_lstnr_sock_send()).
  * Return 1 if succeeded, 0 if not.
  */
-int send_stateless_reset(struct listener *l, struct sockaddr_storage *dstaddr,
+int send_stateless_reset(struct listener *l, struct sockaddr_storage *srcaddr,
+                         struct sockaddr_storage *dstaddr,
                          struct quic_rx_packet *rxpkt)
 {
 	int ret = 0, pktlen, rndlen;
 	unsigned char pkt[64];
-	const socklen_t addrlen = get_addr_len(dstaddr);
 	struct proxy *prx;
 	struct quic_counters *prx_counters;
 
 	TRACE_ENTER(QUIC_EV_STATELESS_RST);
+
+	if (quic_stateless_reset_rate &&
+	    !freq_ctr_remain(&quic_stateless_reset_freq_ctr, quic_stateless_reset_rate, 0)) {
+		TRACE_DEVEL("stateless reset rate limited", QUIC_EV_STATELESS_RST);
+		goto leave;
+	}
 
 	/* RFC 9000 10.3. Stateless Reset
 	 *
@@ -1255,11 +1404,13 @@ int send_stateless_reset(struct listener *l, struct sockaddr_storage *dstaddr,
 	                                    rxpkt->dcid.data, rxpkt->dcid.len))
 		goto leave;
 
-	if (sendto(l->rx.fd, pkt, pktlen, 0, (struct sockaddr *)dstaddr, addrlen) < 0)
+	if (quic_lstnr_sock_send(l, pkt, pktlen, srcaddr, dstaddr) < 0)
 		goto leave;
 
     ret = 1;
 	HA_ATOMIC_INC(&prx_counters->stateless_reset_sent);
+	if (quic_stateless_reset_rate)
+		update_freq_ctr(&quic_stateless_reset_freq_ctr, 1);
 	TRACE_PROTO("stateless reset sent", QUIC_EV_STATELESS_RST, NULL, &rxpkt->dcid);
  leave:
 	TRACE_LEAVE(QUIC_EV_STATELESS_RST);
@@ -1287,18 +1438,19 @@ static inline int quic_pkt_type(int type, uint32_t version)
 }
 
 
-/* Generate a Retry packet and send it on <fd> socket to <addr> in response to
- * the Initial <pkt> packet.
+/* Generate a Retry packet and send it on <l> listener socket to <dst> in
+ * response to the Initial <pkt> packet. <src> is the local address targeted by
+ * the peer, used as datagram source if possible (see quic_lstnr_sock_send()).
  *
  * Returns 0 on success else non-zero.
  */
-int send_retry(int fd, struct sockaddr_storage *addr,
+int send_retry(struct listener *l, struct sockaddr_storage *src,
+               struct sockaddr_storage *dst,
                struct quic_rx_packet *pkt, const struct quic_version *qv)
 {
 	int ret = 0;
 	unsigned char buf[128];
 	int i = 0, token_len;
-	const socklen_t addrlen = get_addr_len(addr);
 	struct quic_cid scid;
 
 	TRACE_ENTER(QUIC_EV_CONN_TXPKT);
@@ -1330,7 +1482,7 @@ int send_retry(int fd, struct sockaddr_storage *addr,
 
 	/* token */
 	if (!(token_len = quic_generate_retry_token(&buf[i], sizeof(buf) - i, qv->num,
-	                                            &pkt->dcid, &pkt->scid, addr))) {
+	                                            &pkt->dcid, &pkt->scid, dst))) {
 		TRACE_ERROR("quic_generate_retry_token() failed", QUIC_EV_CONN_TXPKT);
 		goto out;
 	}
@@ -1347,8 +1499,8 @@ int send_retry(int fd, struct sockaddr_storage *addr,
 
 	i += QUIC_TLS_TAG_LEN;
 
-	if (sendto(fd, buf, i, 0, (struct sockaddr *)addr, addrlen) < 0) {
-		TRACE_ERROR("quic_tls_generate_retry_integrity_tag() failed", QUIC_EV_CONN_TXPKT);
+	if (quic_lstnr_sock_send(l, buf, i, src, dst) < 0) {
+		TRACE_ERROR("Retry emission failed", QUIC_EV_CONN_TXPKT);
 		goto out;
 	}
 
@@ -2029,8 +2181,8 @@ static int qc_do_build_pkt(unsigned char *pos, const unsigned char *end,
 	/* Handle Initial packet padding if necessary. */
 	if (padding && dglen < QUIC_INITIAL_PACKET_MINLEN) {
 		padding_len = QUIC_INITIAL_PACKET_MINLEN - dglen;
-
 		len += padding_len;
+
 		/* Update size of packet length field with new PADDING data. */
 		if (pkt->type != QUIC_PACKET_TYPE_SHORT) {
 			size_t len_sz_diff = quic_int_getsize(len) - len_sz;
@@ -2038,6 +2190,7 @@ static int qc_do_build_pkt(unsigned char *pos, const unsigned char *end,
 				padding_len -= len_sz_diff;
 				len_sz += len_sz_diff;
 				dglen += len_sz_diff;
+				len -= len_sz_diff;
 			}
 		}
 	}
@@ -2074,6 +2227,7 @@ static int qc_do_build_pkt(unsigned char *pos, const unsigned char *end,
 		len += padding_len;
 	}
 
+	/* Encode length field : length of PN and payload (frames + TLS AEAD tag). */
 	if (pkt->type != QUIC_PACKET_TYPE_SHORT && !quic_enc_int(&pos, end, len))
 		goto no_room;
 
@@ -2183,6 +2337,11 @@ static inline void quic_tx_packet_init(struct quic_tx_packet *pkt, int type)
 	pkt->largest_acked_pn = -1;
 	pkt->flags = 0;
 	pkt->refcnt = 0;
+	/* Note that <pkt->rs> is deliberately left uninitialized here: it is
+	 * filled in at TX time for ack-eliciting packets only by
+	 * quic_cc_drs_on_pkt_sent() and must never be read for a
+	 * non ack-eliciting packet.
+	 */
 }
 
 /* Build a packet into a buffer at <pos> position, <end> pointing to one byte past
@@ -2356,6 +2515,17 @@ int quic_tx_unittest(int argc, char **argv)
 	return 0;
 }
 REGISTER_UNITTEST("quic_tx", quic_tx_unittest);
+
+static int quic_stateless_reset_rate_init(void)
+{
+	/* every thread gets the same share: (rate + nbthread - 1) / nbthread,
+	 * which stays strictly positive for any rate >= 1.
+	 */
+	quic_stateless_reset_rate =
+		(quic_tune.sec_stateless_reset_rate + global.nbthread - 1) / global.nbthread;
+	return 1;
+}
+REGISTER_PER_THREAD_INIT(quic_stateless_reset_rate_init);
 
 /*
  * Local variables:

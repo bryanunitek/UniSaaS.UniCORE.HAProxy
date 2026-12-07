@@ -55,6 +55,9 @@
 #define CLI_MAX_MATCHES 5
 #define CLI_MAX_HELP_ENTRIES 1024
 
+#define CLI_CMD_FL_UNINTR        0x0001  /* runs as uninterruptible */
+#define CLI_CMD_FL_KILLED        0x0002  /* immediate stop requested */
+
 /* CLI states */
 enum {
 	CLI_ST_INIT = 0,   /* initial state, must leave to zero ! */
@@ -102,7 +105,9 @@ enum cli_wait_err {
 enum cli_wait_cond {
 	CLI_WAIT_COND_NONE,      // no condition to wait on
 	CLI_WAIT_COND_SRV_UNUSED,// wait for server to become unused
+	CLI_WAIT_COND_SRV_UNKNWN,// wait for server name to be available
 	CLI_WAIT_COND_BE_UNUSED, // wait for backend to become unused
+	CLI_WAIT_COND_BE_UNKNWN, // wait for backend name to be available
 };
 
 struct cli_wait_ctx {

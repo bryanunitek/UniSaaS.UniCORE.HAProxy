@@ -88,6 +88,7 @@
 #include <haproxy/filters.h>
 #include <haproxy/global.h>
 #include <haproxy/hlua.h>
+#include <haproxy/http.h>
 #include <haproxy/http_rules.h>
 #include <haproxy/limits.h>
 #if defined(USE_LINUX_CAP)
@@ -122,7 +123,6 @@
 #include <haproxy/task.h>
 #include <haproxy/thread.h>
 #include <haproxy/time.h>
-#include <haproxy/tools.h>
 #include <haproxy/trace.h>
 #include <haproxy/uri_auth-t.h>
 #include <haproxy/vars.h>
@@ -150,6 +150,7 @@ int  pidfd = -1;		/* FD to keep PID */
 int daemon_fd[2] = {-1, -1};	/* pipe to communicate with parent process */
 int devnullfd = -1;
 int fileless_mode;
+int no_listener_mode;
 struct cfgfile fileless_cfg;
 extern __attribute__((weak)) void haproxy_init_args(int argc, char **argv);
 extern __attribute__((weak)) char **copy_argv(int argc, char **argv);
@@ -171,6 +172,8 @@ struct global global = {
 	.maxzlibmem = DEFAULT_MAXZLIBMEM * 1024U * 1024U,
 	.comp_rate_lim = 0,
 	.ssl_server_verify = SSL_SERVER_VERIFY_REQUIRED,
+	.acc_hreq_vio = ~0U, // all by default
+	.acc_hres_vio = ~0U, // all by default
 	.unix_bind = {
 		 .ux = {
 			 .uid = -1,
@@ -727,7 +730,7 @@ static void display_build_opts()
 	putchar('\n');
 	list_services(stdout);
 	putchar('\n');
-	list_filters(stdout);
+	list_filter_classes(stdout);
 	putchar('\n');
 	ha_free(&feat_list);
 }
@@ -746,7 +749,9 @@ static void usage(char *name)
 		"        -vq/-vqs/-vqb only displays version, short version, branch.\n"
 		"        -d enters debug mode ; -db only disables background mode.\n"
 		"        -dM[<byte>,help,...] debug memory (default: poison with <byte>/0x50)\n"
+#if defined(USE_TRACE)
 		"        -dt activate traces on stderr; see '-dt help'\n"
+#endif
 		"        -V enters verbose mode (disables quiet mode)\n"
 		"        -D goes daemon ; -C changes to <dir> before loading files.\n"
 		"        -W master-worker mode.\n"
@@ -791,6 +796,7 @@ static void usage(char *name)
 #if defined(USE_CPU_AFFINITY)
 		"        -dc dumps the list of selected and evicted CPUs\n"
 #endif
+		"        -dH{class[,...]} dump HTTP settings\n"
 		"        -dK{class[,...]} dump registered keywords (use 'help' for list)\n"
 		"        -dr ignores server address resolution failures\n"
 		"        -dV disables SSL verify on servers side\n"
@@ -901,14 +907,14 @@ static void sig_listen(struct sig_handler *sh)
  */
 static void sig_dump_state(struct sig_handler *sh)
 {
-	struct proxy *p = proxies_list;
+	struct proxy *p;
 
 	ha_warning("SIGHUP received, dumping servers states.\n");
-	while (p) {
-		struct server *s = p->srv;
+	list_for_each_entry(p, &main_proxies, el) {
+		struct server *s;
 
 		send_log(p, LOG_NOTICE, "SIGHUP received, dumping servers states for proxy %s.\n", p->id);
-		while (s) {
+		list_for_each_entry(s, &p->servers, el_px) {
 			chunk_printf(&trash,
 			             "SIGHUP: Server %s/%s is %s. Conn: %d act, %d pend, %llu tot.",
 			             p->id, s->id,
@@ -916,11 +922,10 @@ static void sig_dump_state(struct sig_handler *sh)
 			             s->cur_sess, s->queueslength, (ullong)COUNTERS_SHARED_TOTAL(s->counters.shared.tg, cum_sess, HA_ATOMIC_LOAD));
 			ha_warning("%s\n", trash.area);
 			send_log(p, LOG_NOTICE, "%s\n", trash.area);
-			s = s->next;
 		}
 
 		/* FIXME: those info are a bit outdated. We should be able to distinguish between FE and BE. */
-		if (!p->srv) {
+		if (LIST_ISEMPTY(&p->servers)) {
 			chunk_printf(&trash,
 			             "SIGHUP: Proxy %s has no servers. Conn: act(FE+BE): %d+%d, %d pend (%d unass), tot(FE+BE): %llu+%llu.",
 			             p->id,
@@ -940,8 +945,6 @@ static void sig_dump_state(struct sig_handler *sh)
 		}
 		ha_warning("%s\n", trash.area);
 		send_log(p, LOG_NOTICE, "%s\n", trash.area);
-
-		p = p->next;
 	}
 }
 
@@ -1449,6 +1452,7 @@ static void do_check_condition()
  */
 static void init_early(int argc, char **argv)
 {
+	const char *dumpable;
 	char *tmp;
 	int len;
 
@@ -1510,6 +1514,15 @@ static void init_early(int argc, char **argv)
 	if (b_orig(&global.log_tag) == NULL) {
 		ha_alert("Cannot allocate memory for log_tag.\n");
 		exit(EXIT_FAILURE);
+	}
+
+	dumpable = getenv("HAPROXY_FORCE_DUMPABLE");
+	if (dumpable) {
+		/* "libs" only loads libs; "off" keeps disabled, other values enable */
+		if (strcmp(dumpable, "libs") == 0)
+			global.tune.options |= GTUNE_SET_DUMPABLE | GTUNE_COLLECT_LIBS;
+		else if (strcmp(dumpable, "off") != 0)
+			global.tune.options |= GTUNE_SET_DUMPABLE;
 	}
 }
 
@@ -1642,10 +1655,14 @@ void haproxy_init_args(int argc, char **argv)
 			}
 # endif /* HA_HAVE_DL_ITERATE_PHDR */
 #endif
+			else if (*flag == 'd' && flag[1] == 'H') {
+				http_dump_settings(flag + 2);
+			}
 			else if (*flag == 'd' && flag[1] == 'K') {
 				arg_mode |= MODE_DUMP_KWD;
 				kwd_dump = flag + 2;
 			}
+#if defined(USE_TRACE)
 			else if (*flag == 'd' && flag[1] == 't') {
 				char *arg = flag + 2;
 				int ret;
@@ -1662,6 +1679,7 @@ void haproxy_init_args(int argc, char **argv)
 					exit(EXIT_FAILURE);
 				}
 			}
+#endif
 #ifdef HA_USE_KTLS
 			else if (*flag == 'd' && flag[1] == 'T') {
 				global.tune.options |= GTUNE_NO_KTLS;
@@ -1869,6 +1887,14 @@ static void init_args(int argc, char **argv)
 	}
 
 	haproxy_init_args(argc, argv);
+
+	/* always enable dumpable mode in debug mode (-d), but do not fail on
+	 * limits.
+	 */
+	if (arg_mode & MODE_DEBUG) {
+		global.tune.options |= GTUNE_SET_DUMPABLE;
+		global.tune.options &= ~GTUNE_STRICT_LIMITS;
+	}
 }
 
 /* call the various keyword dump functions based on the comma-delimited list of
@@ -2168,6 +2194,31 @@ static void step_init_1()
 	}
 }
 
+/* Assigns a unique ID to the worker process if it does not have one yet, i.e.
+ * if "worker-id" was not found in the configuration, and exports it to the
+ * environment so that it may be referenced as $HAPROXY_WORKER_ID from the
+ * configuration, and be inherited by the processes we fork. A time-ordered
+ * UUID v7 is used so that a newly started worker may be told from the previous
+ * ones, which may still be finishing their work after a reload. This must not
+ * be called in the master, which has its own ID instead, preserved across
+ * reloads (see mworker_prepare_master()).
+ */
+static void init_worker_id(void)
+{
+	if (!global.worker_id) {
+		char uuid[40];
+		struct buffer out = b_make(uuid, sizeof(uuid), 0, 0);
+
+		ha_generate_uuid_v7(&out);
+		global.worker_id = strdup(uuid);
+		if (!global.worker_id) {
+			ha_alert("Cannot allocate memory for the worker's ID.\n");
+			exit(EXIT_FAILURE);
+		}
+	}
+	setenv("HAPROXY_WORKER_ID", global.worker_id, 1);
+}
+
 /*
  * This is a second part of the late init (previous init() function). It should
  * be called after the stage, when all basic runtime modes (daemon, master-worker)
@@ -2190,6 +2241,12 @@ static void step_init_2(int argc, char** argv)
 		defaults_px_destroy(last_defproxy);
 	}
 	last_defproxy = NULL; /* This variable is not used after parsing. */
+
+	/* In fileless mode (haterm, haload, ...) it's the only place where
+	 * we'll be able to initialize the worker id.
+	 */
+	if (!master)
+		init_worker_id();
 
 	if (global.tune.options & GTUNE_PURGE_DEFAULTS) {
 		/* destroy unreferenced defaults proxies  */
@@ -2255,7 +2312,7 @@ static void step_init_2(int argc, char** argv)
 	clock_adjust_now_offset();
 	ready_date = date;
 
-	list_for_each_entry(px, &proxies, global_list) {
+	list_for_each_entry(px, &all_proxies, global_list) {
 		struct server *srv;
 		struct post_proxy_check_fct *ppcf;
 		struct post_server_check_fct *pscf;
@@ -2264,7 +2321,7 @@ static void step_init_2(int argc, char** argv)
 			continue;
 
 		list_for_each_entry(pscf, &post_server_check_list, list) {
-			for (srv = px->srv; srv; srv = srv->next) {
+			list_for_each_entry(srv, &px->servers, el_px) {
 				err_code |= pscf->fct(srv);
 				if (err_code & (ERR_ABORT|ERR_FATAL)) {
 					ha_alert("Fatal errors found in configuration.\n");
@@ -2309,7 +2366,7 @@ static void step_init_2(int argc, char** argv)
 	/* Preload internal counters. */
 	apply_stats_file();
 
-	for (px = proxies_list; px; px = px->next)
+	list_for_each_entry(px, &main_proxies, el)
 		srv_compute_all_admin_states(px);
 
 	/* Apply servers' configured address */
@@ -2354,6 +2411,7 @@ static void step_init_2(int argc, char** argv)
 	if (global.mode & MODE_CHECK) {
 		struct peers *pr;
 		struct proxy *px;
+		int listener_found = 0;
 
 		if (warned & WARN_ANY)
 			qfprintf(stdout, "Warnings were found.\n");
@@ -2362,18 +2420,24 @@ static void step_init_2(int argc, char** argv)
 			if (pr->peers_fe)
 				break;
 
-		for (px = proxies_list; px; px = px->next)
-			if (!(px->flags & (PR_FL_DISABLED|PR_FL_STOPPED)) && px->li_all)
+		list_for_each_entry(px, &main_proxies, el) {
+			if (!(px->flags & (PR_FL_DISABLED|PR_FL_STOPPED)) && px->li_all) {
+				listener_found = 1;
 				break;
-
-		if (!px) {
-			/* We may only have log-forward section */
-			for (px = cfg_log_forward; px; px = px->next)
-				if (!(px->flags & (PR_FL_DISABLED|PR_FL_STOPPED)) && px->li_all)
-					break;
+			}
 		}
 
-		if (pr || px) {
+		if (!listener_found) {
+			/* We may only have log-forward section */
+			list_for_each_entry(px, &cfg_log_forward, el) {
+				if (!(px->flags & (PR_FL_DISABLED|PR_FL_STOPPED)) && px->li_all) {
+					listener_found = 1;
+					break;
+				}
+			}
+		}
+
+		if (pr || listener_found) {
 			/* At least one peer or one listener has been found */
 			if (global.mode & MODE_VERBOSE)
 				qfprintf(stdout, "Configuration file is valid\n");
@@ -2437,14 +2501,8 @@ static void step_init_2(int argc, char** argv)
 	if (global.tune.max_rules_at_once <= 0)
 		global.tune.max_rules_at_once = MAX_RULES_AT_ONCE;
 
-	if (global.tune.runqueue_depth <= 0) {
-		/* tests on various thread counts from 1 to 64 have shown an
-		 * optimal queue depth following roughly 1/sqrt(threads).
-		 */
-		int s = my_flsl(global.nbthread);
-		s += (global.nbthread / s); // roughly twice the sqrt.
-		global.tune.runqueue_depth = RUNQUEUE_DEPTH * 2 / s;
-	}
+	if (global.tune.runqueue_depth <= 0)
+		global.tune.runqueue_depth = RUNQUEUE_DEPTH;
 
 	if (global.tune.recv_enough == 0)
 		global.tune.recv_enough = MIN_RECV_AT_ONCE_ENOUGH;
@@ -2491,7 +2549,7 @@ static void step_init_2(int argc, char** argv)
 	if ((global.mode & (MODE_VERBOSE|MODE_DEBUG)) && !master) {
 		list_pollers(stderr);
 		fprintf(stderr, "\n");
-		list_filters(stderr);
+		list_filter_classes(stderr);
 	}
 
 	if (!init_pollers()) {
@@ -2516,7 +2574,7 @@ static void step_init_2(int argc, char** argv)
 		global.node = strdup(hostname);
 
 	/* stop disabled proxies */
-	for (px = proxies_list; px; px = px->next) {
+	list_for_each_entry(px, &main_proxies, el) {
 		if (px->flags & (PR_FL_DISABLED|PR_FL_STOPPED))
 			stop_proxy(px);
 	}
@@ -2792,7 +2850,7 @@ static void read_cfg_in_discovery_mode(int argc, char **argv)
 
 void deinit(void)
 {
-	struct proxy *p = proxies_list, *p0;
+	struct proxy *p, *p0;
 	struct cfgfile *cfg, *cfg_tmp;
 	struct logger *log, *logb;
 	struct build_opts_str *bol, *bolb;
@@ -2810,6 +2868,7 @@ void deinit(void)
 	struct cfg_postparser *pprs, *pprsb;
 	char **tmp = init_env;
 	int cur_fd;
+	int i;
 
 	/* the user may want to skip this phase */
 	if (global.tune.options & GTUNE_QUICK_EXIT)
@@ -2846,11 +2905,8 @@ void deinit(void)
 	}
 
 	deinit_signals();
-	while (p) {
-		p0 = p;
-		p = p->next;
-		proxy_drop(p0);
-	}/* end while(p) */
+	list_for_each_entry_safe(p, p0, &main_proxies, el)
+		proxy_drop(p);
 
 	/* we don't need to free sink_proxies_list nor cfg_log_forward proxies since
 	 * they are respectively cleaned up in sink_deinit() and deinit_log_forward()
@@ -2880,14 +2936,18 @@ void deinit(void)
 	ha_free(&global.pidfile);
 	ha_free(&global.node);
 	ha_free(&global.desc);
+	ha_free(&global.master_id);
+	ha_free(&global.worker_id);
 	ha_free(&oldpids);
 	ha_free(&old_argv);
 	ha_free(&localpeer);
 	ha_free(&global.server_state_base);
 	ha_free(&global.server_state_file);
 	ha_free(&global.stats_file);
-	task_destroy(idle_conn_task);
-	idle_conn_task = NULL;
+	for (i = 0; i < global.nbthread; i++) {
+		task_destroy(idle_conn_task[i]);
+		idle_conn_task[i] = NULL;
+	}
 
 	list_for_each_entry_safe(log, logb, &global.loggers, list) {
 		LIST_DEL_INIT(&log->list);
@@ -3117,6 +3177,8 @@ void *run_thread_poll_loop(void *data)
 	__decl_thread(static pthread_cond_t  init_cond  = PTHREAD_COND_INITIALIZER);
 
 	ha_set_thread(data);
+	fdtab = tg_ctx->fdtab;
+	polled_mask = tg_ctx->polled_mask;
 	set_thread_cpu_affinity();
 	clock_set_local_source();
 	ha_random_seed_thread();
@@ -3193,6 +3255,9 @@ void *run_thread_poll_loop(void *data)
 	 */
 	if (init_left == 0)
 		protocol_enable_all();
+
+	if (tg_agents_enabled && ti->ltid == 0)
+		protocol_localize_rx_fds();
 
 #ifdef USE_THREAD
 	pthread_cond_broadcast(&init_cond);
@@ -3359,22 +3424,37 @@ static void setup_user_ns(uid_t euid, gid_t egid)
 }
 #endif
 
+/* Try to chroot in directory <path>. Returns <0 on failure, 0 on success. If
+ * <path> is "auto", a temporary directory is created on the fly under /tmp to
+ * chroot into. If <path> is "opportunistic", then it is handled like "auto"
+ * except that everything is made as a best-effort attempt and no alert is
+ * shown on failure (but the caller still detects it). On systems supporting
+ * them, a user namespace may be created before retrying when facing EPERM,
+ * which would permits non-privileged users to chroot as well.
+ */
 static int do_chroot(const char *prog, const char *path)
 {
 	const char *dir, *chroot_dir;
 	int error, chroot_error;
+	int is_auto = 0;
+	int is_opp = 0;
 
+	is_auto = strcmp(path, "auto") == 0;
+	is_opp = strcmp(path, "opportunistic") == 0;
 	error = chroot_error = 0;
 	dir = chroot_dir = path;
-	if (strcmp(path, "auto") == 0) {
-		/* When "chroot auto" is used, we attempt to chroot to an
-		 * anonymous and read-only directory.
+
+	if (is_auto || is_opp) {
+		/* When "chroot auto" or "chroot opportunistic" is used, we
+		 * attempt to chroot to an anonymous and read-only directory.
 		 */
 		char tmpdir[] = "/tmp/haproxy.XXXXXX";
+
 		dir = mkdtemp(tmpdir);
 		if (dir == NULL) {
-			ha_alert("[%s.main()] Cannot create(%s) for chroot auto.\n",
-			         prog, tmpdir);
+			if (!is_opp)
+				ha_alert("[%s.main()] Cannot create(%s) for chroot auto.\n",
+				         prog, tmpdir);
 			return -1;
 		}
 		error = chdir(tmpdir);
@@ -3408,7 +3488,8 @@ static int do_chroot(const char *prog, const char *path)
 		error = chdir("/");
 
 	if (error || chroot_error) {
-		ha_alert("[%s.main()] Cannot chroot(%s).\n", prog, dir);
+		if (!is_opp)
+			ha_alert("[%s.main()] Cannot chroot(%s).\n", prog, dir);
 		return -1;
 	}
 
@@ -3548,6 +3629,14 @@ int main(int argc, char **argv)
 			exit(EXIT_FAILURE);
 	}
 
+#ifdef USE_OPENSSL
+	/* Global options are known. Disable OpenSSL's native key logging before
+	 * configuration parsing can create SSL contexts, unless explicitly allowed.
+	 */
+	if (!global_ssl.bogus_keylogfile)
+		unsetenv("SSLKEYLOGFILE");
+#endif
+
 	/* From this stage all runtime modes are known. So let's do below some
 	 * preparation steps and then let's apply all discovered modes.
 	 */
@@ -3603,7 +3692,19 @@ int main(int argc, char **argv)
 				ha_alert("Worker failed to restore its env, exiting.\n");
 				exit(EXIT_FAILURE);
 			}
+
+#ifdef USE_OPENSSL
+			/* restore_env() may have brought SSLKEYLOGFILE back. */
+			if (!global_ssl.bogus_keylogfile)
+				unsetenv("SSLKEYLOGFILE");
+#endif
 			setenv("HAPROXY_MWORKER", "1", 1);
+
+			/* restore_env() above has dropped it, put it back so
+			 * that the worker's config may reference it.
+			 */
+			if (global.master_id)
+				setenv("HAPROXY_MASTER_ID", global.master_id, 1);
 		}
 
 		/* localpeer default value could be redefined via 'localpeer' keyword
@@ -3612,6 +3713,9 @@ int main(int argc, char **argv)
 		 * here.
 		 */
 		setenv("HAPROXY_LOCALPEER", localpeer, 1);
+
+		/* Let's make sure HAPROXY_WORKER_ID is set as well */
+		init_worker_id();
 
 		/* nbthread and *thread keywords parsers are sensible to global
 		 * section position, it should be placed as the first in
@@ -3631,7 +3735,9 @@ int main(int argc, char **argv)
 		list_for_each_entry_safe(cfg, cfg_tmp, &cfg_cfgfiles, list)
 			ha_free(&cfg->content);
 
+#if defined(USE_TRACE)
 		trace_parse_cmds();
+#endif
 		usermsgs_clr(NULL);
 	}
 
@@ -3678,7 +3784,7 @@ int main(int argc, char **argv)
 	}
 
 	/* Exit in standalone mode, if no listeners found */
-	if (!(global.mode & MODE_MWORKER) && listeners == 0) {
+	if (!(global.mode & MODE_MWORKER) && !no_listener_mode && listeners == 0) {
 		ha_alert("[%s.main()] No enabled listener found (check for 'bind' directives) ! Exiting.\n", argv[0]);
 		/* Note: we don't have to send anything to the old pids because we
 		 * never stopped them. */
@@ -3731,24 +3837,26 @@ int main(int argc, char **argv)
 		}
 	}
 
-	/* privileged users should use chroot whenever possible; use chroot /
-	 * if really not wanted.
+	/* privileged users should use chroot whenever possible, and anyone
+	 * with enough permission to try to do so; use chroot / if really not
+	 * wanted. Let's try below, and silently fail. For root however, a
+	 * warning is emitted because that's not expected.
 	 */
-
-	if (!global.chroot) {
+	if (!global.chroot && !(global.tune.options & GTUNE_SET_DUMPABLE)) {
 		int chroot_permitted = geteuid() == 0;
 
-#if defined(USE_PRCTL) && defined(PR_CAPBSET_READ) && defined(CAP_SYS_CHROOT)
-		chroot_permitted &= (prctl(PR_CAPBSET_READ, CAP_SYS_CHROOT, 0, 0, 0) == 1);
-#endif
-		if (chroot_permitted) {
-			ha_warning("[%s.main()] HAProxy was started as root without any 'chroot' "
-				   "directive. A chroot limits filesystem access of an intruder "
-				   "to a single, preferably empty, directory. It is strongly recommended "
-				   "to enable this feature whenever possible (it's always possible when "
-				   "starting as root), via 'chroot auto' in the global section. If you "
-				   "think you have good reasons for running outside a chroot, explicitly "
-				   "configure 'chroot /' to silence this warning.\n", argv[0]);
+		if (do_chroot(argv[0], "opportunistic") != 0) {
+			if (chroot_permitted)
+				ha_warning("[%s.main()] "
+				           "HAProxy was started as root without any 'chroot' directive"
+				           "directive, and an attempt at opportunistically chrooting failed, "
+				           "so the haproxy process is not as protected as it could be. "
+				           "A chroot limits filesystem access of an intruder to a single, "
+				           "preferably empty, directory. It is strongly recommended to enable "
+				           "this feature whenever possible (it should always be possible when "
+				           "starting as root), via 'chroot auto' in the global section. If you "
+				           "think you have good reasons for running outside a chroot, explicitly "
+				           "configure 'chroot /' to silence this warning.\n", argv[0]);
 		}
 	}
 
@@ -3927,6 +4035,25 @@ int main(int argc, char **argv)
 #endif
 	}
 
+
+	if ((global.tune.options & GTUNE_NO_TG_FD_SHARING) && global.nbtgroups > 1) {
+		if (!rx_agent_init()) {
+			ha_alert("Failed to set up the per-thread-group agents.\n");
+			exit(1);
+		}
+	}
+
+	/* When FD tables are not shared between thread groups, the poller
+	 * pipes of all threads must be created before any group unshares its
+	 * FD table, so that they are inherited into every group's table and
+	 * cross-group wake_thread() keeps working. This must be done for all
+	 * builds, including those without threads, since each thread will pick
+	 * its own pair from there.
+	 */
+	if (!fd_precreate_poller_pipes()) {
+		ha_alert("Failed to create the poller pipes.\n");
+		exit(1);
+	}
 
 	/* start threads 2 and above */
 	setup_extra_threads(&run_thread_poll_loop);

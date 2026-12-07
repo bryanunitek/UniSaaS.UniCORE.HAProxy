@@ -14,7 +14,7 @@
 #include <haproxy/global.h>
 #include <haproxy/obj_type.h>
 #include <haproxy/ring.h>
-#include <haproxy/tools.h>
+#include <haproxy/sym.h>
 #include <haproxy/version.h>
 
 /* A global buffer used to store all startup alerts/warnings. It will then be
@@ -193,6 +193,8 @@ void reset_usermsgs_ctx(void)
 static void generate_usermsgs_ctx_str(void)
 {
 	struct usermsgs_ctx *ctx = &usermsgs_ctx;
+	struct server *srv;
+	const char *srv_id;
 	void *area;
 	int ret;
 
@@ -219,10 +221,12 @@ static void generate_usermsgs_ctx_str(void)
 
 		switch (obj_type(ctx->obj)) {
 		case OBJ_TYPE_SERVER:
+			srv = __objt_server(ctx->obj);
+			srv_id = srv->tmpl_info.prefix ? srv->tmpl_info.prefix : srv->id;
 			ret = snprintf(b_tail(&ctx->str), b_room(&ctx->str),
-			               "'server %s/%s' : ",
-			               __objt_server(ctx->obj)->proxy->id,
-			               __objt_server(ctx->obj)->id);
+			               "'%s %s/%s' : ",
+			               srv->tmpl_info.prefix ? "server-template" : "server",
+			               srv->proxy->id, srv_id);
 			b_add(&ctx->str, MIN(ret, b_room(&ctx->str)));
 			break;
 
@@ -387,6 +391,20 @@ void ha_diag_warning(const char *fmt, ...)
 }
 
 /*
+ * Displays the message on stderr with the pid if MODE_DIAG is set.
+ */
+void ha_diag_notice(const char *fmt, ...)
+{
+	va_list argp;
+
+	if (global.mode & MODE_DIAG) {
+		va_start(argp, fmt);
+		print_message(1, "DIAG", fmt, argp);
+		va_end(argp);
+	}
+}
+
+/*
  * Displays the message on stderr with the pid.
  */
 void ha_notice(const char *fmt, ...)
@@ -440,6 +458,9 @@ static void deinit_errors_buffers()
 	ring_free(_HA_ATOMIC_XCHG(&startup_logs, NULL));
 	ha_free(&usermsgs_buf.area);
 	ha_free(&usermsgs_ctx.str.area);
+	/* Ensure b_is_null() recognizes the freed buffers. */
+	usermsgs_buf = BUF_NULL;
+	usermsgs_ctx.str = BUF_NULL;
 }
 
 /* errors might be used in threads and even before forking, thus 2 deinit */

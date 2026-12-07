@@ -65,12 +65,15 @@
 #include <haproxy/time.h>
 #include <haproxy/trace.h>
 #include <haproxy/ssl_trace.h>
+#include <haproxy/vars.h>
+#include <haproxy/sample.h>
+#include <haproxy/http_rules.h>
+#include <haproxy/tcp_rules.h>
 
 #ifdef HAVE_SSL_OCSP
 
 #define HC_OCSP_RES_STLINE     0x01
 #define HC_OCSP_RES_HDR        0x02
-#define HC_OCSP_RES_BODY       0x04
 #define HC_OCSP_RES_END        0x08
 
 /* ***** READ THIS before adding code here! *****
@@ -86,8 +89,29 @@
 
 static struct sockaddr_storage *ocsp_update_dst;
 
+typedef enum {
+	OCSP_CHECK_ERR_OK,
+	OCSP_CHECK_ERR_VERIFY_FAILED,
+	OCSP_CHECK_ERR_CERT_UNKNOWN,
+	OCSP_CHECK_ERR_RESP_INVALID,
+	OCSP_CHECK_ERR_SIGNATURE_FAILURE,
+	OCSP_CHECK_ERR_NOT_YET_VALID,
+	OCSP_CHECK_ERR_HAS_EXPIRED,
+	OCSP_CHECK_ERR_NO_RESPONSE,
+	OCSP_CHECK_ERR_UNABLE_TO_GET_ISSUER_CERT,
+	OCSP_CHECK_ERR_WRONG_CID,
+	OCSP_CHECK_ERR_MEMORY,
+	OCSP_CHECK_ERR_TIMEOUT
+} ocsp_check_error;
+
 #ifndef OPENSSL_NO_OCSP
 int ocsp_ex_index = -1;
+
+/* Also protects the content of certificate_ocsp responses against
+ * concurrent updates (stapling callback vs response update), so it
+ * must exist whenever the stapling callback is built.
+ */
+__decl_thread(HA_SPINLOCK_T ocsp_tree_lock);
 
 int ssl_sock_get_ocsp_arg_kt_index(int evp_keytype)
 {
@@ -119,6 +143,7 @@ int ssl_sock_ocsp_stapling_cbk(SSL *ssl, void *arg)
 	EVP_PKEY *ssl_pkey;
 	int key_type;
 	int index;
+	int resp_len;
 
 	TRACE_ENTER(SSL_EV_CONN_STAPLING, conn);
 
@@ -173,26 +198,36 @@ int ssl_sock_ocsp_stapling_cbk(SSL *ssl, void *arg)
 
 	}
 
+	/* The response can be updated concurrently (see
+	 * ssl_sock_load_ocsp_response()), so its content must be accessed
+	 * under the OCSP lock, like ssl_get_ocspresponse_detail() does.
+	 */
+	HA_SPIN_LOCK(OCSP_LOCK, &ocsp_tree_lock);
 	if (!ocsp ||
 	    !ocsp->response.area ||
 	    !ocsp->response.data) {
+		HA_SPIN_UNLOCK(OCSP_LOCK, &ocsp_tree_lock);
 		TRACE_ERROR("Missing OCSP response", SSL_EV_CONN_STAPLING, conn, ssl);
 		goto error;
 	}
 	if (ocsp->expire < date.tv_sec) {
+		HA_SPIN_UNLOCK(OCSP_LOCK, &ocsp_tree_lock);
 		TRACE_ERROR("Expired OCSP response", SSL_EV_CONN_STAPLING, conn, ssl);
 		goto error;
 	}
 
 	ssl_buf = OPENSSL_malloc(ocsp->response.data);
 	if (!ssl_buf) {
+		HA_SPIN_UNLOCK(OCSP_LOCK, &ocsp_tree_lock);
 		TRACE_ERROR("Allocation failure", SSL_EV_CONN_STAPLING, conn);
 		goto error;
 	}
 
 
-	memcpy(ssl_buf, ocsp->response.area, ocsp->response.data);
-	SSL_set_tlsext_status_ocsp_resp(ssl, (unsigned char*)ssl_buf, ocsp->response.data);
+	resp_len = ocsp->response.data;
+	memcpy(ssl_buf, ocsp->response.area, resp_len);
+	HA_SPIN_UNLOCK(OCSP_LOCK, &ocsp_tree_lock);
+	SSL_set_tlsext_status_ocsp_resp(ssl, (unsigned char*)ssl_buf, resp_len);
 
 	if (counters) {
 		HA_ATOMIC_INC(&counters->ocsp_staple);
@@ -222,8 +257,6 @@ error:
 #if (defined SSL_CTRL_SET_TLSEXT_STATUS_REQ_CB && !defined OPENSSL_NO_OCSP)
 
 struct eb_root cert_ocsp_tree = EB_ROOT_UNIQUE;
-
-__decl_thread(HA_SPINLOCK_T ocsp_tree_lock);
 
 struct eb_root ocsp_update_tree = EB_ROOT; /* updatable ocsp responses sorted by next_update in absolute time */
 
@@ -277,7 +310,8 @@ end:
  */
 int ssl_sock_load_ocsp_response(struct buffer *ocsp_response,
                                 struct certificate_ocsp *ocsp,
-                                OCSP_CERTID *cid, char **err)
+                                OCSP_CERTID *cid, int *status,
+                                unsigned int *errcode, char **err)
 {
 	OCSP_RESPONSE *resp;
 	OCSP_BASICRESP *bs = NULL;
@@ -288,11 +322,15 @@ int ssl_sock_load_ocsp_response(struct buffer *ocsp_response,
 	ASN1_GENERALIZEDTIME *revtime, *thisupd, *nextupd = NULL;
 	int reason;
 	int ret = 1;
+	int check_err = OCSP_CHECK_ERR_OK;
 #ifdef HAVE_ASN1_TIME_TO_TM
 	struct tm nextupd_tm = {0};
 #else
 	long expire = 0;
 #endif
+
+	if (status)
+		*status = V_OCSP_CERTSTATUS_UNKNOWN;
 
 	resp = d2i_OCSP_RESPONSE(NULL, (const unsigned char **)&p,
 				 ocsp_response->data);
@@ -304,12 +342,14 @@ int ssl_sock_load_ocsp_response(struct buffer *ocsp_response,
 	rc = OCSP_response_status(resp);
 	if (rc != OCSP_RESPONSE_STATUS_SUCCESSFUL) {
 		memprintf(err, "OCSP response status not successful");
+		check_err = OCSP_CHECK_ERR_CERT_UNKNOWN;
 		goto out;
 	}
 
 	bs = OCSP_response_get1_basic(resp);
 	if (!bs) {
 		memprintf(err, "Failed to get basic response from OCSP Response");
+		check_err = OCSP_CHECK_ERR_CERT_UNKNOWN;
 		goto out;
 	}
 
@@ -322,31 +362,38 @@ int ssl_sock_load_ocsp_response(struct buffer *ocsp_response,
 	sr = OCSP_resp_get0(bs, 0);
 	if (!sr) {
 		memprintf(err, "Failed to get OCSP single response");
+		check_err = OCSP_CHECK_ERR_CERT_UNKNOWN;
 		goto out;
 	}
 
 	id = (OCSP_CERTID*)OCSP_SINGLERESP_get0_id(sr);
 
 	rc = OCSP_single_get0_status(sr, &reason, &revtime, &thisupd, &nextupd);
+	if (status)
+		*status = rc;
 	if (rc != V_OCSP_CERTSTATUS_GOOD && rc != V_OCSP_CERTSTATUS_REVOKED) {
 		memprintf(err, "OCSP single response: certificate status is unknown");
+		check_err = OCSP_CHECK_ERR_CERT_UNKNOWN;
 		goto out;
 	}
 
 	if (!nextupd) {
 		memprintf(err, "OCSP single response: missing nextupdate");
+		check_err = OCSP_CHECK_ERR_RESP_INVALID;
 		goto out;
 	}
 
 	rc = OCSP_check_validity(thisupd, nextupd, OCSP_MAX_RESPONSE_TIME_SKEW, -1);
 	if (!rc) {
 		memprintf(err, "OCSP single response: no longer valid.");
+		check_err = OCSP_CHECK_ERR_HAS_EXPIRED;
 		goto out;
 	}
 
 	if (cid) {
 		if (OCSP_id_cmp(id, cid)) {
 			memprintf(err, "OCSP single response: Certificate ID does not match certificate and issuer");
+			check_err = OCSP_CHECK_ERR_WRONG_CID;
 			goto out;
 		}
 	}
@@ -379,35 +426,50 @@ int ssl_sock_load_ocsp_response(struct buffer *ocsp_response,
 		HA_SPIN_UNLOCK(OCSP_LOCK, &ocsp_tree_lock);
 	}
 
-	/* According to comments on "chunk_dup", the
-	   previous chunk buffer will be freed */
+	/* The response can be read concurrently by the stapling callback
+	 * (ssl_sock_ocsp_stapling_cbk()), so it must be swapped under the
+	 * OCSP lock. According to comments on "chunk_dup", the previous
+	 * chunk buffer will be freed.
+	 */
+	HA_SPIN_LOCK(OCSP_LOCK, &ocsp_tree_lock);
 	if (!chunk_dup(&ocsp->response, ocsp_response)) {
+		HA_SPIN_UNLOCK(OCSP_LOCK, &ocsp_tree_lock);
 		memprintf(err, "OCSP response: Memory allocation error");
 		goto out;
 	}
 
 #ifdef HAVE_ASN1_TIME_TO_TM
 	if (ASN1_TIME_to_tm(nextupd, &nextupd_tm) == 0) {
+		HA_SPIN_UNLOCK(OCSP_LOCK, &ocsp_tree_lock);
 		memprintf(err, "OCSP single response: Invalid \"Next Update\" time");
+		check_err = OCSP_CHECK_ERR_RESP_INVALID;
 		goto out;
 	}
 	ocsp->expire = my_timegm(&nextupd_tm) - OCSP_MAX_RESPONSE_TIME_SKEW;
 #else
 	expire = asn1_generalizedtime_to_epoch(nextupd) - OCSP_MAX_RESPONSE_TIME_SKEW;
 	if (expire < 0) {
+		HA_SPIN_UNLOCK(OCSP_LOCK, &ocsp_tree_lock);
 		memprintf(err, "OCSP single response: Invalid \"Next Update\" time");
+		check_err = OCSP_CHECK_ERR_RESP_INVALID;
 		goto out;
 	}
 	ocsp->expire = expire;
 #endif
+	HA_SPIN_UNLOCK(OCSP_LOCK, &ocsp_tree_lock);
 
 	if (ocsp->expire < date.tv_sec) {
 		memprintf(err, "OCSP single response: no longer valid. Must be valid during at least %ds.", OCSP_MAX_RESPONSE_TIME_SKEW);
+		check_err = OCSP_CHECK_ERR_HAS_EXPIRED;
 		goto out;
 	}
 
 	ret = 0;
 out:
+	if (ret && errcode && *errcode == 0) {
+		*errcode = check_err ? check_err : OCSP_CHECK_ERR_VERIFY_FAILED;
+	}
+
 	ERR_clear_error();
 
 	if (bs)
@@ -427,7 +489,7 @@ out:
  */
 int ssl_sock_update_ocsp_response(struct buffer *ocsp_response, char **err)
 {
-	return ssl_sock_load_ocsp_response(ocsp_response, NULL, NULL, err);
+	return ssl_sock_load_ocsp_response(ocsp_response, NULL, NULL, NULL, NULL, err);
 }
 
 
@@ -450,7 +512,6 @@ static void ssl_sock_free_ocsp_data(struct certificate_ocsp *ocsp)
 		ha_free(&ocsp->uri);
 	}
 	ha_free(&ocsp->last_update_error);
-	free(ocsp);
 }
 
 /*
@@ -471,8 +532,10 @@ void ssl_sock_free_ocsp(struct certificate_ocsp *ocsp)
 		 * ckch_store was deleted or changed (via cli commands for
 		 * instance).
 		 */
-		if (ocsp->refcount <= 0)
+		if (ocsp->refcount <= 0) {
 			ssl_sock_free_ocsp_data(ocsp);
+			free(ocsp);
+		}
 	}
 	HA_SPIN_UNLOCK(OCSP_LOCK, &ocsp_tree_lock);
 }
@@ -491,9 +554,10 @@ void ssl_sock_free_ocsp_instance(struct certificate_ocsp *ocsp)
 		 * ckch_store was deleted or changed (via cli commands for
 		 * instance).
 		 */
-		if (ocsp->refcount_store <= 0)
+		if (ocsp->refcount_store <= 0) {
 			ssl_sock_free_ocsp_data(ocsp);
-
+			free(ocsp);
+		}
 	}
 	HA_SPIN_UNLOCK(OCSP_LOCK, &ocsp_tree_lock);
 }
@@ -643,7 +707,7 @@ static int ssl_ocsp_response_print_base64(struct buffer *ocsp_response, struct b
 	out->data = b64len;
 
 	/* Add empty line */
-	chunk_appendf(ocsp_response, "\n");
+	chunk_appendf(out, "\n");
 
 	return 0;
 }
@@ -769,6 +833,8 @@ end:
  * certid we will either append data to the <req_url> to create a proper URL
  * that will be sent with a GET command, or the <req_body> will be constructed
  * in case of a POST.
+ * The provided OCSP_CERTID will be duplicated before being added to the
+ * OCSP_REQUEST so the caller is expected to free the provided certid if needed.
  * Returns 0 in case of success.
  */
 int ssl_ocsp_create_request_details(const OCSP_CERTID *certid, struct buffer *req_url,
@@ -778,6 +844,7 @@ int ssl_ocsp_create_request_details(const OCSP_CERTID *certid, struct buffer *re
 	OCSP_REQUEST *ocsp;
 	struct buffer *bin_request = get_trash_chunk();
 	unsigned char *outbuf = (unsigned char*)b_orig(bin_request);
+	OCSP_CERTID *cid = NULL;
 
 	ocsp = OCSP_REQUEST_new();
 	if (ocsp == NULL) {
@@ -785,8 +852,15 @@ int ssl_ocsp_create_request_details(const OCSP_CERTID *certid, struct buffer *re
 		goto end;
 	}
 
-	if (OCSP_request_add0_id(ocsp, (OCSP_CERTID*)certid) == NULL) {
+	cid = OCSP_CERTID_dup((OCSP_CERTID*)certid);
+	if (!cid) {
+		memprintf(err, "%sOCSP_CERTID_dup() error\n", *err ? *err : "");
+		goto end;
+	}
+
+	if (OCSP_request_add0_id(ocsp, cid) == NULL) {
 		memprintf(err, "%sOCSP_request_add0_id() error\n", *err ? *err : "");
+		OCSP_CERTID_free(cid);
 		goto end;
 	}
 
@@ -820,7 +894,7 @@ int ssl_ocsp_create_request_details(const OCSP_CERTID *certid, struct buffer *re
 		b64buf->data = base64_ret;
 
 		ret = encode_chunk((char*)b_stop(req_url), b_orig(req_url) + b_size(req_url), '%',
-		                   query_encode_map, b64buf);
+		                   query_encode_map, b64buf, 0);
 		if (ret && *ret == '\0') {
 			req_url->data = ret - b_orig(req_url);
 			errcode = 0;
@@ -848,7 +922,7 @@ end:
  * Return 0 in case of success, 1 otherwise.
  */
 int ssl_ocsp_check_response(STACK_OF(X509) *chain, X509 *issuer,
-                            struct buffer *respbuf, char **err)
+                            struct buffer *respbuf, unsigned int *errcode, char **err)
 {
 	int ret = 1;
 	int n;
@@ -856,15 +930,18 @@ int ssl_ocsp_check_response(STACK_OF(X509) *chain, X509 *issuer,
 	OCSP_BASICRESP *basic = NULL;
 	X509_STORE *store = NULL;
 	const unsigned char *start = (const unsigned char*)b_orig(respbuf);
+	int check_err = OCSP_CHECK_ERR_OK;
 
 	if (!chain && !issuer) {
 		memprintf(err, "check_ocsp_response needs a certificate validation chain or an issuer certificate");
 		goto end;
 	}
 
+
 	response = d2i_OCSP_RESPONSE(NULL, &start, b_data(respbuf));
 	if (!response) {
 		memprintf(err, "d2i_OCSP_RESPONSE() failed");
+		check_err = OCSP_CHECK_ERR_RESP_INVALID;
 		goto end;
 	}
 
@@ -873,12 +950,14 @@ int ssl_ocsp_check_response(STACK_OF(X509) *chain, X509 *issuer,
 	if (n != OCSP_RESPONSE_STATUS_SUCCESSFUL) {
 		memprintf(err, "OCSP response not successful (%d: %s)",
 		        n, OCSP_response_status_str(n));
+		check_err = OCSP_CHECK_ERR_CERT_UNKNOWN;
 		goto end;
 	}
 
 	basic = OCSP_response_get1_basic(response);
 	if (basic == NULL) {
 		memprintf(err, "OCSP_response_get1_basic() failed");
+		check_err = OCSP_CHECK_ERR_RESP_INVALID;
 		goto end;
 	}
 
@@ -907,12 +986,16 @@ int ssl_ocsp_check_response(STACK_OF(X509) *chain, X509 *issuer,
 
 	if (OCSP_basic_verify(basic, chain, store, OCSP_TRUSTOTHER) != 1) {
 		memprintf(err, "OCSP_basic_verify() failed");
+		check_err = OCSP_CHECK_ERR_SIGNATURE_FAILURE;
 		goto end;
 	}
 
 	ret = 0;
 
 end:
+	if (ret && errcode) {
+		*errcode = check_err;
+	}
 	X509_STORE_free(store);
 	OCSP_RESPONSE_free(response);
 	OCSP_BASICRESP_free(basic);
@@ -926,6 +1009,8 @@ end:
 
 struct task *ocsp_update_task __read_mostly = NULL;
 static struct proxy *httpclient_ocsp_update_px;
+static struct proxy *httpclient_clt_ocsp_px;
+
 
 static struct ssl_ocsp_task_ctx {
 	struct certificate_ocsp *cur_ocsp;
@@ -1149,17 +1234,6 @@ static void ocsp_update_response_headers_cb(struct httpclient *hc)
 	task_wakeup(task, TASK_WOKEN_MSG);
 }
 
-static void ocsp_update_response_body_cb(struct httpclient *hc)
-{
-	struct task *task = hc->caller;
-
-	if (!task)
-		return;
-
-	ssl_ocsp_task_ctx.flags |= HC_OCSP_RES_BODY;
-	task_wakeup(task, TASK_WOKEN_MSG);
-}
-
 static void ocsp_update_response_end_cb(struct httpclient *hc)
 {
 	struct task *task = hc->caller;
@@ -1258,7 +1332,7 @@ static struct task *ssl_ocsp_update_responses(struct task *task, void *context, 
 			int found = 0;
 			/* Look for "Content-Type" header which should have
 			 * "application/ocsp-response" value. */
-			for (hdr = hc->res.hdrs; isttest(hdr->v); hdr++) {
+			for (hdr = hc->res.hdrs; hdr && isttest(hdr->n); hdr++) {
 				if (isteqi(hdr->n, ist("Content-Type")) &&
 				    isteqi(hdr->v, ist("application/ocsp-response"))) {
 					found = 1;
@@ -1272,27 +1346,26 @@ static struct task *ssl_ocsp_update_responses(struct task *task, void *context, 
 			ctx->flags &= ~HC_OCSP_RES_HDR;
 		}
 
-		/* If the HC_OCSP_RES_BODY is set, we still need for the
-		 * HC_OCSP_RES_END flag to be set as well in order to be sure that
-		 * the body is complete. */
-
 		/* we must close only if F_RES_END is the last flag */
 		if (ctx->flags & HC_OCSP_RES_END) {
 
 			/* Process the body that must be complete since
-			 * HC_OCSP_RES_END is set. */
-			if (ctx->flags & HC_OCSP_RES_BODY) {
-				if (ssl_ocsp_check_response(ocsp->chain, ocsp->issuer, &hc->res.buf, &err)) {
-					ctx->update_status = OCSP_UPDT_ERR_CHECK;
-					goto http_error;
-				}
+			 * HC_OCSP_RES_END is set. An empty payload is an
+			 * error, there is no OCSP response to load. */
+			if (!httpclient_data(hc)) {
+				memprintf(&err, "empty OCSP response");
+				ctx->update_status = OCSP_UPDT_ERR_CHECK;
+				goto http_error;
+			}
 
-				if (ssl_sock_update_ocsp_response(&hc->res.buf, &err) != 0) {
-					ctx->update_status = OCSP_UPDT_ERR_INSERT;
-					goto http_error;
-				}
+			if (ssl_ocsp_check_response(ocsp->chain, ocsp->issuer, &hc->res.buf, NULL, &err)) {
+				ctx->update_status = OCSP_UPDT_ERR_CHECK;
+				goto http_error;
+			}
 
-				ctx->flags &= ~HC_OCSP_RES_BODY;
+			if (ssl_sock_update_ocsp_response(&hc->res.buf, &err) != 0) {
+				ctx->update_status = OCSP_UPDT_ERR_INSERT;
+				goto http_error;
 			}
 
 			ctx->flags &= ~HC_OCSP_RES_END;
@@ -1391,6 +1464,16 @@ static struct task *ssl_ocsp_update_responses(struct task *task, void *context, 
 			goto leave;
 		}
 
+		/* Without an explicit timeout, the httpclient's server side
+		 * timeout stays unset (see httpclient_set_timeout()) and the
+		 * request can hang forever if the response is never fully
+		 * delivered to us, even after the underlying connection is
+		 * done. Since this task and its httpclient are shared by the
+		 * whole ocsp-update queue, such a hang blocks every other
+		 * certificate behind it as well.
+		 */
+		httpclient_set_timeout(hc, global_ssl.ocsp_update.http_timeout);
+
 		/* if the ocsp_update.http_proxy option was set */
 		if (ocsp_update_dst) {
 			hc->options |= HTTPCLIENT_O_HTTPPROXY;
@@ -1406,10 +1489,15 @@ static struct task *ssl_ocsp_update_responses(struct task *task, void *context, 
 			goto leave;
 		}
 
+		/* The response payload is not consumed on the fly. It is
+		 * retrieved at the end of the response.
+		 */
+		hc->options |= HTTPCLIENT_O_RES_ACCUM;
+
 		hc->ops.res_stline = ocsp_update_response_stline_cb;
 		hc->ops.res_headers = ocsp_update_response_headers_cb;
-		hc->ops.res_payload = ocsp_update_response_body_cb;
 		hc->ops.res_end = ocsp_update_response_end_cb;
+
 
 		if (!httpclient_start(hc)) {
 			goto leave;
@@ -1436,12 +1524,14 @@ leave:
 	ctx->hc = NULL;
 	free_trash_chunk(req_url);
 	free_trash_chunk(req_body);
+	OCSP_CERTID_free(certid);
 	task->expire = tick_add(now_ms, next_wakeup);
 	return task;
 
 wait:
 	free_trash_chunk(req_url);
 	free_trash_chunk(req_body);
+	OCSP_CERTID_free(certid);
 	task->expire = TICK_ETERNITY;
 	return task;
 
@@ -1499,9 +1589,24 @@ static int ssl_ocsp_update_precheck()
 	return ERR_NONE;
 }
 
+
+/*
+ * Initialize the proxy for the client certificate OCSP check.
+ */
+static int ssl_clt_ocsp_precheck()
+{
+	httpclient_clt_ocsp_px = httpclient_create_proxy("<CLT-OCSP-CHK>");
+	if (!httpclient_clt_ocsp_px)
+		return ERR_RETRYABLE;
+	httpclient_clt_ocsp_px->logformat.str = httpclient_log_format;
+
+	return ERR_NONE;
+}
+
 /* initialize the proxy and servers for the HTTP client */
 
 REGISTER_PRE_CHECK(ssl_ocsp_update_precheck);
+REGISTER_PRE_CHECK(ssl_clt_ocsp_precheck);
 
 
 static int cli_parse_update_ocsp_response(char **args, char *payload, struct appctx *appctx, void *private)
@@ -1585,6 +1690,537 @@ end:
 }
 
 #endif  /* !defined OPENSSL_IS_BORINGSSL */
+
+
+/* OCSP check statemachine states */
+enum {
+	OCSP_CLT_INIT,
+	OCSP_CLT_WAITING,
+	OCSP_CLT_DONE,
+	OCSP_CLT_ERR,
+	OCSP_CLT_NO_OCSP
+};
+
+/* Struct used to store "do-ocsp-request" action parameters */
+struct ocsp_check_conf {
+	struct ist status_var;
+	struct ist reason_var;
+	int deny;
+};
+
+/* Convert OCSP error to string */
+static const char *ssl_ocsp_check_err_to_str(int errcode)
+{
+	switch(errcode) {
+	case OCSP_CHECK_ERR_OK:
+		return "";
+	case OCSP_CHECK_ERR_VERIFY_FAILED:
+		return "OCSP verification failed";
+	case OCSP_CHECK_ERR_CERT_UNKNOWN:
+		return "OCSP unknown cert";
+	case OCSP_CHECK_ERR_RESP_INVALID:
+		return "OCSP response(s) invalid";
+	case OCSP_CHECK_ERR_SIGNATURE_FAILURE:
+		return "OCSP response signature verification failure";
+	case OCSP_CHECK_ERR_NOT_YET_VALID:
+		return "OCSP response not yet valid (contains a date in the future)";
+	case OCSP_CHECK_ERR_HAS_EXPIRED:
+		return "OCSP response has expired";
+	case OCSP_CHECK_ERR_NO_RESPONSE:
+		return "no OCSP response available for certificate or responder unreachable";
+	case OCSP_CHECK_ERR_UNABLE_TO_GET_ISSUER_CERT:
+		return "unable to get issuer certificate";
+	case OCSP_CHECK_ERR_WRONG_CID:
+		return "CID mismatch";
+	case OCSP_CHECK_ERR_MEMORY:
+		return "Memory allocation failed";
+	case OCSP_CHECK_ERR_TIMEOUT:
+		return "Timeout";
+	default:
+		return "";
+	}
+}
+
+/*
+ * Look for the issuer certificate for <cert> in the issuer tree built out of
+ * the "issuer-chain-path" parameters. The found issuer is set in <issuer_cert>
+ * if found.
+ * Return 0 in case of success, 1 otherwise.
+ */
+static int get_issuer_from_chain(X509 *cert, X509 **issuer_cert)
+{
+	struct issuer_chain *issuer_chain = NULL;
+	STACK_OF(X509) *chain = NULL;
+	int i = 0;
+
+	if (!issuer_cert)
+		return 1;
+	*issuer_cert = NULL;
+
+	issuer_chain = ssl_get0_issuer_chain(cert);
+	if (issuer_chain)
+		chain = issuer_chain->chain;
+
+	if (chain) {
+		/* check if one of the certificate of the chain is the issuer */
+		for (i = 0; i < sk_X509_num(chain); i++) {
+			X509 *ti = sk_X509_value(chain, i);
+			if (X509_check_issued(ti, cert) == X509_V_OK) {
+				*issuer_cert = ti;
+				break;
+			}
+		}
+	}
+
+	return (*issuer_cert == NULL);
+}
+
+/*
+ * Free the contents of <ctx> without freeing the structure itself.
+ */
+void clear_ocsp_clt_check_ctx(struct ocsp_clt_check_ctx **ctx)
+{
+	if (!ctx || !*ctx)
+		return;
+
+	(*ctx)->task = NULL;
+
+	if ((*ctx)->hc) {
+		httpclient_stop_and_destroy((*ctx)->hc);
+		(*ctx)->hc = NULL;
+	}
+
+	SSL_free((*ctx)->ssl);
+	(*ctx)->ssl = NULL;
+
+	OCSP_CERTID_free((*ctx)->cid);
+	(*ctx)->cid = NULL;
+
+	X509_free((*ctx)->issuer);
+	(*ctx)->issuer = NULL;
+
+	(*ctx)->state = OCSP_CLT_INIT;
+	(*ctx)->ocsp_status = V_OCSP_CERTSTATUS_UNKNOWN;
+}
+
+
+/*
+ * Main http client callback used in OCSP client certificate check.
+ */
+static void ocsp_clt_httpclient_end(struct httpclient *hc)
+{
+	struct ocsp_clt_check_ctx *ctx = hc->caller;
+
+	if (!ctx)
+		return;
+
+	ctx->state = OCSP_CLT_DONE;
+
+	task_wakeup(ctx->task, TASK_WOKEN_MSG);
+}
+
+/*
+ * Create an OCSP request for client certificate extracted from <ssl>.
+ * The OCSP responder uri is extracted from the certificate. The certificate's
+ * issuer should already be in the issuer tree (see 'issuers-chain-path'
+ * option).
+ * Set <timeout> as a limit for the http_client used to send the request.
+ * Return 0 in case of success, 1 otherwise.
+ */
+int ssl_ocsp_send_request(struct ocsp_clt_check_ctx **ctx, SSL *ssl, int timeout)
+{
+	struct buffer *ocsp_uri = NULL;
+	struct buffer *req_body = NULL;
+	struct httpclient *hc = NULL;
+	X509 *cert = NULL;
+	char *err = NULL;
+
+	int retval = 1;
+
+	if (!ssl)
+		goto end;
+
+	cert = SSL_get_peer_certificate(ssl);
+	if (!cert) {
+		retval = 0; /* Not an error, nothing to do */
+		(*ctx)->state = OCSP_CLT_NO_OCSP;
+		goto end;
+	}
+
+	ocsp_uri = alloc_trash_chunk();
+	if (!ocsp_uri)
+		goto end;
+
+	if (ssl_ocsp_get_uri_from_cert(cert, ocsp_uri, &err)) {
+		retval = 0; /* Not an error, nothing to do */
+		(*ctx)->state = OCSP_CLT_NO_OCSP;
+		goto end;
+	}
+
+	if ((*ctx)->issuer) {
+		X509_free((*ctx)->issuer);
+		(*ctx)->issuer = NULL;
+	}
+
+	if (get_issuer_from_chain(cert, &(*ctx)->issuer)) {
+		(*ctx)->ocsp_error = OCSP_CHECK_ERR_UNABLE_TO_GET_ISSUER_CERT;
+		goto end;
+	}
+	X509_up_ref((*ctx)->issuer);
+
+	OCSP_CERTID_free((*ctx)->cid);
+	(*ctx)->cid = OCSP_cert_to_id(0, cert, (*ctx)->issuer);
+	if (!(*ctx)->cid)
+		goto end;
+
+	req_body = alloc_trash_chunk();
+	if (!req_body)
+		goto end;
+
+	/* Create ocsp request */
+	if (ssl_ocsp_create_request_details((*ctx)->cid, ocsp_uri, req_body, NULL) != 0)
+		goto end;
+
+	/* Depending on the processing that occurred in
+	 * ssl_ocsp_create_request_details we could either have to send
+	 * a GET or a POST request. */
+	hc = httpclient_new_from_proxy(httpclient_clt_ocsp_px, (*ctx),
+				       b_data(req_body) ? HTTP_METH_POST : HTTP_METH_GET,
+				       ist2(b_orig(ocsp_uri), b_data(ocsp_uri)));
+	if (!hc)
+		goto end;
+
+	httpclient_set_timeout(hc, timeout);
+
+	(*ctx)->hc = hc;
+
+	if (httpclient_req_gen(hc, hc->req.url, hc->req.meth,
+			       b_data(req_body) ? ocsp_request_hdrs : NULL,
+			       b_data(req_body) ? ist2(b_orig(req_body), b_data(req_body)) : IST_NULL) != ERR_NONE) {
+		goto end;
+	}
+
+	hc->ops.res_end = ocsp_clt_httpclient_end;
+
+	if (!httpclient_start(hc))
+		goto end;
+
+	retval = 0;
+
+end:
+	free_trash_chunk(ocsp_uri);
+	free_trash_chunk(req_body);
+	if (retval)
+		clear_ocsp_clt_check_ctx(ctx);
+	free(err);
+	X509_free(cert);
+	return retval;
+}
+
+/*
+ * Check the contents of an OCSP response found in the response buffer of the
+ * http_client stored in <ctx>. The response is not stored in the OCSP response
+ * tree, the 'ssl_sock_load_ocsp_response' is called with a "fake" ocsp_response
+ * in order to make use of the validity checks and parsing already performed
+ * inside.
+ * Return 0 in case of success, 1 otherwise.
+ */
+int ssl_ocsp_check_ocsp_response(struct ocsp_clt_check_ctx *ctx)
+{
+	struct httpclient *hc = ctx->hc;
+	struct certificate_ocsp ocsp = {};
+	struct http_hdr *hdr;
+	int found = 0;
+	int retval = 1;
+	char *err = NULL;
+
+	if (!hc || hc->res.status != 200) {
+		ctx->ocsp_error = OCSP_CHECK_ERR_NO_RESPONSE;
+		goto leave;
+	}
+
+	/* Look for "Content-Type" header which should have
+	 * "application/ocsp-response" value. */
+	for (hdr = hc->res.hdrs; hdr && isttest(hdr->n); hdr++) {
+		if (isteqi(hdr->n, ist("Content-Type")) &&
+		    isteqi(hdr->v, ist("application/ocsp-response"))) {
+			found = 1;
+			break;
+		}
+	}
+	if (!found) {
+		ctx->ocsp_error = OCSP_CHECK_ERR_NO_RESPONSE;
+		goto leave;
+	}
+
+	/*
+	 * Verify the ocsp_response against the issuer certificate.
+	 * The actual parsing of the response is done in
+	 * ssl_sock_load_ocsp_response.
+	 */
+	if (ssl_ocsp_check_response(NULL, ctx->issuer, &hc->res.buf,
+				    &ctx->ocsp_error, &err))
+		goto leave;
+
+	/*
+	 * Provide a local ocsp_response structure in order to use the validity
+	 * checks and parsing of the response done in this function without
+	 * trying to insert the response in the tree.
+	 */
+	if (ssl_sock_load_ocsp_response(&hc->res.buf, &ocsp, ctx->cid,
+	                                &ctx->ocsp_status,
+					&ctx->ocsp_error, &err))
+		goto leave;
+
+	retval = 0;
+
+leave:
+	if (hc)
+		httpclient_stop_and_destroy(hc);
+
+	if (retval && !ctx->ocsp_error)
+		ctx->ocsp_error = OCSP_CHECK_ERR_VERIFY_FAILED;
+
+	ctx->hc = NULL;
+	free(err);
+	ssl_sock_free_ocsp_data(&ocsp);
+	return retval;
+}
+
+/*
+ * Check the validity of the client certificate from <ssl> by sending an OCSP
+ * request in 'ssl_ocsp_send_request' and checking the received OCSP response
+ * (if any) in 'ssl_ocsp_check_ocsp_response'. The task will be woken up by the
+ * http_client main callback or in case a timeout is reached.
+ * Returns 0 in case of success, 1 if the caller needs to yield (ongoing ocsp
+ * request), -1 in case of error.
+ */
+int ssl_ocsp_check_client_cert(struct task *task, SSL *ssl, struct ocsp_clt_check_ctx **ctx, int timeout)
+{
+	int retval = 1;
+
+	if (!ctx)
+		return -1;
+
+	if (!*ctx) {
+		*ctx = calloc(1, sizeof(**ctx));
+		if (!*ctx) {
+			retval = -1;
+			goto end;
+		}
+		if (!ssl) {
+			retval = -1;
+			goto end;
+		}
+	}
+
+	(*ctx)->ocsp_status = V_OCSP_CERTSTATUS_UNKNOWN;
+
+	(*ctx)->task = task;
+
+	switch((*ctx)->state) {
+	case OCSP_CLT_INIT:
+		if (ssl_ocsp_send_request(ctx, ssl, timeout)) {
+			if (!(*ctx)->ocsp_error)
+				(*ctx)->ocsp_error = OCSP_CHECK_ERR_VERIFY_FAILED;
+			(*ctx)->state = OCSP_CLT_ERR;
+			retval = -1;
+			goto end;
+		}
+		else if ((*ctx)->state != OCSP_CLT_NO_OCSP)
+			(*ctx)->state = OCSP_CLT_WAITING;
+		break;
+	case OCSP_CLT_WAITING:
+		/* Nothing to do, OCSP response was not received yet */
+		break;
+	case OCSP_CLT_DONE:
+		if (ssl_ocsp_check_ocsp_response(*ctx)) {
+			(*ctx)->state = OCSP_CLT_ERR;
+			retval = -1;
+			goto end;
+		}
+		break;
+	case OCSP_CLT_ERR:
+		retval = -1;
+		goto end;
+	case OCSP_CLT_NO_OCSP:
+		/* No OCSP uri in the client certificate, nothing to do */
+		break;
+	}
+
+	retval = 0;
+
+end:
+	if (!retval) {
+		if (*ctx)
+			return ((*ctx)->state == OCSP_CLT_WAITING);
+	}
+	return retval;
+}
+
+/*
+ * Set the OCSP status in the optional 'status-var' variable specified by the
+ * user, and the error reason (if any) in the optional 'reason-var' variable.
+ * Returns 0 in case of success, 1 otherwise.
+ */
+static int ssl_ocsp_set_status_var(struct stream *s, struct session *sess, struct ocsp_check_conf *conf)
+{
+	struct sample smp;
+	struct buffer *value = get_trash_chunk();
+	struct ocsp_clt_check_ctx *ctx = s->ocsp_clt_check_ctx;
+
+	const char *cert_status = "unknown";
+
+	if (ctx)
+		cert_status = (ctx->state == OCSP_CLT_NO_OCSP) ? "inapplicable" :
+			OCSP_cert_status_str(ctx->ocsp_status);
+
+	smp_set_owner(&smp, sess->fe, sess, s, SMP_OPT_DIR_REQ|SMP_OPT_FINAL);
+
+	if (chunk_printf(value, "%s", cert_status) <= 0)
+		return 1;
+
+	smp.data.type = SMP_T_STR;
+	smp.data.u.str.area = b_orig(value);
+	smp.data.u.str.data = b_data(value);
+	vars_set_by_name(istptr(conf->status_var), istlen(conf->status_var), &smp);
+
+	if (istlen(conf->reason_var)) {
+		smp_set_owner(&smp, sess->fe, sess, s, SMP_OPT_DIR_REQ|SMP_OPT_FINAL);
+
+		smp.data.type = SMP_T_SINT;
+		smp.data.u.sint = ctx ? ctx->ocsp_error : OCSP_CHECK_ERR_MEMORY;
+		vars_set_by_name(istptr(conf->reason_var), istlen(conf->reason_var), &smp);
+	}
+
+	return 0;
+}
+
+
+/*
+ * Main function for 'do-ocsp-request' action which pauses the action processing
+ * until an OCSP response is recovered from the proper OCSP responder for the
+ * client's certificate.
+ * The status of the OCSP response and the whole client OCSP check status can be
+ * stored in user provided variables (status-var and reason-var).
+ * This action will yield after the OCSP request is sent until the response is
+ * retrieved (or a timeout is reached).
+ */
+static enum act_return ocsp_action_do_ocsp_request(struct act_rule *rule, struct proxy *px,
+						   struct session *sess, struct stream *s, int flags)
+{
+        struct connection *conn;
+        SSL *ssl;
+	int ret = 0;
+	int retval = ACT_RET_CONT;
+	struct ocsp_check_conf *conf = rule->arg.act.p[0];
+
+	struct ocsp_clt_check_ctx **ctx = &s->ocsp_clt_check_ctx;
+
+	if (flags & ACT_OPT_FINAL)
+		goto end;
+
+	if (!tick_isset(s->req.analyse_exp))
+		s->req.analyse_exp = tick_add_ifset(now_ms, s->be->timeout.httpreq);
+
+	if (tick_is_expired(s->req.analyse_exp, now_ms)) {
+		if (*ctx && !(*ctx)->ocsp_error)
+			(*ctx)->ocsp_error = OCSP_CHECK_ERR_TIMEOUT;
+		ret = -1;
+	} else {
+		conn = objt_conn(sess->origin);
+		ssl = ssl_sock_get_ssl_object(conn);
+
+		ret = ssl_ocsp_check_client_cert(s->task, ssl, ctx, s->be->timeout.httpreq);
+	}
+
+	if (ret == 1)
+		/* yield and come back to process ocsp response later */
+		return ACT_RET_YIELD;
+
+	ssl_ocsp_set_status_var(s, sess, conf);
+
+end:
+	clear_ocsp_clt_check_ctx(ctx);
+	ha_free(ctx);
+	return retval;
+}
+
+static void clear_ocsp_check_conf(struct ocsp_check_conf *conf)
+{
+	if (!conf)
+		return;
+
+	istfree(&conf->status_var);
+	istfree(&conf->reason_var);
+}
+
+/*
+ * Clear ocsp_clt_check_ctx and ocsp_check_conf.
+ */
+static inline void release_do_ocsp_request_action(struct act_rule *rule)
+{
+	clear_ocsp_check_conf(rule->arg.act.p[0]);
+	ha_free(&rule->arg.act.p[0]);
+}
+
+/*
+ * Parse the 'do-ocsp-request' action.
+ *	do-ocsp-request [ status-var <varname> ] [ reason-var <varname> ]
+ */
+static enum act_parse_ret parse_do_ocsp_request(const char **args, int *orig_arg, struct proxy *px,
+                                                struct act_rule *rule, char **err)
+{
+	struct ocsp_check_conf *conf = NULL;
+	int cur_arg;
+
+	rule->action = ACT_CUSTOM;
+	rule->action_ptr = ocsp_action_do_ocsp_request;
+	rule->release_ptr = release_do_ocsp_request_action;
+
+	cur_arg = *orig_arg;
+
+	conf = calloc(1, sizeof(*conf));
+	if (!conf)
+		goto parse_err;
+	rule->arg.act.p[0] = conf;
+
+	while (*args[cur_arg]) {
+
+		if (strcmp(args[cur_arg], "status-var") == 0) {
+			++cur_arg;
+			if (!*args[cur_arg])
+				goto parse_err;
+			conf->status_var = ist(strdup(args[cur_arg]));
+			if (!istlen(conf->status_var))
+				goto parse_err;
+		} else if (strcmp(args[cur_arg], "reason-var") == 0) {
+			++cur_arg;
+			if (!*args[cur_arg])
+				goto parse_err;
+			conf->reason_var = ist(strdup(args[cur_arg]));
+			if (!istlen(conf->reason_var))
+				goto parse_err;
+		} else
+			break;
+
+		++cur_arg;
+	}
+
+	if (!istlen(conf->status_var))
+		/* A status-var must be provided */
+		goto parse_err;
+
+	*orig_arg = cur_arg;
+	return ACT_RET_PRS_OK;
+
+parse_err:
+	memprintf(err, "Can't parse '%s'%s%s. Expects 'status-var <varname> [reason-var <varname>]'.",
+				  args[cur_arg], *err ? ": " : "", *err ? *err : "");
+
+	return ACT_RET_PRS_ERR;
+}
+
 
 
 #endif /* (defined SSL_CTRL_SET_TLSEXT_STATUS_REQ_CB && !defined OPENSSL_NO_OCSP) */
@@ -1976,6 +2612,20 @@ static void cli_release_show_ocsp_updates(struct appctx *appctx)
 	HA_SPIN_UNLOCK(OCSP_LOCK, &ocsp_tree_lock);
 }
 
+
+static int
+sample_conv_ocsp_check_err_str(const struct arg *arg_p, struct sample *smp, void *private)
+{
+	const char *res = ssl_ocsp_check_err_to_str(smp->data.u.sint);
+
+	smp->data.u.str.area = (char *)res;
+	smp->data.u.str.data = strlen(res);
+	smp->data.type = SMP_T_STR;
+	smp->flags |= SMP_F_CONST;
+
+	return 1;
+}
+
 static int ssl_parse_global_ocsp_maxdelay(char **args, int section_type, struct proxy *curpx,
                                           const struct proxy *defpx, const char *file, int line,
                                           char **err)
@@ -2072,6 +2722,40 @@ static int ssl_parse_global_ocsp_update_disable(char **args, int section_type, s
 	return 0;
 }
 
+static int ssl_parse_global_ocsp_timeout(char **args, int section_type, struct proxy *curpx,
+                                         const struct proxy *defpx, const char *file, int line,
+                                         char **err)
+{
+	const char *res;
+	unsigned int value = 0;
+
+	if (*(args[1]) == 0) {
+		memprintf(err, "'%s' expects an integer argument.", args[0]);
+		return -1;
+	}
+
+	res = parse_time_err(args[1], &value, TIME_UNIT_MS);
+	if (res == PARSE_TIME_OVER) {
+		memprintf(err, "timer overflow in argument <%s> to <%s>, maximum value is 2147483647 ms (~24.8 days).",
+		          args[1], args[0]);
+		return -1;
+	}
+	else if (res == PARSE_TIME_UNDER) {
+		memprintf(err, "timer underflow in argument <%s> to <%s>, minimum non-null value is 1 ms.",
+		          args[1], args[0]);
+		return -1;
+	}
+	else if (res) {
+		memprintf(err, "unsupported character '%c' in '%s' (wants an integer delay).",
+		          *res, args[0]);
+		return -1;
+	}
+
+	global_ssl.ocsp_update.http_timeout = value;
+
+	return 0;
+}
+
 static int ocsp_update_parse_global_http_proxy(char **args, int section_type, struct proxy *curpx,
                                         const struct proxy *defpx, const char *file, int line,
                                         char **err)
@@ -2156,13 +2840,40 @@ static struct cfg_kw_list cfg_kws = {ILH, {
 	{ CFG_GLOBAL, "ocsp-update.mindelay", ssl_parse_global_ocsp_mindelay },
 	{ CFG_GLOBAL, "ocsp-update.mode", ssl_parse_global_ocsp_update_mode },
 	{ CFG_GLOBAL, "ocsp-update.httpproxy", ocsp_update_parse_global_http_proxy },
+	{ CFG_GLOBAL, "ocsp-update.timeout", ssl_parse_global_ocsp_timeout },
 #endif
 	{ 0, NULL, NULL },
 }};
 
 INITCALL1(STG_REGISTER, cfg_register_keywords, &cfg_kws);
 
+static struct action_kw_list http_req_actions = {
+	.kw = {
+		{ "do-ocsp-request",          parse_do_ocsp_request,              0 },
+		{ /* END */ }
+	}
+};
+
+INITCALL1(STG_REGISTER, http_req_keywords_register, &http_req_actions);
+
+static struct action_kw_list tcp_req_cont_actions = {ILH, {
+	{ "do-ocsp-request",          parse_do_ocsp_request,              0 },
+	{ /* END */ }
+}};
+
+INITCALL1(STG_REGISTER, tcp_req_cont_keywords_register, &tcp_req_cont_actions);
+
 REGISTER_CONFIG_POSTPARSER("ocsp-update", ocsp_update_postparser_init);
+
+
+/* Note: must not be declared <const> as its list will be overwritten */
+static struct sample_conv_kw_list sample_conv_kws = {ILH, {
+	{ "ocsp_check_err_str",     sample_conv_ocsp_check_err_str,       0,       NULL,       SMP_T_SINT, SMP_T_STR },
+	{ NULL, NULL, 0, 0, 0 },
+}};
+
+INITCALL1(STG_REGISTER, sample_register_convs, &sample_conv_kws);
+
 
 #endif /* HAVE_SSL_OCSP */
 /*

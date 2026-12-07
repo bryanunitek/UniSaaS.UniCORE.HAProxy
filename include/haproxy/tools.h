@@ -22,11 +22,6 @@
 #ifndef _HAPROXY_TOOLS_H
 #define _HAPROXY_TOOLS_H
 
-#ifdef USE_BACKTRACE
-// for backtrace() on Linux
-#define _GNU_SOURCE
-#endif
-
 #include <errno.h>
 #include <string.h>
 #include <stdio.h>
@@ -48,19 +43,7 @@
 #include <haproxy/protocol-t.h>
 #include <haproxy/tools-t.h>
 
-#if defined(USE_BACKTRACE) && defined(HA_HAVE_WORKING_BACKTRACE)
-#include <execinfo.h>
-#endif
-
 /****** string-specific macros and functions ******/
-/* if a > max, then bound <a> to <max>. The macro returns the new <a> */
-#define UBOUND(a, max)	({ typeof(a) b = (max); if ((a) > b) (a) = b; (a); })
-
-/* if a < min, then bound <a> to <min>. The macro returns the new <a> */
-#define LBOUND(a, min)	({ typeof(a) b = (min); if ((a) < b) (a) = b; (a); })
-
-#define SWAP(a, b) do { typeof(a) t; t = a; a = b; b = t; } while(0)
-
 /* use if you want to return a simple hash. Key 0 doesn't hash. */
 #define HA_ANON_STR(key, str) hash_anon(key, str, "", "")
 
@@ -98,23 +81,8 @@ static inline size_t strnlen2(const char *s, size_t maxlen)
 	return len;
 }
 
-/*
- * This function simply returns a locally allocated string containing
- * the ascii representation for number 'n' in decimal.
- */
-extern THREAD_LOCAL int itoa_idx; /* index of next itoa_str to use */
-extern THREAD_LOCAL char itoa_str[][171];
-extern int build_is_static;
-extern char *ultoa_r(unsigned long n, char *buffer, int size);
-extern char *lltoa_r(long long int n, char *buffer, int size);
-extern char *sltoa_r(long n, char *buffer, int size);
-extern const char *ulltoh_r(unsigned long long n, char *buffer, int size);
 size_t flt_trim(char *buffer, size_t num_start, size_t len);
 char *ftoa_r(double n, char *buffer, int size);
-static inline const char *ultoa(unsigned long n)
-{
-	return ultoa_r(n, itoa_str[0], sizeof(itoa_str[0]));
-}
 
 /* file names management */
 const char *copy_file_name(const char *name);
@@ -126,82 +94,6 @@ void free_all_file_names();
 static inline void drop_file_name(const char **name)
 {
 	*name = NULL;
-}
-
-/*
- * unsigned long long ASCII representation
- *
- * return the last char '\0' or NULL if no enough
- * space in dst
- */
-char *ulltoa(unsigned long long n, char *dst, size_t size);
-
-
-/*
- * unsigned long ASCII representation
- *
- * return the last char '\0' or NULL if no enough
- * space in dst
- */
-char *ultoa_o(unsigned long n, char *dst, size_t size);
-
-/*
- * signed long ASCII representation
- *
- * return the last char '\0' or NULL if no enough
- * space in dst
- */
-char *ltoa_o(long int n, char *dst, size_t size);
-
-/*
- * signed long long ASCII representation
- *
- * return the last char '\0' or NULL if no enough
- * space in dst
- */
-char *lltoa(long long n, char *dst, size_t size);
-
-/*
- * write a ascii representation of a unsigned into dst,
- * return a pointer to the last character
- * Pad the ascii representation with '0', using size.
- */
-char *utoa_pad(unsigned int n, char *dst, size_t size);
-
-/*
- * This function simply returns a locally allocated string containing the ascii
- * representation for number 'n' in decimal, unless n is 0 in which case it
- * returns the alternate string (or an empty string if the alternate string is
- * NULL). It use is intended for limits reported in reports, where it's
- * desirable not to display anything if there is no limit. Warning! it shares
- * the same vector as ultoa_r().
- */
-extern const char *limit_r(unsigned long n, char *buffer, int size, const char *alt);
-
-/* returns a locally allocated string containing the ASCII representation of
- * the number 'n' in decimal. Up to NB_ITOA_STR calls may be used in the same
- * function call (eg: printf), shared with the other similar functions making
- * use of itoa_str[].
- */
-static inline const char *U2A(unsigned long n)
-{
-	const char *ret = ultoa_r(n, itoa_str[itoa_idx], sizeof(itoa_str[0]));
-	if (++itoa_idx >= NB_ITOA_STR)
-		itoa_idx = 0;
-	return ret;
-}
-
-/* returns a locally allocated string containing the HTML representation of
- * the number 'n' in decimal. Up to NB_ITOA_STR calls may be used in the same
- * function call (eg: printf), shared with the other similar functions making
- * use of itoa_str[].
- */
-static inline const char *U2H(unsigned long long n)
-{
-	const char *ret = ulltoh_r(n, itoa_str[itoa_idx], sizeof(itoa_str[0]));
-	if (++itoa_idx >= NB_ITOA_STR)
-		itoa_idx = 0;
-	return ret;
 }
 
 /* returns a locally allocated string containing the ASCII representation of
@@ -225,19 +117,6 @@ static inline const char *F2A(double n)
 static inline const char *F2H(double n)
 {
 	const char *ret = ftoa_r(n, itoa_str[itoa_idx], sizeof(itoa_str[0]));
-	if (++itoa_idx >= NB_ITOA_STR)
-		itoa_idx = 0;
-	return ret;
-}
-
-/* returns a locally allocated string containing the ASCII representation of
- * the number 'n' in decimal. Up to NB_ITOA_STR calls may be used in the same
- * function call (eg: printf), shared with the other similar functions making
- * use of itoa_str[].
- */
-static inline const char *LIM2A(unsigned long n, const char *alt)
-{
-	const char *ret = limit_r(n, itoa_str[itoa_idx], sizeof(itoa_str[0]), alt);
 	if (++itoa_idx >= NB_ITOA_STR)
 		itoa_idx = 0;
 	return ret;
@@ -433,8 +312,9 @@ int addr_is_local(const struct netns_entry *ns,
  * <map> with the hexadecimal representation of their ASCII-code (2 digits)
  * prefixed by <escape>, and will store the result between <start> (included)
  * and <stop> (excluded), and will always terminate the string with a '\0'
- * before <stop>. If bytes are missing between <start> and <stop>, then the
- * conversion will be incomplete and truncated.
+ * before <stop>. If bytes are missing between <start> and <stop>,  if
+ * <truncate> is non zero, then the conversion will be incomplete and
+ * truncated. Otherwise an error is returned.
  * The input string must also be zero-terminated.
  *
  * Return the address of the \0 character, or NULL on error
@@ -443,14 +323,14 @@ extern const char hextab[];
 extern long query_encode_map[];
 char *encode_string(char *start, char *stop,
 		    const char escape, const long *map,
-		    const char *string);
+		    const char *string, int truncate);
 
 /*
  * Same behavior, except that it encodes chunk <chunk> instead of a string.
  */
 char *encode_chunk(char *start, char *stop,
                    const char escape, const long *map,
-                   const struct buffer *chunk);
+                   const struct buffer *chunk, int truncate);
 
 /*
  * Tries to prefix characters tagged in the <map> with the <escape>
@@ -476,21 +356,26 @@ int chunk_escape_string(struct buffer *chunk, const char *str, size_t len);
 /* Below are RFC8949 compliant cbor encode helper functions, see source
  * file for functions descriptions
  */
-char *cbor_encode_uint64_prefix(struct cbor_encode_ctx *ctx,
-                                char *start, char *stop,
-                                uint64_t value, uint8_t prefix);
-char *cbor_encode_int64(struct cbor_encode_ctx *ctx,
-                        char *start, char *stop, int64_t value);
-char *cbor_encode_bytes_prefix(struct cbor_encode_ctx *ctx,
-                               char *start, char *stop,
-                               const char *bytes, size_t len,
-                               uint8_t prefix);
-char *cbor_encode_bytes(struct cbor_encode_ctx *ctx,
-                        char *start, char *stop,
-                        const char *bytes, size_t len);
-char *cbor_encode_text(struct cbor_encode_ctx *ctx,
-                       char *start, char *stop,
-                       const char *text, size_t len);
+char *cbor_encode_uint64_prefix_bin(char *start, char *stop,
+                                    uint64_t value, uint8_t prefix);
+char *cbor_encode_uint64_prefix_hex(char *start, char *stop,
+                                    uint64_t value, uint8_t prefix);
+char *cbor_encode_int64_bin(char *start, char *stop, int64_t value);
+char *cbor_encode_int64_hex(char *start, char *stop, int64_t value);
+char *cbor_encode_bytes_prefix_bin(char *start, char *stop,
+                                   const char *bytes, size_t len,
+                                   uint8_t prefix);
+char *cbor_encode_bytes_prefix_hex(char *start, char *stop,
+                                   const char *bytes, size_t len,
+                                   uint8_t prefix);
+char *cbor_encode_bytes_bin(char *start, char *stop,
+                            const char *bytes, size_t len);
+char *cbor_encode_bytes_hex(char *start, char *stop,
+                            const char *bytes, size_t len);
+char *cbor_encode_text_bin(char *start, char *stop,
+                           const char *text, size_t len);
+char *cbor_encode_text_hex(char *start, char *stop,
+                           const char *text, size_t len);
 
 /* Check a string for using it in a CSV output format. If the string contains
  * one of the following four char <">, <,>, CR or LF, the string is
@@ -602,25 +487,8 @@ static inline char *alltrim(char *s, char c) {
 	return ltrim(s, c);
 }
 
-/* This function converts the time_t value <now> into a broken out struct tm
- * which must be allocated by the caller. It is highly recommended to use this
- * function instead of localtime() because that one requires a time_t* which
- * is not always compatible with tv_sec depending on OS/hardware combinations.
- */
-static inline void get_localtime(const time_t now, struct tm *tm)
-{
-	localtime_r(&now, tm);
-}
-
-/* This function converts the time_t value <now> into a broken out struct tm
- * which must be allocated by the caller. It is highly recommended to use this
- * function instead of gmtime() because that one requires a time_t* which
- * is not always compatible with tv_sec depending on OS/hardware combinations.
- */
-static inline void get_gmtime(const time_t now, struct tm *tm)
-{
-	gmtime_r(&now, tm);
-}
+void get_localtime(const time_t now, struct tm *tm);
+void get_gmtime(const time_t now, struct tm *tm);
 
 /* Counts a number of elapsed days since 01/01/0000 based solely on elapsed
  * years and assuming the regular rule for leap years applies. It's fake but
@@ -698,6 +566,89 @@ size_t my_memspn(const void *, size_t, const void *, size_t);
  * given mask
  */
 size_t my_memcspn(const void *, size_t, const void *, size_t);
+
+/* Equivalent of memcpy() optimized for ultra-small copies of 32 bytes or less,
+ * typically when copying many tiny objects of variable size, for which the
+ * call to the libc's memcpy() would cost much more than the copy itself.
+ * Sizes from 1 to 32 are copied inline using at most two possibly overlapping
+ * fixed-size copies, after two to four tests. A size of zero is not supported
+ * (one byte is always copied). Larger sizes fall back to memcpy().
+ */
+static forceinline void memcpy_opt_small(void *dst, const void *src, size_t len)
+{
+	char *d = dst;
+	const char *s = src;
+
+	if (len < 4) {
+		/* 1..3 bytes */
+		d[0] = s[0];
+		if (len < 2)
+			return;
+		memcpy(d + len - 2, s + len - 2, 2);
+	}
+	else if (len <= 32) {
+		if (len <= 16) {
+			/* 4..16 bytes */
+			if (len < 8) {
+				memcpy(d, s, 4);
+				memcpy(d + len - 4, s + len - 4, 4);
+			}
+			else {
+				memcpy(d, s, 8);
+				memcpy(d + len - 8, s + len - 8, 8);
+			}
+		}
+		else {
+			/* 17..32 bytes */
+			memcpy(d, s, 16);
+			memcpy(d + len - 16, s + len - 16, 16);
+		}
+	}
+	else
+		memcpy(d, s, len);
+}
+
+/* copies <len> bytes from <src> to <dst>, converting upper case characters to
+ * lower case ones. Nothing else is changed. It's expected to be used inlined
+ * inside other functions operating on short strings (handles one char at a
+ * time. It is designed this way to permit the compiler to vectorize it when
+ * it makes sense (easy via cmp/mask/sub since len is known). NUL chars are
+ * properly copied and none is appended.
+ */
+static forceinline void memlower(void *dst, const void *src, size_t len)
+{
+	const uchar *_src = src;
+	uchar *_dst = dst;
+	size_t i;
+
+	for (i = 0; i < len; i++) {
+		if ((_src[i] >= 'A') && (_src[i] <= 'Z'))
+			_dst[i] = _src[i] + 'a' - 'A';
+		else
+			_dst[i] = _src[i];
+	}
+}
+
+/* copies <len> bytes from <src> to <dst>, converting lower case characters to
+ * upper case ones. Nothing else is changed. It's expected to be used inlined
+ * inside other functions operating on short strings (handles one char at a
+ * time. It is designed this way to permit the compiler to vectorize it when
+ * it makes sense (easy via cmp/mask/sub since len is known). NUL chars are
+ * properly copied and none is appended.
+ */
+static forceinline void memupper(void *dst, const void *src, size_t len)
+{
+	const uchar *_src = src;
+	uchar *_dst = dst;
+	size_t i;
+
+	for (i = 0; i < len; i++) {
+		if ((_src[i] >= 'a') && (_src[i] <= 'z'))
+			_dst[i] = _src[i] + 'A' - 'a';
+		else
+			_dst[i] = _src[i];
+	}
+}
 
 /* This function returns the first unused key greater than or equal to <key> in
  * ID tree <root>. Zero is returned if no place is found.
@@ -908,6 +859,11 @@ int ipcmp(const struct sockaddr_storage *ss1, const struct sockaddr_storage *ss2
  */
 int ipcmp2net(const struct sockaddr_storage *addr, const struct net_addr *net);
 
+/* Returns non-zero if <addr> is an AF_INET or AF_INET6 address that is not
+ * necessarily trusted (i.e. not from a local address plan), otherwise zero.
+ */
+int is_ip_untrusted(const struct sockaddr_storage *addr);
+
 /* copy ip from <source> into <dest>
  * the caller must clear <dest> before calling.
  * Returns a pointer to the destination
@@ -1035,12 +991,15 @@ int is_file_present(const char *path_fmt, ...);
 int is_dir_present(const char *path_fmt, ...);
 uint32_t parse_line(char *in, char *out, size_t *outlen, char **args, int *nbargs, uint32_t opts, const char **errptr);
 ssize_t read_line_to_trash(const char *path_fmt, ...);
+int read_line_to_mem(FILE *file, char **buf, size_t *size);
 size_t sanitize_for_printing(char *line, size_t pos, size_t width);
 void update_word_fingerprint_with_len(uint8_t *fp, struct ist word);
 void update_word_fingerprint(uint8_t *fp, const char *word);
 void make_word_fingerprint_with_len(uint8_t *fp, struct ist word);
 void make_word_fingerprint(uint8_t *fp, const char *word);
 int word_fingerprint_distance(const uint8_t *fp1, const uint8_t *fp2);
+int find_word_index_in_array(const void *array, size_t item_sz, size_t nbelem,
+                             size_t ofs, const char *word, size_t *idx);
 
 /* debugging macro to emit messages using write() on fd #-1 so that strace sees
  * them. It relies on variadic macros with optional arguments so that any
@@ -1145,42 +1104,12 @@ void dump_area_with_syms(struct buffer *output, const void *base, const void *ad
                          const void *special, const char *spec_type, const char *spec_name);
 void dump_hex(struct buffer *out, const char *pfx, const void *buf, int len, int unsafe);
 int may_access(const void *ptr);
-const void *resolve_sym_name(struct buffer *buf, const char *pfx, const void *addr);
-const void *resolve_dso_name(struct buffer *buf, const char *pfx, const void *addr);
 void make_tar_header(char *output, const char *pfx, const char *fname, const char *link, size_t size, mode_t mode);
 int load_file_into_tar(char **storage, size_t *size, const char *pfx, const char *fname, const char *input, const char *link);
-const char *get_exec_path(void);
-void *get_sym_curr_addr(const char *name);
-void *get_sym_next_addr(const char *name);
 int dump_libs(struct buffer *output, int with_addr);
 void collect_libs(void);
 void free_collected_libs(void);
 int copy_libs_to_file(void);
-
-/* Note that this may result in opening libgcc() on first call, so it may need
- * to have been called once before chrooting.
- */
-static forceinline int my_backtrace(void **buffer, int max)
-{
-#if !defined(USE_BACKTRACE)
-	return 0;
-#elif defined(HA_HAVE_WORKING_BACKTRACE)
-	return backtrace(buffer, max);
-#else
-	const struct frame {
-		const struct frame *next;
-		void *ra;
-	} *frame;
-	int count;
-
-	frame = __builtin_frame_address(0);
-	for (count = 0; count < max && may_access(frame) && may_access(frame->ra);) {
-		buffer[count++] = frame->ra;
-		frame = frame->next;
-	}
-	return count;
-#endif
-}
 
 /* same as realloc() except that ptr is also freed upon failure */
 static inline void *my_realloc2(void *ptr, size_t size)
@@ -1488,6 +1417,8 @@ int awslc_compare_current_api(const char *version);
 int openssl_compare_current_version(const char *version);
 /* compare the current OpenSSL name to a string */
 int openssl_compare_current_name(const char *name);
+/* returns whether the SSL library is currently running in FIPS mode */
+int openssl_fips_mode(void);
 
 /* vma helpers */
 void vma_set_name(void *addr, size_t size, const char *type, const char *name);
